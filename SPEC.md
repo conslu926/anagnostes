@@ -3,7 +3,7 @@
 Anagnostes (the Roman household reader who read books aloud to his master) is a personal text-to-speech reader in the spirit of Speechify / ElevenReader. A Windows PC converts books and articles into audio with a local TTS model. An iPhone web app plays them with synced sentence highlighting. Google Drive is the always-available hub between the two, so either device can add content and the PC processes it whenever it is on.
 
 ## Hardware and accounts
-- Windows gaming PC with an NVIDIA GPU (used for TTS)
+- Windows gaming PC with an AMD Radeon RX 9070 XT, 16 GB VRAM (used for TTS via PyTorch on ROCm for Windows; amended 2026-12-01, the original spec assumed NVIDIA)
 - iPhone (primary listening device), PC browser (secondary)
 - Google account with Google Drive; Google Drive for Desktop installed on the PC
 - GitHub account (for free hosting of the web app)
@@ -47,10 +47,10 @@ Anagnostes/
 - **Pronunciation dictionary:** a user-editable `pronunciations.toml` mapping words to how they should be spoken (phonetic respelling or IPA), applied before synthesis. Intended for Latin terms, medieval and historical names, and other words the model mangles. Ship it with a starter set and a short guide on adding entries. Reconverting an item after editing the dictionary should be one command.
 - **Voices (two engines, chosen per upload):**
   - **Simple voice:** Kokoro, standard British male (candidates: Kokoro's British male voices such as `bm_george`, `bm_lewis`, `bm_daniel`, `bm_fable`; pick by ear). Fast; the default for articles.
-  - **Expressive voice:** an expressive open model with **voice cloning**, imitating a voice from a reference recording the human supplies (`voices/reference/*.wav`, clean speech, roughly 10 to 30 seconds, no music or background noise). Candidates to evaluate: Chatterbox, Qwen3-TTS, and any newer open model that beats them on the TTS Arena / Speech Arena leaderboards at build time. Check each candidate's license allows personal use and that it runs on this GPU. Output in the cloned voice is for personal listening only.
+  - **Expressive voice:** an expressive open model with **voice cloning**, imitating a voice from a reference recording the human supplies (`voices/reference/*.wav`, clean speech, roughly 10 to 30 seconds, no music or background noise). Candidates to evaluate: Qwen3-TTS, Fish Audio S2 Pro, Chatterbox Multilingual V3 (retired by its maintainers in August 2026; include only if it runs easily), and any newer open model that beats them on the TTS Arena / Speech Arena leaderboards at build time. Check each candidate's license allows personal use and that it runs on this GPU (AMD/ROCm on Windows: no CUDA, no flash-attn, no Triton). Output in the cloned voice is for personal listening only.
   - **Bake-off before building further:** render the same ~2 minute test passage (include dialogue, a Latin phrase, a long academic sentence, and a footnote marker) with each Kokoro British male voice and with each expressive candidate using the reference clip. Report conversion speed (seconds of audio per second of compute) and VRAM use for each. The human picks the winners by ear.
   - **Per-upload choice:** default engine is Simple for articles and Expressive for books. Override by filename prefix (`[simple]`, `[expressive]`) or a voice picker in the phone app's upload screen. The app can also request a reconversion of an existing item in the other voice.
-  - **French:** use the expressive model's cloned voice if it supports French well; otherwise Kokoro's French voice. Decide during the bake-off.
+  - **French:** use the expressive model's cloned voice if it supports French well; otherwise Kokoro's French voice. Decide during the bake-off.  Note: Kokoro's only French voice (`ff_siwis`) is female.
   - Both engines must produce identical output formats (MP3 + timing JSON), so the player never cares which engine made an item. Engine, voice, speed, and MP3 settings live in `config.toml`.
   - Expressive conversion is slower, so the worker processes the queue in order but lets articles jump ahead of long books.
 - **Reference voice clip (the only file the human supplies):**

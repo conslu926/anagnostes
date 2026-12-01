@@ -26,8 +26,8 @@ secrets/                 OAuth client + tokens (gitignored)
 ```
 
 ## Languages, versions, tools
-- **Python 3.11** (64-bit) in a repo-local venv at `.venv` (exact version confirmed in Step 1; Kokoro and most TTS stacks support 3.10 to 3.12). Dependencies are declared in `worker/pyproject.toml`; install with `.venv\Scripts\python -m pip install -e worker[dev]`. If an expressive TTS engine has dependencies that conflict with the main venv, it gets its own venv (`.venv-<engine>`) and runs as a subprocess server (see ARCHITECTURE.md §3.6).
-- **PyTorch with CUDA** matching the installed NVIDIA driver.
+- **Python 3.12** (64-bit, installed via winget; use `py -3.12`) in a repo-local venv at `.venv`. Dependencies are declared in `worker/pyproject.toml`; install with `.venv\Scripts\python -m pip install -e worker[dev]`. If an expressive TTS engine has dependencies that conflict with the main venv, it gets its own venv (`.venv-<engine>`) and runs as a subprocess server (see ARCHITECTURE.md §3.6).
+- **PyTorch on ROCm for Windows** (AMD Radeon RX 9070 XT, gfx1201, 16 GB). The GPU is reached through `torch.cuda` / `device="cuda"` (ROCm's HIP backend reuses that API). There is no flash-attn and no Triton: always use SDPA or eager attention, and never add a dependency that needs CUDA-only kernels. If a package pins an old torch, install it with `--no-deps` and add its real dependencies by hand.
 - **ffmpeg** on PATH for decoding/encoding. **espeak-ng** for Kokoro's phonemizer fallback. **Tesseract** for OCR.
 - **Web app:** plain HTML/CSS/JavaScript ES modules (ES2022), no framework, no bundler, no npm runtime dependencies. It must run as static files on GitHub Pages. Third-party scripts only from Google's official endpoints (Google Identity Services).
 - **Node.js 20+** only for running web-app unit tests (`node --test`).
