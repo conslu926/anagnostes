@@ -61,6 +61,9 @@ WINDOW_MAX_S = 30.0
 WINDOW_PREF_LO_S = 20.0  # preferred length range
 WINDOW_PREF_HI_S = 25.0
 EDGE_PAD_S = 0.2  # silence left before/after the speech in the cut
+DENOISE_DEFAULT = 0.0  # fraction of steady noise removed by default (0 = off); see _denoise
+DENOISE_CONTEXT_S = 60.0  # learn the noise from pauses up to this far either side of the window
+DENOISE_MIN_PROFILE_S = 2.0  # need at least this much pause audio to model the noise
 TARGET_LUFS = -20.0
 PEAK_LIMIT_DB = -1.0
 WHISPER_MODEL = "openai/whisper-large-v3-turbo"
@@ -543,6 +546,7 @@ def prepare_reference(
     *,
     name: str | None = None,
     extra_findings: list[QcFinding] | None = None,
+    denoise: float = DENOISE_DEFAULT,
 ) -> ReferenceReport:
     """Prepare one clip. Never raises: problems become findings in the report.
 
@@ -557,7 +561,7 @@ def prepare_reference(
         out_dir.mkdir(parents=True, exist_ok=True)
         for ext in (".wav", ".txt", ".qc.json"):  # stale results of an earlier run
             (out_dir / f"{name}{ext}").unlink(missing_ok=True)
-        _prepare(report, out_dir, target_sr, transcribe)
+        _prepare(report, out_dir, target_sr, transcribe, denoise)
     except Exception as e:
         log.exception("Reference preparation failed for %s", src)
         report.wav = report.transcript = None
@@ -569,7 +573,36 @@ def prepare_reference(
     return report
 
 
-def _prepare(report: ReferenceReport, out_dir: Path, target_sr: int, transcribe: bool) -> None:
+def _denoise(seg: np.ndarray, src: Path, sr: int, an: _Analysis, start_s: float, dur_s: float,
+             strength: float, fnd: list[QcFinding]) -> np.ndarray:  # fmt: skip
+    """Remove steady background noise (hiss, outdoor air) from the chosen window.
+
+    The noise profile comes from the source's own pauses within a minute either side of the
+    window. Stationary spectral gating suits steady noise; `strength` is the fraction of noise
+    removed (0.75 keeps the voice natural; 0.9 is stronger but risks a metallic edge).
+    Cloning models copy background noise, so a cleaner reference gives cleaner clones.
+    """
+    import noisereduce as nr
+
+    lo = max(0.0, start_s - DENOISE_CONTEXT_S)
+    region = decode_audio(src, sr, start=lo, seconds=dur_s + 2 * DENOISE_CONTEXT_S)
+    runs = [(a, b) for a, b in _runs(_pause_mask(an.speech))
+            if (b - a) * HOP_S >= 0.3 and lo <= a * HOP_S and b * HOP_S <= lo + len(region) / sr]
+    noise = [region[int((a * HOP_S - lo) * sr) : int((b * HOP_S - lo) * sr)] for a, b in runs]
+    noise_s = sum(len(n) for n in noise) / sr
+    if noise_s < DENOISE_MIN_PROFILE_S:
+        fnd.append(QcFinding("denoise_skipped", "info", f"Noise removal skipped: only "
+                             f"{noise_s:.1f} s of pauses to learn the noise from."))  # fmt: skip
+        return seg
+    out = nr.reduce_noise(y=seg, sr=sr, y_noise=np.concatenate(noise), stationary=True,
+                          prop_decrease=strength, n_fft=2048).astype(np.float32)  # fmt: skip
+    fnd.append(QcFinding("denoised", "info", f"Steady background noise reduced (strength "
+                         f"{strength:.2f}, profile from {noise_s:.0f} s of pauses)."))  # fmt: skip
+    return out
+
+
+def _prepare(report: ReferenceReport, out_dir: Path, target_sr: int, transcribe: bool,
+             denoise: float = 0.0) -> None:  # fmt: skip
     src, name, fnd = report.source, report.name, report.findings
     try:
         y = decode_audio(src, ANALYSIS_SR, seconds=MAX_ANALYSIS_S + 1.0)
@@ -618,6 +651,9 @@ def _prepare(report: ReferenceReport, out_dir: Path, target_sr: int, transcribe:
 
     if any(f.severity == "fail" for f in fnd):
         return
+
+    if denoise > 0:
+        seg = _denoise(seg, src, target_sr, an, start_s, dur_s, denoise, fnd)
 
     fade = min(int(0.01 * target_sr), len(seg) // 2)
     if fade:
@@ -676,7 +712,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", type=Path, help="default: all of voices/reference/")
     ap.add_argument("--out", type=Path, default=None, help="default: voices/prepared/")
     ap.add_argument("--no-transcribe", action="store_true")
+    ap.add_argument("--denoise", type=float, default=DENOISE_DEFAULT, metavar="STRENGTH",
+                    help="remove steady background noise, 0-1 (0.75 natural, 0.9 strong)")
     args = ap.parse_args(argv)
+    if not 0.0 <= args.denoise <= 1.0:
+        ap.error("--denoise must be between 0 and 1")
     root = _repo_root()
     ref_dir = root / "voices" / "reference"
     files = args.files or sorted(
@@ -692,7 +732,8 @@ def main(argv: list[str] | None = None) -> int:
     for f in files:
         name, notes = names[f]
         r = prepare_reference(
-            f, out_dir, transcribe=not args.no_transcribe, name=name, extra_findings=notes
+            f, out_dir, transcribe=not args.no_transcribe, name=name, extra_findings=notes,
+            denoise=args.denoise,
         )
         lang = f", language {r.language}" if r.language else ""
         print(f"{r.name}: chose {r.chosen_seconds:.1f} s from {r.chosen_start:.1f} s of "

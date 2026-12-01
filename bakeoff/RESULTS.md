@@ -20,6 +20,8 @@ Each job writes `bakeoff\out\<engine>-<voice>-<lang>\clip.mp3` (and the full-qua
 | qwen3-0.6b | Qwen/Qwen3-TTS-12Hz-0.6B-Base | _standin | fr | 25.26 | 18.71 | 1.35 | 5.01 | 12.14 | ok |
 | qwen3-0.6b | Qwen/Qwen3-TTS-12Hz-0.6B-Base | Sir_Michael_Caine | en | 117.48 | 32.88 | 3.57 | 7.21 | 8.35 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-0.6b | Qwen/Qwen3-TTS-12Hz-0.6B-Base | Sir_Michael_Caine | fr | 32.22 | 16.14 | 2.0 | 5.66 | 8.67 | batch plan [5]; 5 synthesis units; 0 long sentences split at clauses (max 160 chars, 0.08s joins) |
+| qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _caine_dn75 | en | 105.8 | 30.55 | 3.46 | 9.24 | 9.95 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
+| qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _caine_dn90 | en | 107.72 | 32.23 | 3.34 | 9.24 | 9.51 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _standin | en | 99.08 | 28.29 | 3.5 | 8.62 | 9.44 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _standin | fr | 26.94 | 17.47 | 1.54 | 7.14 | 12.47 | ok |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | Sir_Michael_Caine | en | 110.44 | 31.0 | 3.56 | 9.24 | 9.6 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
@@ -74,3 +76,11 @@ Engine-specific:
   `ff_siwis`); Kokoro `ff_siwis` as the fallback.
 - **Simple (articles):** whichever Kokoro British male voice sounds best; all four are accurate.
 - Drop Qwen3 0.6B and Chatterbox.
+
+### Decisions (human, by ear, 2026-12-01)
+- **Simple voice:** Kokoro `bm_lewis`.
+- **French:** Kokoro `ff_siwis` (chosen over the cloned voice).
+- **Expressive:** Qwen3-TTS 1.7B. The Caine reference was recorded outdoors and the clone
+  carried its soft white noise. Steady-noise removal on the reference (`--denoise`) lowered
+  the clone's quiet floor by 8 dB (strength 0.75) and 14 dB (0.9); the human picks between
+  `qwen3-1.7b-_caine_dn75-en` and `qwen3-1.7b-_caine_dn90-en`.

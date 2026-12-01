@@ -1,0 +1,36 @@
+# Anagnostes worker settings (committed defaults). Override any key in config.local.toml.
+# Voice choices from the Step 1 bake-off (2026-12-01); see bakeoff/RESULTS.md.
+
+[defaults]
+book_engine = "expressive"
+article_engine = "simple"
+
+[engines.simple]
+model = "hexgrad/Kokoro-82M"
+voice_en = "bm_lewis"        # chosen by ear
+voice_fr = "ff_siwis"        # chosen by ear: French always uses Kokoro (Kokoro's only French voice)
+speed = 1.0
+
+[engines.expressive]
+model = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+default_voice = "Sir_Michael_Caine"   # a prepared voice in voices/prepared/
+languages = ["en"]                    # French items fall back to engines.simple.voice_fr
+batch = 8
+char_budget = 1600                    # (longest chars in batch) x (batch size) limit
+max_chunk_chars = 160                 # long sentences are synthesized in clause chunks
+speed = 1.0
+
+[audio]
+bitrate = "64k"
+sentence_pause_s = 0.30
+paragraph_pause_s = 0.60
+heading_pause_s = 0.80
+
+[parts]
+max_minutes = 45
+
+[poll]
+interval_s = 30
+
+[gpu]
+unload_idle_s = 600

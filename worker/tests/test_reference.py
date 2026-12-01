@@ -120,6 +120,27 @@ def test_plain_noise_not_called_music(tmp_path):
     assert "background_sound" not in codes(prep(tmp_path, y))
 
 
+def test_denoise_lowers_noise_floor(tmp_path):
+    rng = np.random.default_rng(5)
+    y = make_speech(45)
+    y = y + (rng.standard_normal(len(y)) * 0.5 * 10 ** (-28 / 20)).astype(np.float32)
+    src = write(tmp_path, y, "noisy.wav")
+
+    def pause_floor(path):
+        x, sr = sf.read(str(path), dtype="float32")
+        an = ref._analyse(x, sr)
+        pw = 10 ** (an.db / 10)
+        return 10 * np.log10(pw[ref._pause_mask(an.speech)].mean() / pw[an.speech].mean())
+
+    plain = ref.prepare_reference(src, tmp_path / "a", target_sr=SR, transcribe=False)
+    clean = ref.prepare_reference(src, tmp_path / "b", target_sr=SR, transcribe=False,
+                                  denoise=0.75)
+    assert "denoised" in codes(clean, "info") and "denoised" not in codes(plain)
+    # Pause frames include speech tails, so the measured drop is smaller than the real one
+    # (5.7 dB here; 9 dB on a real outdoor recording at the same strength).
+    assert pause_floor(clean.wav) < pause_floor(plain.wav) - 4
+
+
 def test_two_speakers_flagged(tmp_path):
     a = make_speech(30, f0=110, seed=1)
     b = make_speech(30, f0=210, seed=2)
