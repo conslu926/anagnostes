@@ -395,3 +395,17 @@ Files owned by a task are not touched by any other task running at the same time
 | 5 | App Drive + auth + upload | `app/js/drive.js`, `auth.js`, `ui/upload.js`, `ui/settings.js` | worker Drive side |
 | 5 | Google setup guide | `docs/google-setup.md` | everything |
 | 6 | Autostart + status/tray | `scripts/*autostart*.ps1`, `status.py` | Pages deploy |
+
+---
+
+## 7. Step 1 bake-off and GPU notes
+- `worker/anagnostes/gpu.py`: `setup_gpu()` must run before any model is built. On this AMD
+  card it disables the broken fused-attention kernels and MIOpen (see the module docstring).
+- Bake-off engines follow `bakeoff/engines/CONTRACT.md`: one subprocess script per engine,
+  each in its own venv if needed, run serially by `bakeoff/run_bakeoff.py` -> `bakeoff/out/`
+  (gitignored audio) and `bakeoff/RESULTS.md`.
+- Expressive engines are batch-capable (Qwen3-TTS: ~0.65x real time at batch 1, ~3.8x at
+  batch 8, ~7.7 GB). The production `TTSEngine` will gain an optional
+  `synthesize_batch(texts, voice, lang) -> list[np.ndarray]` once the winner is chosen.
+- Prepared reference voices live in `voices/prepared/<name>.wav` + `<name>.txt` (transcript,
+  needed by Qwen3-TTS's in-context cloning) + `<name>.qc.json`.

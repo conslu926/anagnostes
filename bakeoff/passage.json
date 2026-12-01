@@ -1,0 +1,26 @@
+{
+  "_note": "Bake-off test passage. Sentences are pre-split so every engine renders the same units. The footnote marker (superscript 3) is deliberately left in to hear how each engine handles one that slips through; the real pipeline strips it.",
+  "en": [
+    "Chapter Three. The Reader in the Cloister.",
+    "The library at Saint-Gall was colder than Brother Walafrid had been promised.",
+    "\"You will grow used to it,\" said the librarian, without looking up from his ledger.",
+    "\"Or you will grow a beard, which amounts to the same thing.\"",
+    "Walafrid laughed, then stopped, because no one else did.",
+    "Above the door, carved in a careful uncial hand, ran the motto of the house: Claustrum sine armario, quasi castrum sine armamentario.",
+    "A cloister without a library, it said, is like a castle without an armoury.³",
+    "It is worth pausing here to observe that the monastic library of the ninth century, far from being the static repository of inherited texts that older scholarship, with its fondness for images of dusty shelves and solitary copyists, tended to imagine, was in fact a site of continual negotiation between the demands of the liturgy, the pressures of patronage, and the slow, often contested, labour of correction and exchange that bound one house to another across the Carolingian world.",
+    "In the year 830, cf. the abbey's own annals, the collection numbered some four hundred volumes, e.g. psalters, glossed Gospels, and at least one copy of Vitruvius.",
+    "Mr. Keller, who catalogued them in 1880, called it \"the most civilised room in Europe.\"",
+    "\"Read to me,\" the librarian said at last.",
+    "\"Slowly. Augustine first, then the Rule of St. Benedict.\"",
+    "Walafrid opened the Confessions at the garden scene, where a child's voice sings tolle, lege, take up and read.",
+    "And so, by the light of a single candle, he began."
+  ],
+  "fr": [
+    "Chapitre premier. Le lecteur.",
+    "Dans la bibliothèque de l'abbaye, il faisait froid, et le vieux moine s'était enveloppé dans sa coule.",
+    "« Lisez-moi quelque chose, murmura-t-il, mais lentement, je vous prie. »",
+    "Le jeune frère ouvrit le livre et commença à lire, d'une voix d'abord hésitante, puis plus assurée, tandis que la pluie tombait doucement sur le cloître.",
+    "Au loin, les cloches de Saint-Martin sonnaient complies."
+  ]
+}

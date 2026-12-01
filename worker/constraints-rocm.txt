@@ -1,0 +1,5 @@
+# Pins the AMD ROCm PyTorch build so other installs never swap in a CPU/CUDA torch from PyPI.
+# Use: pip install -c worker/constraints-rocm.txt <pkg>
+torch==2.11.0+rocm7.14.1
+torchaudio==2.11.0+rocm7.14.1
+torchvision==0.26.0+rocm7.14.1
