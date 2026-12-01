@@ -1,0 +1,78 @@
+# --- Secrets & credentials (never commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+client_secret*.json
+token*.json
+secrets/
+worker/secrets/
+
+# --- Voice reference clips (personal; never commit) ---
+voices/reference/
+voices/prepared/
+
+# --- Audio & generated output (never commit) ---
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+*.opus
+*.aac
+*.mp4
+*.mov
+bakeoff/**/*.mp3
+bakeoff/**/*.wav
+output/
+work/
+library_local/
+
+# --- Model weights & caches ---
+models/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.bin
+*.ckpt
+.cache/
+hf_cache/
+
+# --- Runtime state & logs ---
+logs/
+*.log
+worker/state/
+status.json
+
+# --- Python ---
+.venv/
+venv*/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# --- Node / web app ---
+node_modules/
+.parcel-cache/
+coverage/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Claude Code local settings ---
+.claude/settings.local.json
+
+# --- Local config overrides ---
+config.local.toml

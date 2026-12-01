@@ -1,0 +1,397 @@
+# Anagnostes: Architecture
+
+Companion to `SPEC.md` (what) and `CLAUDE.md` (conventions). This file fixes module boundaries, interfaces, and the shared formats' precise rules so tasks can run in parallel. Changing anything in §2 or a `models.py`/`formats.js` interface requires the lead's sign-off.
+
+```
+            ┌──────────────── Google Drive: Anagnostes/ ────────────────┐
+ phone ──►  │ Inbox/   Library/<id>/…   Failed/   state/progress.json  │  ◄── phone/PC browser
+ upload     └────▲─────────────┬──────────────────────────────▲────────┘      (PWA: sync, play)
+                 │ local folder│ API upload (drive.file)      │ API read/write
+          File Explorer drop   │                              │
+                 │      ┌──────┴──────────────────────────────┴──┐
+                 └──────┤ PC worker (Python, GPU)                 │
+                        │ inbox → extract → clean → partition →   │
+                        │ sentences → pronounce → TTS → MP3+JSON  │
+                        │ → manifest → upload → remove Inbox file │
+                        └─────────────────────────────────────────┘
+```
+
+---
+
+## 1. Repository layout
+
+```
+worker/
+  pyproject.toml
+  anagnostes/
+    __init__.py
+    __main__.py          CLI: run | convert <file> | reconvert <id> | status | bakeoff
+    config.py            load config.toml (+ config.local.toml) -> Config dataclass
+    models.py            shared dataclasses (§3.1)               [LEAD OWNS]
+    formats.py           manifest/timing (de)serialization + validation (§2)   [LEAD OWNS]
+    ids.py               item id generation
+    inputs.py            filename prefix parsing ([fr] [simple] …), input type detection
+    extract/
+      __init__.py        extract(path, hints) -> Document; dispatch by type
+      epub.py            EPUB -> Document (chapters, TOC nesting, footnotes)
+      pdf.py             PDF -> Document (header/footer/page-number strip, outline, OCR)
+      html.py            saved HTML -> Document (also used by url.py)
+      text.py            .txt / .md -> Document
+      url.py             fetch URL, extract article body -> Document
+    text/
+      clean.py           shared cleanup: citations, footnote markers, reference-section detection
+      language.py        detect_language(text) -> "en" | "fr"
+      sentences.py       split_sentences(text, lang) -> list[str]
+      partition.py       Document -> list[PartPlan] (+ toc)
+      pronounce.py       load dictionary, apply(text, lang) -> spoken text
+    tts/
+      base.py            TTSEngine protocol (§3.3)
+      registry.py        get_engine(name) -> TTSEngine; lazy load/unload, VRAM policy
+      kokoro_engine.py   Simple engine
+      expressive_*.py    one module per expressive candidate (bake-off), winner kept
+      subproc.py         optional: run an engine in its own venv over stdin/stdout JSON
+    audio/
+      assemble.py        sentence arrays -> part PCM + timing (pauses, sample counts)
+      encode.py          PCM -> MP3 via ffmpeg (mono, 64 kbps)
+      reference.py       reference clip import: convert, trim, normalize, best-window, QC
+    pipeline.py          convert one item end to end, resumable (§3.4)
+    scheduler.py         queue ordering (articles before books, part-granular)
+    drive/
+      auth.py            installed-app OAuth, token storage in secrets/
+      client.py          thin Drive v3 wrapper (list, upload resumable, download, delete, move)
+      layout.py          ensure Anagnostes/ tree; cache folder ids
+      inbox.py           scan local folder + API Inbox, dedupe, stability check
+      library.py         upload a finished item; list library ids
+    service.py           polling loop (every ~30 s), error isolation, Failed/ handling
+    status.py            status file (logs/status.json) + optional tray icon
+  tests/
+    fixtures/            tiny EPUB/PDF/HTML/TXT samples (text only, no audio)
+    test_*.py
+app/
+  index.html
+  manifest.webmanifest
+  sw.js                  app-shell cache only (audio lives in IndexedDB)
+  icons/                 icon.svg + generated PNGs (180, 192, 512, maskable)
+  css/app.css            typography, light/dark via prefers-color-scheme + override
+  js/
+    main.js              boot, routing (library / player / upload / settings), visibility hooks
+    formats.js           parse + validate manifest / timing / progress           [LEAD OWNS]
+    timeline.js          global time <-> (part, sentence) math, pure               [LEAD OWNS]
+    player.js            multi-part audio engine, preload, rate, Media Session     [LEAD OWNS]
+    progress.js          local progress store + merge rules (§2.4)                  [LEAD OWNS]
+    sync.js              library sync + progress sync protocol (§5)                 [LEAD OWNS]
+    source.js            LibrarySource interface: LocalFolderSource, DriveSource
+    drive.js             Drive REST calls used by DriveSource and upload
+    auth.js              Google sign-in / token lifecycle (approach decided in Step 5)
+    store.js             IndexedDB: items, manifests, timings, audio blobs; storage estimate; cleanup
+    ui/library.js        two shelves, per-item progress, "Waiting for PC"
+    ui/reader.js         text view, sentence highlight, auto-scroll, tap-to-seek, footnotes dimmed
+    ui/toc.js            slide-up TOC panel
+    ui/controls.js       transport, speed sheet, sleep timer
+    ui/upload.js         file / URL upload, voice picker
+    ui/settings.js       storage used, theme, sign-in state
+  tests/                 node --test for pure modules (formats, timeline, progress, sync merge)
+bakeoff/                 passage.md, run_bakeoff.py, RESULTS.md
+scripts/                 install-autostart.ps1, uninstall-autostart.ps1, serve-testlib.ps1
+docs/                    google-setup.md, pronunciations.md, voice-clips.md
+testdata/                sample inputs; testdata/library/ = generated local Library for Step 4
+```
+
+---
+
+## 2. Shared formats: precise rules
+
+### 2.1 `manifest.json`
+Exactly the SPEC shape. Additional rules:
+- `id`: `<slug>-<8 hex>` where slug is ≤ 40 chars of the ASCII-folded title and the hex is the first 8 of SHA-256 of the source file bytes. Stable across reconversions, so position and Drive folder survive.
+- `type`: `"book"` or `"article"`. EPUB → book; PDF → book if ≥ 2 parts or ≥ 30 pages, else article; HTML/TXT/MD/URL → article unless they produce ≥ 2 parts.
+- `created`: ISO 8601 UTC with `Z`. Reconversion keeps `created`, and sets an extra field `"converted"` (ISO) — the only addition to the SPEC shape, optional for readers.
+- `totalDuration` = sum of `parts[].duration`, seconds, 1 decimal.
+- `parts[].index` 1-based, contiguous; file names `part-%03d.mp3` / `part-%03d.json` (4 digits if > 999 parts).
+- `toc`: ordered by (part, sentence). `level` 0 is the top. Each part's first entry should point at sentence 0. Empty list ⇒ the app hides the TOC button.
+- The app treats a Library folder as an item **only once `manifest.json` exists**; the worker uploads it last.
+
+### 2.2 `part-NNN.json`
+- `blocks` in reading order. Sentence blocks: `i` 0-based contiguous; `start < end`; `start[i+1] ≥ end[i]`; times in seconds from the start of this part's audio, 2 decimals.
+- A **heading is exactly one sentence block** (never split) and is spoken. The app styles a sentence as a heading when a `toc` entry points at it.
+- `paragraph`: 0-based paragraph index within the part; a heading has its own paragraph index. Several sentences share one paragraph index.
+- Footnote blocks: `{type, text, paragraph}` only; displayed dimmed after the paragraph they belong to (endnotes: at the end of their chapter), never highlighted, never played.
+- The silence after a sentence (pause) belongs to the gap between `end[i]` and `start[i+1]`.
+
+### 2.3 Inbox request files (phone → PC)
+- **Upload:** the original file, name optionally prefixed with tags: `[fr]`, `[en]`, `[simple]`, `[expressive]`, `[expressive:<voice>]`. Tags may be combined: `[fr][expressive] Title.epub`. The phone's voice picker writes the same prefixes.
+- **URL:** a `.url` file (`[InternetShortcut]\nURL=https://…`) or a `.txt` whose only non-blank line is a URL.
+- **Reconvert:** `Inbox/<id>.reconvert.json` = `{"action":"reconvert","id":"<id>","engine":"simple|expressive","voice":"optional"}`. The worker re-runs the item from its cached source (`Library/<id>/source/<original name>` in Drive, also cached locally) and replaces the item in place.
+
+### 2.4 `state/progress.json`
+```json
+{
+  "version": 1,
+  "items": {
+    "<id>": {
+      "part": 3, "sentence": 41, "offset": 812.37,
+      "speed": 1.3,
+      "finishedAt": null,
+      "updated": "2026-12-01T20:15:03.120Z",
+      "device": "iphone"
+    }
+  }
+}
+```
+- `offset` = seconds into that part. `sentence` lets a position survive reconversion in another voice (re-seek by sentence when the item's `converted` differs from what the device last saw).
+- Merge rule: **per item, newest `updated` wins**; items are never deleted from the file by a merge. Writers read-merge-write with the Drive file's `version`/etag check and retry on conflict.
+
+---
+
+## 3. PC worker
+
+### 3.1 Data classes (`models.py`)
+```python
+Lang = Literal["en", "fr"]
+EngineName = Literal["simple", "expressive"]
+
+@dataclass
+class Heading:   title: str; level: int                 # level 0 = top
+@dataclass
+class Paragraph: text: str                              # display text; footnote markers already removed
+@dataclass
+class Footnote:  text: str                              # display only, never spoken
+Block = Heading | Paragraph | Footnote
+
+@dataclass
+class Chapter:
+    title: str | None
+    level: int
+    blocks: list[Block]           # first block is usually the chapter Heading
+
+@dataclass
+class Document:
+    title: str
+    author: str | None
+    source_type: Literal["epub", "pdf", "html", "txt", "md", "url"]
+    chapters: list[Chapter]       # an article is one Chapter
+    language: Lang | None = None  # extractor may set it; else detected
+
+@dataclass
+class ItemHints:                  # from filename prefixes / reconvert request
+    language: Lang | None
+    engine: EngineName | None
+    voice: str | None
+
+@dataclass
+class SentenceUnit:  display: str; spoken: str; paragraph: int
+@dataclass
+class FootnoteUnit:  text: str; paragraph: int
+Unit = SentenceUnit | FootnoteUnit
+
+@dataclass
+class TocEntry:  title: str; level: int; part: int; sentence: int
+
+@dataclass
+class PartPlan:  index: int; title: str; units: list[Unit]
+
+@dataclass
+class ItemPlan:
+    id: str; title: str; author: str | None
+    type: Literal["book", "article"]; language: Lang
+    engine: EngineName; voice: str
+    parts: list[PartPlan]; toc: list[TocEntry]
+    source_name: str; source_sha256: str
+
+@dataclass
+class PartResult:  index: int; title: str; mp3: Path; timing: Path; duration: float
+```
+
+### 3.2 Module functions
+```python
+# extract/__init__.py
+def extract(path: Path) -> Document                     # raises ExtractError(msg) on failure
+# each extractor: def extract_<type>(path: Path) -> Document
+# url.py:         def extract_url(url: str) -> Document
+
+# inputs.py
+def parse_hints(filename: str) -> tuple[ItemHints, str]  # (hints, filename without tags)
+def detect_input(path: Path) -> Literal["epub","pdf","html","txt","md","url"]  # .txt with only a URL → "url"
+
+# text/clean.py
+def strip_citations(text: str) -> str                   # (Smith 2019, 45), (ibid.), (ibid., 12), (cf. …)
+def is_reference_section(title: str) -> bool            # Bibliography, References, Works Cited, Bibliographie, …
+def normalize_whitespace(text: str) -> str
+
+# text/language.py
+def detect_language(text: str) -> Lang                  # en | fr, default en
+
+# text/sentences.py
+def split_sentences(text: str, lang: Lang) -> list[str] # abbreviation-safe: St. cf. e.g. i.e. Mr. Dr. p. pp. vol. M. Mme …
+
+# text/pronounce.py
+class Pronouncer:
+    @classmethod
+    def load(cls, path: Path) -> "Pronouncer"
+    def apply(self, text: str, lang: Lang) -> str        # whole-word, case-aware; returns spoken text
+
+# text/partition.py
+def plan_item(doc: Document, hints: ItemHints, cfg: Config,
+              source: Path, pron: Pronouncer) -> ItemPlan
+# splits chapters > ~45 min (estimated from char count × engine chars/sec) at section breaks
+
+# audio/assemble.py
+def assemble_part(sentences: list[np.ndarray], sample_rate: int,
+                  paragraph_breaks: list[bool], cfg: AudioConfig) -> tuple[np.ndarray, list[tuple[float, float]]]
+# audio/encode.py
+def encode_mp3(pcm: np.ndarray, sample_rate: int, out: Path, cfg: AudioConfig) -> float  # returns duration
+# audio/reference.py
+def prepare_reference(src: Path, out_dir: Path, target_sr: int) -> ReferenceReport  # wav + QC findings
+
+# formats.py
+def write_timing(path: Path, units: list[Unit], times: list[tuple[float, float]]) -> None
+def write_manifest(path: Path, plan: ItemPlan, parts: list[PartResult], created: str) -> None
+def validate_manifest(obj: dict) -> list[str]           # error strings; [] = valid
+def validate_timing(obj: dict) -> list[str]
+
+# pipeline.py
+def convert_item(source: Path, hints: ItemHints, cfg: Config, out_dir: Path,
+                 should_yield: Callable[[], bool] = lambda: False) -> ConvertResult
+# ConvertResult.status: "done" | "yielded" (paused between parts for a higher-priority item)
+
+# drive/*.py
+class Drive:  # client.py
+    def ensure_layout(self) -> Layout                    # folder ids for root, Inbox, Library, Failed, state
+    def list_inbox(self) -> list[DriveFile]
+    def download(self, file_id: str, dest: Path) -> Path
+    def upload_item(self, item_dir: Path, item_id: str) -> None   # parts first, manifest last; idempotent
+    def move_to_failed(self, ...) -> None
+    def delete(self, file_id: str) -> None
+```
+
+### 3.3 TTS engine interface (`tts/base.py`)
+```python
+class TTSEngine(Protocol):
+    name: EngineName                    # "simple" | "expressive"
+    model_id: str                       # e.g. "kokoro-82m", "chatterbox"
+    sample_rate: int
+    def load(self) -> None              # move weights to GPU
+    def unload(self) -> None            # free VRAM
+    def voices(self, lang: Lang) -> list[str]
+    def synthesize(self, text: str, voice: str, lang: Lang, speed: float = 1.0) -> np.ndarray
+        # mono float32 in [-1, 1] at self.sample_rate, no leading/trailing silence beyond ~50 ms
+```
+Both engines feed the same `assemble_part` → `encode_mp3` path, so output format is identical by construction. Timing comes from sample counts, never from the MP3.
+
+### 3.4 Pipeline, resumability, queue
+- Work dir: `work/<id>/` holds `plan.json` (serialized ItemPlan), `source/<original>`, finished `part-NNN.mp3/json`, and `part-NNN.chunks/NNNN.npy` checkpoints every ~50 sentences. On restart, finished parts are skipped and a partial part resumes from its last chunk.
+- A part counts as finished only after its MP3 and JSON are written to temp names and atomically renamed.
+- Upload is idempotent (skips files already in Drive with the same size); manifest last; then the Inbox file is deleted and `work/<id>/` is pruned except `source/`.
+- **Scheduler:** queue ordered by (priority, arrival). Articles priority 0, books priority 1. Between parts, `should_yield()` returns true if a higher-priority item is waiting; the book's state stays in `work/` and it resumes afterwards.
+- **Errors:** any exception in one item ⇒ copy the source to `Failed/<name>/`, write `error.txt` (what failed, the stage, the short traceback, and a hint), remove from Inbox, continue.
+
+### 3.5 Inbox scanning and the drive.file rules
+- API Inbox (files the PWA uploaded; same Cloud project ⇒ visible) is authoritative, keyed by Drive file id.
+- Local Inbox = the Drive for Desktop mirror (auto-detected `G:\My Drive\Anagnostes\Inbox`, overridable in config). Phone uploads also appear here, so local files whose (name, size) match an API-visible Inbox file are ignored. A local file is processed only after its size is unchanged across two polls.
+- Library output is **only ever written through the API**, never into the local mirror.
+- The worker creates `Anagnostes/` via the API on first run and stores folder ids in `worker/state/layout.json`. A manually created `Anagnostes` folder would be invisible to it, so docs tell the human not to make one.
+
+### 3.6 Engine isolation
+If an expressive model's dependencies conflict with Kokoro's, it runs in `.venv-<model>` as `python -m anagnostes.tts.subproc <module>`; `subproc.py` exposes the same `TTSEngine` protocol over stdin/stdout JSON lines with PCM in temp `.npy` files. Decided per model during Step 1.
+
+### 3.7 Config (`config.toml`)
+Sections: `[paths]` (local inbox, work dir, log dir), `[poll]` (interval_s = 30), `[engines.simple]` (model, voice_en, voice_fr, speed), `[engines.expressive]` (model, default_voice, speed, languages), `[defaults]` (book_engine = "expressive", article_engine = "simple"), `[audio]` (bitrate = "64k", sentence_pause_s, paragraph_pause_s, heading_pause_s), `[parts]` (max_minutes = 45), `[gpu]` (unload_idle_s). `config.local.toml` overrides any key.
+
+### 3.8 Autostart and status
+Task Scheduler entry "Anagnostes Worker" at logon, running `pythonw -m anagnostes run` from the repo (no console window). Logs to `logs/worker.log` (rotating). `logs/status.json` = `{state: idle|converting|error, item, part, progress, updated}`; optional tray icon (pystray) reads the same state.
+
+---
+
+## 4. Web app
+
+### 4.1 Pure-logic interfaces (lead-owned, tested with `node --test`)
+```js
+// formats.js
+export function parseManifest(json) -> Manifest            // throws FormatError with a message
+export function parseTiming(json) -> Timing
+export function parseProgress(json) -> ProgressFile
+
+// timeline.js — one continuous timeline across parts
+export class Timeline {
+  constructor(manifest, timingsByPart)                     // timings may load lazily; durations from manifest
+  totalDuration
+  toGlobal(part, offset) -> seconds
+  fromGlobal(seconds) -> { part, offset }
+  sentenceAt(part, offset) -> i | -1                       // binary search over starts
+  sentencePosition(part, i) -> offset
+  tocWithDurations() -> [{ ...entry, start, duration, finished(globalPos) }]
+}
+
+// progress.js
+export function mergeProgress(local, remote) -> ProgressFile   // per item, newest `updated` wins
+```
+
+### 4.2 Player (`player.js`)
+- Two `<audio>` elements, A and B. The current part plays on one; the next part's blob URL is assigned to the other and `load()`ed when ≤ 30 s remain (or immediately for short parts). On `ended`, swap and `play()` within the same task, so iOS keeps the media session alive in the background.
+- `playbackRate` = chosen speed, with `preservesPitch = true` (plus `webkitPreservesPitch` fallback) set on both elements.
+- Highlighting is driven by `requestAnimationFrame` while visible and `timeupdate` while hidden; it reads `currentTime` and asks `Timeline.sentenceAt`, so it stays in sync at any rate.
+- Media Session: title = item title, artist = author, album = current TOC chapter; handlers for play, pause, seekbackward/forward (15 s), previoustrack/nexttrack (= previous/next chapter), seekto. `setPositionState` uses **global** duration/position.
+- Events out: `position(part, offset, sentence)`, `partchange`, `ended`, `error`. The UI never touches the audio elements directly.
+
+### 4.3 Storage (`store.js`)
+IndexedDB `anagnostes` with stores `items` (manifest + local state), `timings`, `audio` (Blob per part), `meta`. Calls `navigator.storage.persist()` on first sync. Cleanup: delete audio/timings for items whose `finishedAt` is more than 7 days old; keep the manifest so the item still shows and re-downloads on open.
+
+### 4.4 Library sources (`source.js`)
+```js
+interface LibrarySource {
+  listItems() -> [{ id, manifestUpdated }]
+  getManifest(id) -> Manifest
+  getTiming(id, part) -> Timing
+  getAudio(id, part) -> Blob
+  readProgress() -> ProgressFile; writeProgress(ProgressFile, etag?)
+  listInbox() -> [{ name, created }]               // "Waiting for PC"
+  upload(file | url, { engine, voice, language }) // writes Inbox with prefixes (§2.3)
+  requestReconvert(id, engine, voice?)
+}
+```
+`LocalFolderSource` reads a static `testdata/library/` served by a local web server (Step 4). `DriveSource` uses `drive.js` (Step 5).
+
+### 4.5 Auth (`auth.js`), decided in Step 5
+Must survive iOS standalone-PWA limits. The module exposes `getAccessToken({ interactive }) -> token | null` so nothing else cares which approach wins. Options are listed under "Open questions" in the Step 0 plan.
+
+---
+
+## 5. Sync protocol (app)
+On launch and on `visibilitychange` → visible:
+1. `getAccessToken({interactive:false})`; if none, use offline data and show a small "Sign in to sync" chip.
+2. List `Library/` folders that have `manifest.json`; for new or changed items (manifest `modifiedTime`), fetch the manifest and timings, then audio parts in order (first part first so playback can start early).
+3. Read `state/progress.json`, merge with local (§2.4), write back if local had newer entries.
+4. List `Inbox/` for "Waiting for PC" entries (only phone uploads are visible to the app).
+5. Run storage cleanup (§4.3).
+Progress is also written (debounced ~15 s) on pause, part change, and `pagehide`.
+
+---
+
+## 6. Parallel work map
+
+Files owned by a task are not touched by any other task running at the same time. Lead-owned files (`models.py`, `formats.py`, `formats.js`, `timeline.js`, `player.js`, `progress.js`, `sync.js`) are written by the lead before dependent tasks start.
+
+| Step | Task | Files | Runs in parallel with |
+|---|---|---|---|
+| 1 | Env check | none (report) | — |
+| 1 | Kokoro engine | `tts/base.py`, `tts/kokoro_engine.py`, `tts/registry.py` | expressive engines |
+| 1 | Expressive engine × N | `tts/expressive_<model>.py` (+ own venv) | Kokoro, each other |
+| 1 | Reference clip prep + QC | `audio/reference.py` | engines |
+| 1 | Bake-off runner | `bakeoff/*` | after engines |
+| 2 | TXT end to end | `extract/text.py`, `text/sentences.py`, `text/partition.py`, `audio/*`, `pipeline.py`, `__main__.py` | — (spine of the worker) |
+| 3 | EPUB | `extract/epub.py`, `tests/test_epub.py` | PDF, URL/HTML, French, Pronounce |
+| 3 | PDF + OCR | `extract/pdf.py`, `tests/test_pdf.py` | EPUB, URL/HTML, French, Pronounce |
+| 3 | HTML + URL | `extract/html.py`, `extract/url.py`, tests | EPUB, PDF, French, Pronounce |
+| 3 | Citations/footnote cleanup | `text/clean.py`, tests | all extractors (they call it) |
+| 3 | French | `text/language.py`, French rules in `text/sentences.py`, engine voice mapping | EPUB, PDF, URL, Pronounce |
+| 3 | Pronunciation | `text/pronounce.py`, `pronunciations.toml`, `docs/pronunciations.md` | all of the above |
+| 4 | Test library generator | `scripts/make-testlib.py`, `testdata/` | app UI tasks |
+| 4 | Reader + highlight | `app/js/ui/reader.js`, CSS section | TOC, controls, library UI |
+| 4 | TOC panel | `app/js/ui/toc.js` | reader, controls, library |
+| 4 | Controls + speed + sleep | `app/js/ui/controls.js` | reader, TOC, library |
+| 4 | Library shelves + store | `app/js/ui/library.js`, `app/js/store.js` | reader, TOC, controls |
+| 4 | PWA shell + icon | `index.html`, `manifest.webmanifest`, `sw.js`, `icons/` | all UI |
+| 5 | Worker Drive integration | `worker/anagnostes/drive/*`, `service.py`, `scheduler.py` | app Drive side |
+| 5 | App Drive + auth + upload | `app/js/drive.js`, `auth.js`, `ui/upload.js`, `ui/settings.js` | worker Drive side |
+| 5 | Google setup guide | `docs/google-setup.md` | everything |
+| 6 | Autostart + status/tray | `scripts/*autostart*.ps1`, `status.py` | Pages deploy |
