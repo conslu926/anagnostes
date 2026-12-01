@@ -61,7 +61,10 @@ WINDOW_MAX_S = 30.0
 WINDOW_PREF_LO_S = 20.0  # preferred length range
 WINDOW_PREF_HI_S = 25.0
 EDGE_PAD_S = 0.2  # silence left before/after the speech in the cut
-DENOISE_DEFAULT = 0.0  # fraction of steady noise removed by default (0 = off); see _denoise
+DENOISE_AUTO = -1.0  # sentinel strength: denoise only when the chosen window is noisy
+DENOISE_AUTO_BELOW_DB = 35.0  # ... i.e. speech less than this far above the background
+DENOISE_AUTO_STRENGTH = 0.9  # chosen by ear on the outdoor Caine clip (0.75 left audible hiss)
+DENOISE_DEFAULT = DENOISE_AUTO  # see _denoise
 DENOISE_CONTEXT_S = 60.0  # learn the noise from pauses up to this far either side of the window
 DENOISE_MIN_PROFILE_S = 2.0  # need at least this much pause audio to model the noise
 TARGET_LUFS = -20.0
@@ -219,8 +222,8 @@ def _clip_finding(y: np.ndarray, scope: str) -> QcFinding | None:
     return None
 
 
-def _snr_finding(db: np.ndarray, speech: np.ndarray, scope: str) -> QcFinding | None:
-    """Speech-vs-pause energy of the given frames."""
+def _snr_db(db: np.ndarray, speech: np.ndarray) -> tuple[float, bool] | None:
+    """Speech-vs-pause energy (dB) of the given frames, and whether it is rough (few pauses)."""
     if speech.sum() < 10:
         return None
     power = 10 ** (db / 10)
@@ -229,7 +232,15 @@ def _snr_finding(db: np.ndarray, speech: np.ndarray, scope: str) -> QcFinding | 
     if rough:  # no real pauses: fall back to the quietest frames
         pm = db <= np.percentile(db, 10)
     snr = 10 * np.log10(power[speech].mean() / max(power[pm].mean(), 1e-12))
-    snr = float(min(snr, 80.0))
+    return float(min(snr, 80.0)), bool(rough)
+
+
+def _snr_finding(db: np.ndarray, speech: np.ndarray, scope: str) -> QcFinding | None:
+    """Speech-vs-pause energy of the given frames, as a finding."""
+    measured = _snr_db(db, speech)
+    if measured is None:
+        return None
+    snr, rough = measured
     note = " (rough: almost no pauses to measure)" if rough else ""
     if snr < SNR_FAIL_DB:
         return QcFinding("noise", "fail", f"Very noisy {scope}: speech is only {snr:.0f} dB "
@@ -282,9 +293,10 @@ def _qc(y: np.ndarray, an: _Analysis) -> tuple[list[QcFinding], float]:
             prom = _tonal_prominence(y, an)
             if prom >= TONAL_PROMINENCE_DB:
                 out.append(QcFinding("background_sound", "warn", "Tonal sound in the pauses "
-                                     f"(peaks {prom:.0f} dB above the background: probably "
-                                     "music, a hum or a held note). The clone may reproduce it. "
-                                     "Use a clip with no music under the voice."))  # fmt: skip
+                                     f"(peaks {prom:.0f} dB above the background: music, a hum, "
+                                     "a held note, or steady outdoor or machine sound). The "
+                                     "clone may reproduce it. Prefer a clip recorded indoors "
+                                     "with nothing playing."))  # fmt: skip
 
     # Echo / reverb (heuristic): level left 0.2 s after a clear speech end
     ratios = []
@@ -652,8 +664,12 @@ def _prepare(report: ReferenceReport, out_dir: Path, target_sr: int, transcribe:
     if any(f.severity == "fail" for f in fnd):
         return
 
-    if denoise > 0:
-        seg = _denoise(seg, src, target_sr, an, start_s, dur_s, denoise, fnd)
+    strength = denoise
+    if denoise == DENOISE_AUTO:  # only clean up clips that need it
+        measured = _snr_db(an.db[s:e], an.speech[s:e])
+        strength = DENOISE_AUTO_STRENGTH if measured and measured[0] < DENOISE_AUTO_BELOW_DB else 0
+    if strength > 0:
+        seg = _denoise(seg, src, target_sr, an, start_s, dur_s, strength, fnd)
 
     fade = min(int(0.01 * target_sr), len(seg) // 2)
     if fade:
@@ -712,11 +728,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", type=Path, help="default: all of voices/reference/")
     ap.add_argument("--out", type=Path, default=None, help="default: voices/prepared/")
     ap.add_argument("--no-transcribe", action="store_true")
-    ap.add_argument("--denoise", type=float, default=DENOISE_DEFAULT, metavar="STRENGTH",
-                    help="remove steady background noise, 0-1 (0.75 natural, 0.9 strong)")
+    ap.add_argument("--denoise", default="auto", metavar="STRENGTH",
+                    help="remove steady background noise: 'auto' (default: strength "
+                         f"{DENOISE_AUTO_STRENGTH} when speech is under {DENOISE_AUTO_BELOW_DB:.0f} "
+                         "dB above the noise), 'off', or 0-1 (0.75 natural, 0.9 strong)")
     args = ap.parse_args(argv)
-    if not 0.0 <= args.denoise <= 1.0:
-        ap.error("--denoise must be between 0 and 1")
+    if args.denoise == "auto":
+        args.denoise = DENOISE_AUTO
+    elif args.denoise == "off":
+        args.denoise = 0.0
+    else:
+        try:
+            args.denoise = float(args.denoise)
+        except ValueError:
+            ap.error("--denoise must be auto, off, or a number from 0 to 1")
+        if not 0.0 <= args.denoise <= 1.0:
+            ap.error("--denoise must be auto, off, or a number from 0 to 1")
     root = _repo_root()
     ref_dir = root / "voices" / "reference"
     files = args.files or sorted(

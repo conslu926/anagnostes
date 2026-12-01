@@ -132,10 +132,17 @@ def test_denoise_lowers_noise_floor(tmp_path):
         pw = 10 ** (an.db / 10)
         return 10 * np.log10(pw[ref._pause_mask(an.speech)].mean() / pw[an.speech].mean())
 
-    plain = ref.prepare_reference(src, tmp_path / "a", target_sr=SR, transcribe=False)
+    plain = ref.prepare_reference(src, tmp_path / "a", target_sr=SR, transcribe=False,
+                                  denoise=0.0)
     clean = ref.prepare_reference(src, tmp_path / "b", target_sr=SR, transcribe=False,
                                   denoise=0.75)
     assert "denoised" in codes(clean, "info") and "denoised" not in codes(plain)
+    # Default (auto) cleans this noisy clip at the strong setting...
+    auto = ref.prepare_reference(src, tmp_path / "c", target_sr=SR, transcribe=False)
+    assert any(f.code == "denoised" and "0.90" in f.message for f in auto.findings)
+    # ...but leaves a clean clip alone.
+    quiet = prep(tmp_path, make_speech(45), name="quiet")
+    assert "denoised" not in codes(quiet)
     # Pause frames include speech tails, so the measured drop is smaller than the real one
     # (5.7 dB here; 9 dB on a real outdoor recording at the same strength).
     assert pause_floor(clean.wav) < pause_floor(plain.wav) - 4

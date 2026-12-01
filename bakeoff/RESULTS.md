@@ -82,5 +82,5 @@ Engine-specific:
 - **French:** Kokoro `ff_siwis` (chosen over the cloned voice).
 - **Expressive:** Qwen3-TTS 1.7B. The Caine reference was recorded outdoors and the clone
   carried its soft white noise. Steady-noise removal on the reference (`--denoise`) lowered
-  the clone's quiet floor by 8 dB (strength 0.75) and 14 dB (0.9); the human picks between
-  `qwen3-1.7b-_caine_dn75-en` and `qwen3-1.7b-_caine_dn90-en`.
+  the clone's quiet floor by 8 dB (strength 0.75) and 14 dB (0.9); the human chose **strong (0.9)**. Reference prep now applies it automatically when the
+  voice is less than 35 dB above the noise (`--denoise auto`, the default).
