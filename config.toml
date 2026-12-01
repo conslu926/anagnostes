@@ -13,7 +13,7 @@ speed = 1.0
 
 [engines.expressive]
 model = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-default_voice = "Sir_Michael_Caine"   # a prepared voice in voices/prepared/
+default_voice = "me"                  # a prepared voice in voices/prepared/ (me_dialogue = its dialogue voice)
 languages = ["en"]                    # French items fall back to engines.simple.voice_fr
 batch = 8
 char_budget = 1600                    # (longest chars in batch) x (batch size) limit

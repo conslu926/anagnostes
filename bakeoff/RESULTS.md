@@ -24,6 +24,8 @@ Each job writes `bakeoff\out\<engine>-<voice>-<lang>\clip.mp3` (and the full-qua
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _caine_dn90 | en | 107.72 | 32.23 | 3.34 | 9.24 | 9.51 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _standin | en | 99.08 | 28.29 | 3.5 | 8.62 | 9.44 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | _standin | fr | 26.94 | 17.47 | 1.54 | 7.14 | 12.47 | ok |
+| qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | me | en | 101.08 | 29.74 | 3.4 | 9.24 | 9.35 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
+| qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | me_dialogue | en | 90.92 | 27.9 | 3.26 | 9.24 | 9.67 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | Sir_Michael_Caine | en | 110.44 | 31.0 | 3.56 | 9.24 | 9.6 | batch plan [8, 8, 2]; 18 synthesis units; 2 long sentences split at clauses (max 160 chars, 0.08s joins) |
 | qwen3-1.7b | Qwen/Qwen3-TTS-12Hz-1.7B-Base | Sir_Michael_Caine | fr | 31.02 | 16.16 | 1.92 | 7.69 | 9.49 | batch plan [5]; 5 synthesis units; 0 long sentences split at clauses (max 160 chars, 0.08s joins) |
 <!-- results:end -->
@@ -84,3 +86,6 @@ Engine-specific:
   carried its soft white noise. Steady-noise removal on the reference (`--denoise`) lowered
   the clone's quiet floor by 8 dB (strength 0.75) and 14 dB (0.9); the human chose **strong (0.9)**. Reference prep now applies it automatically when the
   voice is less than 35 dB above the noise (`--denoise auto`, the default).
+- **Later the same day:** the Caine voice was retired from the build (clip moved to
+  `voices/unused/`). The expressive voice is now the human's own recording, `me` (narration,
+  45 dB above background) with `me_dialogue` as its dialogue voice: 3.4x real time, 9.2 GB.
