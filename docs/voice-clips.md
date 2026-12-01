@@ -103,6 +103,38 @@ hand-span from your mouth and to one side. The recording is saved under
 
 ---
 
+## Optional second take: your dialogue voice
+
+The clone copies the delivery of the 10 to 30 seconds it learns from, so keep **take 1**
+(above) as plain narration, with the dialogue read lightly. If you want quoted speech in
+books read with a little more character, record a **second, separate take** of the lines
+below, doing the slightly different voice you use for dialogue. Keep it natural: a shift
+in energy and colour, not a cartoon. Follow the same steps (quiet room, 3 seconds of
+silence at each end), and name it after the first take with `_dialogue` added, for example
+`me_dialogue`.
+
+> "You'll catch your death up there. Come down and have some tea."
+>
+> "In a minute. I want to count them."
+>
+> "Well? How many?"
+>
+> "Seven. All of them."
+>
+> "Did you see the Kittiwake? She was limping like an old dog, but she made it."
+>
+> "Of course she made it. Tom Harper has never lost a boat in his life, and he isn't going
+> to start tonight."
+>
+> "Will you stop fussing and sit down? The tea's going cold, and I'm not making another pot."
+>
+> "Listen. Can you hear that? Nothing. Nothing at all. I'd almost forgotten what quiet
+> sounds like."
+>
+> "Tomorrow, then. We'll mend the nets tomorrow, when the light's better."
+
+---
+
 ## Other people's voices (clips you find)
 - One speaker only, talking continuously for at least 30 seconds.
 - No music, sound effects, laughter or audience noise.
