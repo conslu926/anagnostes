@@ -18,6 +18,8 @@ languages = ["en"]                    # French items fall back to engines.simple
 batch = 8
 char_budget = 1600                    # (longest chars in batch) x (batch size) limit
 max_chunk_chars = 160                 # long sentences are synthesized in clause chunks
+dialogue = true                       # quoted speech uses "<voice>_dialogue" when it is prepared
+dialogue_suffix = "_dialogue"
 speed = 1.0
 
 [audio]

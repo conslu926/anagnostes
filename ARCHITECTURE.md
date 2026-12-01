@@ -119,7 +119,7 @@ Exactly the SPEC shape. Additional rules:
 - The silence after a sentence (pause) belongs to the gap between `end[i]` and `start[i+1]`.
 
 ### 2.3 Inbox request files (phone → PC)
-- **Upload:** the original file, name optionally prefixed with tags: `[fr]`, `[en]`, `[simple]`, `[expressive]`, `[expressive:<voice>]`. Tags may be combined: `[fr][expressive] Title.epub`. The phone's voice picker writes the same prefixes.
+- **Upload:** the original file, name optionally prefixed with tags: `[fr]`, `[en]`, `[simple]`, `[expressive]`, `[expressive:<voice>]`, `[nodialogue]`. Tags may be combined: `[fr][expressive] Title.epub`. The phone's voice picker writes the same prefixes.
 - **URL:** a `.url` file (`[InternetShortcut]\nURL=https://…`) or a `.txt` whose only non-blank line is a URL.
 - **Reconvert:** `Inbox/<id>.reconvert.json` = `{"action":"reconvert","id":"<id>","engine":"simple|expressive","voice":"optional"}`. The worker re-runs the item from its cached source (`Library/<id>/source/<original name>` in Drive, also cached locally) and replaces the item in place.
 
@@ -177,9 +177,20 @@ class ItemHints:                  # from filename prefixes / reconvert request
     language: Lang | None
     engine: EngineName | None
     voice: str | None
+    dialogue: bool = True         # [nodialogue] prefix sets False
+
+Role = Literal["narration", "dialogue"]
 
 @dataclass
-class SentenceUnit:  display: str; spoken: str; paragraph: int
+class Segment:                    # one piece of a sentence, spoken in one voice
+    text: str                     # spoken text (pronunciation dictionary already applied)
+    role: Role
+
+@dataclass
+class SentenceUnit:
+    display: str                  # exactly what the reader shows and highlights
+    segments: list[Segment]       # what is spoken, in order; joined without a sentence pause
+    paragraph: int
 @dataclass
 class FootnoteUnit:  text: str; paragraph: int
 Unit = SentenceUnit | FootnoteUnit
@@ -195,6 +206,7 @@ class ItemPlan:
     id: str; title: str; author: str | None
     type: Literal["book", "article"]; language: Lang
     engine: EngineName; voice: str
+    dialogue_voice: str | None    # "<voice>_dialogue" if prepared and enabled, else None
     parts: list[PartPlan]; toc: list[TocEntry]
     source_name: str; source_sha256: str
 
@@ -223,6 +235,19 @@ def detect_language(text: str) -> Lang                  # en | fr, default en
 
 # text/sentences.py
 def split_sentences(text: str, lang: Lang) -> list[str] # abbreviation-safe: St. cf. e.g. i.e. Mr. Dr. p. pp. vol. M. Mme …
+
+# text/dialogue.py
+def split_dialogue(sentence: str, lang: Lang) -> list[Segment]
+# quoted speech -> role "dialogue", the rest -> "narration"; quote marks themselves are dropped
+# from the spoken text. Handles " " ' ' « » and French em-dash dialogue; never treats an
+# apostrophe (don't, l'abbaye, the Joneses') as a quote; a quote left open at the end of a
+# sentence carries over to the next sentence of the same paragraph. Returns one narration
+# segment when there are no quotes.
+
+# text/chunking.py
+def chunk_for_synthesis(seg: Segment, max_chars: int) -> list[Segment]
+# splits a long segment at clause punctuation (then word boundaries); same role on every chunk.
+# Autoregressive TTS time grows with the longest item in a batch (bake-off: 1.05x -> 3.5x).
 
 # text/pronounce.py
 class Pronouncer:
@@ -275,8 +300,13 @@ class TTSEngine(Protocol):
     def voices(self, lang: Lang) -> list[str]
     def synthesize(self, text: str, voice: str, lang: Lang, speed: float = 1.0) -> np.ndarray
         # mono float32 in [-1, 1] at self.sample_rate, no leading/trailing silence beyond ~50 ms
+    def synthesize_batch(self, texts: list[str], voice: str, lang: Lang,
+                         speed: float = 1.0) -> list[np.ndarray]
+        # same output contract per text; Kokoro loops, Qwen3 batches (length-aware, §7)
 ```
 Both engines feed the same `assemble_part` → `encode_mp3` path, so output format is identical by construction. Timing comes from sample counts, never from the MP3.
+
+**Synthesis units.** The pipeline flattens a part into synthesis units: every segment of every sentence, after `chunk_for_synthesis`, tagged with (sentence index, role). Units are batched per voice (narration units with `voice`, dialogue units with `dialogue_voice`), synthesized, then reassembled in order: the pieces of one sentence are joined with a short gap (~0.08 s within a role, ~0.15 s at a narration/dialogue switch), and the sentence's `start`/`end` span all its pieces. The Simple engine (Kokoro) ignores roles and reads everything with its one voice. Nothing in the timing or manifest formats changes.
 
 ### 3.4 Pipeline, resumability, queue
 - Work dir: `work/<id>/` holds `plan.json` (serialized ItemPlan), `source/<original>`, finished `part-NNN.mp3/json`, and `part-NNN.chunks/NNNN.npy` checkpoints every ~50 sentences. On restart, finished parts are skipped and a partial part resumes from its last chunk.
@@ -378,13 +408,14 @@ Files owned by a task are not touched by any other task running at the same time
 | 1 | Expressive engine × N | `tts/expressive_<model>.py` (+ own venv) | Kokoro, each other |
 | 1 | Reference clip prep + QC | `audio/reference.py` | engines |
 | 1 | Bake-off runner | `bakeoff/*` | after engines |
-| 2 | TXT end to end | `extract/text.py`, `text/sentences.py`, `text/partition.py`, `audio/*`, `pipeline.py`, `__main__.py` | — (spine of the worker) |
+| 2 | TXT end to end | `extract/text.py`, `text/sentences.py`, `text/chunking.py`, `text/partition.py`, `tts/*`, `audio/assemble.py`, `audio/encode.py`, `pipeline.py`, `__main__.py` | — (spine of the worker; segments are all "narration" until Step 3) |
 | 3 | EPUB | `extract/epub.py`, `tests/test_epub.py` | PDF, URL/HTML, French, Pronounce |
 | 3 | PDF + OCR | `extract/pdf.py`, `tests/test_pdf.py` | EPUB, URL/HTML, French, Pronounce |
 | 3 | HTML + URL | `extract/html.py`, `extract/url.py`, tests | EPUB, PDF, French, Pronounce |
 | 3 | Citations/footnote cleanup | `text/clean.py`, tests | all extractors (they call it) |
 | 3 | French | `text/language.py`, French rules in `text/sentences.py`, engine voice mapping | EPUB, PDF, URL, Pronounce |
 | 3 | Pronunciation | `text/pronounce.py`, `pronunciations.toml`, `docs/pronunciations.md` | all of the above |
+| 3 | Dialogue voice | `text/dialogue.py`, tests; pipeline wiring of `dialogue_voice` | all of the above |
 | 4 | Test library generator | `scripts/make-testlib.py`, `testdata/` | app UI tasks |
 | 4 | Reader + highlight | `app/js/ui/reader.js`, CSS section | TOC, controls, library UI |
 | 4 | TOC panel | `app/js/ui/toc.js` | reader, controls, library |
@@ -405,7 +436,11 @@ Files owned by a task are not touched by any other task running at the same time
   each in its own venv if needed, run serially by `bakeoff/run_bakeoff.py` -> `bakeoff/out/`
   (gitignored audio) and `bakeoff/RESULTS.md`.
 - Expressive engines are batch-capable (Qwen3-TTS: ~0.65x real time at batch 1, ~3.8x at
-  batch 8, ~7.7 GB). The production `TTSEngine` will gain an optional
-  `synthesize_batch(texts, voice, lang) -> list[np.ndarray]` once the winner is chosen.
+  batch 8, ~7.7 GB), hence `synthesize_batch` in §3.3. Length-aware batching and clause
+  chunking (`bakeoff/engines/qwen3.py`: `plan_batches`, `split_for_synthesis`) move into
+  `tts/` and `text/chunking.py` in Step 2.
 - Prepared reference voices live in `voices/prepared/<name>.wav` + `<name>.txt` (transcript,
-  needed by Qwen3-TTS's in-context cloning) + `<name>.qc.json`.
+  needed by Qwen3-TTS's in-context cloning) + `<name>.qc.json`. A voice's dialogue variant is
+  `<name>_dialogue.*`. Reference prep removes steady noise automatically (`--denoise auto`).
+- Decisions: Simple = Kokoro `bm_lewis`; French = Kokoro `ff_siwis`; Expressive = Qwen3-TTS
+  1.7B Base (English only).

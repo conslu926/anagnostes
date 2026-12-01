@@ -50,7 +50,8 @@ Anagnostes/
   - **Expressive voice:** an expressive open model with **voice cloning**, imitating a voice from a reference recording the human supplies (`voices/reference/*.wav`, clean speech, roughly 10 to 30 seconds, no music or background noise). Candidates to evaluate: Qwen3-TTS, Fish Audio S2 Pro, Chatterbox Multilingual V3 (retired by its maintainers in August 2026; include only if it runs easily), and any newer open model that beats them on the TTS Arena / Speech Arena leaderboards at build time. Check each candidate's license allows personal use and that it runs on this GPU (AMD/ROCm on Windows: no CUDA, no flash-attn, no Triton). Output in the cloned voice is for personal listening only.
   - **Bake-off before building further:** render the same ~2 minute test passage (include dialogue, a Latin phrase, a long academic sentence, and a footnote marker) with each Kokoro British male voice and with each expressive candidate using the reference clip. Report conversion speed (seconds of audio per second of compute) and VRAM use for each. The human picks the winners by ear.
   - **Per-upload choice:** default engine is Simple for articles and Expressive for books. Override by filename prefix (`[simple]`, `[expressive]`) or a voice picker in the phone app's upload screen. The app can also request a reconversion of an existing item in the other voice.
-  - **French:** use the expressive model's cloned voice if it supports French well; otherwise Kokoro's French voice. Decide during the bake-off.  Note: Kokoro's only French voice (`ff_siwis`) is female.
+  - **Dialogue voice (expressive engine; added 2026-12-01):** quoted speech in an item is read in a dialogue variant of the expressive voice, and everything else in the narrator voice. The dialogue variant is a second reference clip of the same speaker named `<voice>_dialogue` (for example `me` and `me_dialogue`); if it does not exist, the narrator voice reads everything. Dialogue is found by quotation marks (English " " and ' ', French « » and em-dash dialogue), taking care not to mistake apostrophes for quotes. A sentence that mixes narration and dialogue (`"Come down," her father called.`) is synthesized in pieces, one per voice, but remains one sentence for highlighting and timing; the file formats do not change. A `[nodialogue]` filename prefix turns it off for one item. Per-character voices are a possible later upgrade (see Non-goals).
+  - **French:** use the expressive model's cloned voice if it supports French well; otherwise Kokoro's French voice. Decide during the bake-off.  Note: Kokoro's only French voice (`ff_siwis`) is female. **Decided 2026-12-01: French uses Kokoro `ff_siwis`.**
   - Both engines must produce identical output formats (MP3 + timing JSON), so the player never cares which engine made an item. Engine, voice, speed, and MP3 settings live in `config.toml`.
   - Expressive conversion is slower, so the worker processes the queue in order but lets articles jump ahead of long books.
 - **Reference voice clip (the only file the human supplies):**
@@ -141,5 +142,6 @@ Anagnostes/
 
 ## Non-goals (for now)
 - Word-by-word highlighting
+- A different voice per character (needs speaker attribution; possible later upgrade on top of the dialogue voice)
 - Native iOS app
 - Languages beyond English and French
