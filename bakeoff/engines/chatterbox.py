@@ -139,11 +139,12 @@ def main() -> int:
             torch.cuda.synchronize()
         dt = time.perf_counter() - t
         compute += dt
-        stats.append({"i": i, "seconds": round(dt, 2)})
+        # CONTRACT: "seconds" is the sentence's audio length (used to cut clips back apart).
+        stats.append({"i": i, "seconds": round(len(audio) / sr, 3), "compute_s": round(dt, 2)})
         gap = 0.60 if i == 0 else 0.30
         parts.append(audio)
         if i < len(sentences) - 1:
-            parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+            parts.append(np.zeros(round(gap * sr), dtype=np.float32))
     clip = np.concatenate(parts)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
