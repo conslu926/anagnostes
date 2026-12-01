@@ -13,6 +13,10 @@ dependencies = [
   "soundfile",
   "kokoro>=0.9.4",
   "qwen-tts>=0.1.1",
+  "pyloudnorm",
+  "librosa",
+  "scipy",
+  "transformers",
 ]
 
 [project.optional-dependencies]
