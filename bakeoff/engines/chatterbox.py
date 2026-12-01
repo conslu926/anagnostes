@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != Path(__file__).resolve().parent]
 sys.path.insert(0, str(ROOT / "worker"))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
 MODEL = "ResembleAI/chatterbox (ChatterboxMultilingualTTS)"
 EXAGGERATION = 0.5
