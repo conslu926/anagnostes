@@ -187,7 +187,7 @@ class Segment:                    # one piece of a sentence, spoken in one voice
     role: Role
 
 @dataclass
-class SentenceUnit:
+class SentenceUnit:                # + kind: "text" | "heading" (longer pause after headings)
     display: str                  # exactly what the reader shows and highlights
     segments: list[Segment]       # what is spoken, in order; joined without a sentence pause
     paragraph: int
