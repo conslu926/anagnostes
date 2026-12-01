@@ -49,6 +49,8 @@ status.json
 
 # --- Python ---
 .venv/
+.venv-*/
+engines-src/
 venv*/
 __pycache__/
 *.pyc
