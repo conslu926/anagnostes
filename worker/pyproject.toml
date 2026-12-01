@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anagnostes"
+version = "0.1.0"
+description = "Anagnostes PC worker: books and articles to audio with local TTS"
+requires-python = ">=3.12,<3.13"
+# torch/torchaudio come from AMD's ROCm index; install with -c worker/constraints-rocm.txt
+dependencies = [
+  "numpy",
+  "soundfile",
+  "kokoro>=0.9.4",
+  "qwen-tts>=0.1.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.setuptools.packages.find]
+include = ["anagnostes*"]
+
+[tool.pytest.ini_options]
+markers = [
+  "gpu: needs the GPU and model weights",
+  "network: needs internet",
+  "slow: takes more than a few seconds",
+]
+addopts = "-m 'not gpu and not network'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -76,3 +76,6 @@ desktop.ini
 
 # --- Local config overrides ---
 config.local.toml
+
+# --- Bake-off output ---
+bakeoff/out/
