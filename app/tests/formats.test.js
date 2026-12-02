@@ -90,3 +90,15 @@ test('an unknown language or engine is accepted (a future worker must not hide i
   assert.equal(m.language, 'de');
   assert.equal(m.engine, 'neural');
 });
+
+test('manifest cover and color are optional and validated', () => {
+  const plain = parseManifest(rawManifest());
+  assert.equal(plain.cover, null);
+  assert.equal(plain.color, null);
+  const m = parseManifest(rawManifest({ cover: 'cover.jpg', color: '#5B1E2D' }));
+  assert.equal(m.cover, 'cover.jpg');
+  assert.equal(m.color, '#5b1e2d');
+  const bad = parseManifest(rawManifest({ cover: '../secret.jpg', color: 'red' }));
+  assert.equal(bad.cover, null);
+  assert.equal(bad.color, null);
+});

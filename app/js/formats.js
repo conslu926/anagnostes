@@ -58,7 +58,7 @@ function oneOf(obj, key, allowed, where) {
  * @typedef {{title:string,level:number,part:number,sentence:number}} TocEntry
  * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:string,
  *   created:string,converted:string|null,engine:string,voice:string,
- *   totalDuration:number,parts:Part[],toc:TocEntry[]}} Manifest
+ *   totalDuration:number,parts:Part[],toc:TocEntry[],cover:string|null,color:string|null}} Manifest
  */
 
 /** @returns {Manifest} `parts[].start` is added: seconds from the start of the item. */
@@ -81,6 +81,11 @@ export function parseManifest(json) {
     parts: [],
     toc: [],
   };
+  // Optional (Step 5): a cover image in the item folder and the item's muted tone. Bad values
+  // are dropped rather than hiding the item.
+  const cover = m.cover;
+  out.cover = typeof cover === 'string' && /^[\w.-]{1,64}\.(jpe?g|png|webp)$/i.test(cover) ? cover : null;
+  out.color = typeof m.color === 'string' && /^#[0-9a-f]{6}$/i.test(m.color) ? m.color.toLowerCase() : null;
   if (!out.id) throw new FormatError('manifest: empty "id"');
   if (!/^[a-z]{2,3}(-[A-Za-z0-9]+)*$/.test(out.language)) {
     throw new FormatError('manifest: "language" must be a language code like "en"');
