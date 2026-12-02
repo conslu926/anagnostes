@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Reader harness</title>
+<!-- Dev harness for ui/reader.js. Serve the repo root and open
+     /app/dev/reader.html?item=library_local/step3/the-ferry-a6214f48 -->
+<style>
+  :root {
+    --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f1efe9; --fg: #1d1b18; --muted: #6b665d;
+    --border: #e2ded5; --accent: #2f6f5e; --accent-fg: #ffffff;
+    --highlight: #f4e3a6; --highlight-fg: #1d1b18; --footnote: #8a847a;
+    --font-text: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --radius: 12px; --space: 8px; --tap: 44px;
+    --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px);
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #151412; --surface: #201e1b; --surface-2: #2a2824; --fg: #ebe7df; --muted: #a39d92;
+      --border: #36332e; --accent: #7cc2ad; --accent-fg: #0f1a17;
+      --highlight: #4a3f1c; --highlight-fg: #f6efd9; --footnote: #8d877c;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #151412; --surface: #201e1b; --surface-2: #2a2824; --fg: #ebe7df; --muted: #a39d92;
+    --border: #36332e; --accent: #7cc2ad; --accent-fg: #0f1a17;
+    --highlight: #4a3f1c; --highlight-fg: #f6efd9; --footnote: #8d877c;
+  }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg); font-family: var(--font-ui);
+    display: flex; flex-direction: column; height: 100dvh;
+  }
+  header, footer {
+    display: flex; align-items: center; gap: var(--space); padding: var(--space) calc(var(--space) * 2);
+    background: var(--surface); border-color: var(--border);
+  }
+  header { padding-top: calc(var(--space) + var(--safe-top)); border-bottom: 1px solid var(--border); }
+  footer { padding-bottom: calc(var(--space) + var(--safe-bottom)); border-top: 1px solid var(--border); }
+  header h1 { font-size: 1rem; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #reader { flex: 1; min-height: 0; }
+  button.tool {
+    min-height: var(--tap); min-width: var(--tap); border-radius: var(--radius); border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--fg); font: inherit; padding: 0 12px;
+  }
+  #pos { flex: 1; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+</style>
+<link rel="stylesheet" href="../css/reader.css">
+</head>
+<body>
+<header><h1 id="title">Loading…</h1><button class="tool" id="theme" type="button">Theme</button></header>
+<main id="reader"></main>
+<footer>
+  <button class="tool" id="play" type="button">Play</button>
+  <button class="tool" id="prev" type="button" aria-label="Previous sentence">‹</button>
+  <button class="tool" id="next" type="button" aria-label="Next sentence">›</button>
+  <button class="tool" id="chap" type="button">Next ch.</button>
+  <span id="pos"></span>
+</footer>
+<script type="module">
+  import { parseManifest, parseTiming } from '../js/formats.js';
+  import { Timeline } from '../js/timeline.js';
+  import { Player } from '../js/player.js';
+  import { createReader } from '../js/ui/reader.js';
+
+  const item = new URLSearchParams(location.search).get('item') || 'library_local/step3/the-ferry-a6214f48';
+  const folder = '/' + item.replace(/^\/+|\/+$/g, '');
+  const getJson = async (path) => {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    return r.json();
+  };
+
+  const manifest = parseManifest(await getJson(`${folder}/manifest.json`));
+  const timings = {};
+  // ?repeat=N repeats each part's text N times, squeezed into the same audio, to try scrolling
+  // and DOM size on the short test items.
+  const repeat = Math.max(1, Number(new URLSearchParams(location.search).get('repeat')) || 1);
+  const stretch = (raw) => {
+    if (repeat === 1) return raw;
+    const sents = raw.blocks.filter((b) => b.type === 'sentence');
+    const n = sents.length;
+    const paras = Math.max(...raw.blocks.map((b) => b.paragraph)) + 1;
+    const span = sents.length ? sents[n - 1].end : 0;
+    const blocks = [];
+    for (let k = 0; k < repeat; k++) {
+      for (const b of raw.blocks) {
+        const c = { ...b, paragraph: b.paragraph + k * paras };
+        if (b.type === 'sentence') {
+          c.i = b.i + k * n;
+          c.start = Math.round(((b.start + k * span) / repeat) * 1000) / 1000;
+          c.end = Math.round(((b.end + k * span) / repeat) * 1000) / 1000;
+        }
+        blocks.push(c);
+      }
+    }
+    return { blocks };
+  };
+  for (const p of manifest.parts) timings[p.index] = parseTiming(stretch(await getJson(`${folder}/${p.timing}`)));
+  const timeline = new Timeline(manifest, timings);
+  const player = new Player({
+    timeline,
+    getAudioUrl: (part) => `${folder}/${manifest.parts[part - 1].audio}`,
+    meta: { title: manifest.title, author: manifest.author },
+  });
+  document.getElementById('title').textContent = manifest.title;
+  await player.open({ part: 1, offset: 0, rate: 1 });
+  const reader = createReader(document.getElementById('reader'), { manifest, timeline, player });
+
+  const playBtn = document.getElementById('play');
+  playBtn.onclick = () => player.toggle();
+  document.getElementById('prev').onclick = () => player.prevSentence();
+  document.getElementById('next').onclick = () => player.nextSentence();
+  document.getElementById('chap').onclick = () => player.nextChapter();
+  player.addEventListener('statechange', (e) => (playBtn.textContent = e.detail.playing ? 'Pause' : 'Play'));
+  const pos = document.getElementById('pos');
+  const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  player.addEventListener('position', (e) => {
+    const d = e.detail;
+    pos.textContent = `p${d.part} s${d.sentence} ${fmt(d.global)} / ${fmt(d.duration)}`;
+  });
+  player.addEventListener('error', (e) => console.error('player error', e.detail));
+  document.getElementById('theme').onclick = () => {
+    const html = document.documentElement;
+    const dark = html.dataset.theme ? html.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    html.dataset.theme = dark ? 'light' : 'dark';
+  };
+  // For poking at it from the console.
+  Object.assign(window, { player, timeline, manifest, reader });
+</script>
+</body>
+</html>

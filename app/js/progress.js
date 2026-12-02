@@ -44,7 +44,7 @@ export function makeEntry(pos, device, now = new Date()) {
     part: pos.part,
     sentence: pos.sentence,
     offset: Math.round(pos.offset * 100) / 100,
-    speed: Math.round(pos.speed * 10) / 10,
+    speed: Math.round(pos.speed * 20) / 20,
     finishedAt: pos.finishedAt ?? null,
     updated: now.toISOString(),
     device,

@@ -57,16 +57,18 @@ function setup({ ms = new FakeMediaSession(), over = {}, durations, getAudioUrl,
 const names = (events) => events.map((e) => e[0]);
 const errors = (events) => events.filter((e) => e[0] === 'error');
 
-test('clampRate snaps to 0.1 inside 0.5..2', () => {
+test('clampRate snaps to 0.05 inside 0.5..2 (presets 0.75 and 1.25 are exact)', () => {
   assert.equal(clampRate(0.2), 0.5);
   assert.equal(clampRate(3), 2);
-  assert.equal(clampRate(1.26), 1.3);
+  assert.equal(clampRate(1.26), 1.25);
+  assert.equal(clampRate(1.28), 1.3);
+  assert.equal(clampRate(0.75), 0.75);
   assert.equal(clampRate(NaN), 1);
 });
 
 test('open loads the part, seeks, applies rate with natural pitch, preloads the next', async () => {
   const { player, els, events } = setup();
-  await player.open({ part: 1, offset: 35, rate: 1.26 });
+  await player.open({ part: 1, offset: 35, rate: 1.28 });
   assert.equal(player.part, 1);
   assert.equal(player.current.src, 'blob:p1');
   assert.equal(player.current.currentTime, 35);

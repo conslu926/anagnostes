@@ -1,0 +1,161 @@
+/* Reader view (ui/reader.js). Uses only the shared design tokens (ARCHITECTURE §4.6).
+   The element the reader is mounted in must have a bounded height; the text scrolls inside. */
+
+.reader {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.reader__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  /* Room on the sides (and for landscape notches); generous room at the end so the last
+     sentences can still reach the reading line. */
+  padding: calc(var(--space) * 3) max(calc(var(--space) * 2.5), env(safe-area-inset-right, 0px))
+    calc(40vh + var(--safe-bottom, 0px)) max(calc(var(--space) * 2.5), env(safe-area-inset-left, 0px));
+}
+
+.reader__scroll:focus {
+  outline: none;
+}
+.reader__scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.reader__text {
+  max-width: 38em;
+  margin: 0 auto;
+  font-family: var(--font-text);
+  font-size: 1.1875rem; /* 19px */
+  line-height: 1.62;
+  text-align: left;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  overflow-wrap: break-word;
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+}
+
+@media (min-width: 30em) {
+  .reader__text {
+    font-size: 1.25rem; /* 20px */
+  }
+}
+
+/* Long parts have thousands of paragraphs: skip rendering the ones far from view. `auto`
+   remembers a paragraph's real height once it has been laid out. content-visibility also
+   clips painting to the paragraph, so the box is widened (and the text pulled back) by the
+   highlight's side padding. */
+.reader__p {
+  margin: 0 -0.25em 0.9em;
+  padding: 0 0.25em;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 6em;
+}
+
+.reader__h {
+  font-family: var(--font-text);
+  font-weight: 650;
+  line-height: 1.3;
+  hyphens: manual;
+  -webkit-hyphens: manual;
+  text-wrap: balance;
+  margin: 1.6em 0 0.7em;
+}
+.reader__text > .reader__h:first-child {
+  margin-top: 0.4em;
+}
+h2.reader__h {
+  font-size: 1.45em;
+}
+h3.reader__h {
+  font-size: 1.22em;
+}
+h4.reader__h {
+  font-size: 1.05em;
+}
+
+.reader__note {
+  margin: -0.4em 0 1em;
+  padding-left: 0.9em;
+  border-left: 2px solid var(--border);
+  color: var(--footnote);
+  font-size: 0.82em;
+  line-height: 1.5;
+}
+
+/* A sentence. Tap to jump; text stays selectable (long-press on iOS). cursor: pointer also makes
+   iOS Safari deliver the click that the delegated listener needs. */
+.reader__s {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  border-radius: 0.3em;
+  transition: background-color 0.18s ease;
+}
+
+/* Padding gives the highlight some air; the equal negative margin keeps every line where it
+   was, so moving the highlight never reflows the text. */
+.reader__s.is-current {
+  background: var(--highlight);
+  color: var(--highlight-fg);
+  padding: 0.06em 0.18em;
+  margin: 0 -0.18em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.reader__back {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--space) * 2);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space);
+  min-height: var(--tap);
+  padding: 0 calc(var(--space) * 2);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--tap) / 2);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  z-index: 1;
+}
+.reader__back[hidden] {
+  display: none;
+}
+.reader__back svg {
+  color: var(--accent);
+  flex: none;
+}
+.reader__back.is-up svg {
+  transform: rotate(180deg);
+}
+.reader__back:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader__s {
+    transition: none;
+  }
+  .reader__scroll {
+    scroll-behavior: auto;
+  }
+}

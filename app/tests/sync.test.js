@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLibrary, cleanup, syncProgress, ensureMedia } from '../js/sync.js';
+import { syncLibrary, cleanup, syncProgress, ensureMedia, fetchAudio } from '../js/sync.js';
 import { parseManifest, parseTiming } from '../js/formats.js';
 import { LocalProgress } from '../js/progress.js';
 import { rawManifest, rawTiming, MemoryStorage } from './helpers.js';
@@ -223,4 +223,33 @@ test('running out of storage stops all downloads and is reported once', async ()
   assert.equal(r.quotaExceeded, true);
   assert.deepEqual(r.failed, []);
   assert.equal(src.calls.filter((c) => c.startsWith('audio')).length, 1, 'b was not attempted');
+});
+
+test('the player and the background download share one fetch of a part', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  await store.deleteMedia('book-12345678');
+  src.calls = [];
+  const [bg, now] = await Promise.all([
+    ensureMedia(src, store, 'book-12345678'),
+    fetchAudio(src, store, 'book-12345678', 1),
+  ]);
+  assert.equal(bg, undefined);
+  assert.ok(now.blob);
+  assert.equal(now.storeError, null);
+  assert.equal(src.calls.filter((c) => c === 'audio 1').length, 1);
+});
+
+test('a part that cannot be stored is still handed to the player', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  await store.deleteMedia('book-12345678');
+  store.putAudio = async () => {
+    throw Object.assign(new Error('full'), { name: 'QuotaExceededError' });
+  };
+  const got = await fetchAudio(src, store, 'book-12345678', 1);
+  assert.ok(got.blob);
+  assert.equal(got.storeError.name, 'QuotaExceededError');
 });

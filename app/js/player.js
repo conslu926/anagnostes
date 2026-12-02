@@ -29,10 +29,13 @@ const RESTART_CHAPTER_AFTER = 3;
 const PRELOAD_RETRY_MS = 15000; // after a failed preload, wait this long before trying again
 const NETWORK_NO_SOURCE = 3;
 
-/** Snap to the 0.1 grid inside [0.5, 2]. */
+/**
+ * Snap to the 0.05 grid inside [0.5, 2]. The speed control steps by 0.1, and the grid is finer
+ * so the SPEC presets 0.75× and 1.25× play exactly.
+ */
 export function clampRate(r) {
   const x = Number.isFinite(r) ? r : 1;
-  return Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, x)) * 10) / 10;
+  return Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, x)) * 20) / 20;
 }
 
 const isAbort = (e) => e?.name === 'AbortError';

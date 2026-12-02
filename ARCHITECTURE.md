@@ -399,8 +399,9 @@ Must survive iOS standalone-PWA limits. The module exposes `getAccessToken({ int
 ### 4.6 Step 4 UI contracts (lead-owned; implementers build against these)
 **Modules already written** (do not edit; report problems): `formats.js`, `timeline.js`, `player.js`, `progress.js`, `sync.js`, `source.js`. Read their header comments for the full API. Key points:
 - `Timeline`: `totalDuration`, `toGlobal`, `fromGlobal`, `sentenceAt`, `sentencePosition`, `sentenceCount(part)`, `timing(part)`, `setTiming`, `tocWithDurations()` → `[{title, level, part, sentence, index, start, duration, finished(globalPos)}]`, `tocIndexAt(global)`.
-- `Player` (an `EventTarget`): `open({part, offset, rate})`, `play()`, `pause()`, `toggle()`, `seek(part, offset)`, `seekGlobal(s)`, `seekSentence(part, i)`, `skip(±s)`, `nextSentence()`, `prevSentence()`, `nextChapter()`, `prevChapter()`, `setRate(r)`, `destroy()`; getters `part`, `offset`, `global`, `sentence`, `playing`, `rate`, `duration`. Events: `position {part, offset, sentence, global, duration}`, `partchange {part}`, `chapterchange {index, entry}`, `statechange {playing}`, `ratechange {rate}`, `ended`, `error {error, part}`.
-- Speeds: `MIN_RATE` 0.5, `MAX_RATE` 2, `clampRate(r)` snaps to 0.1; `SKIP_SECONDS` 15.
+- `Player` (an `EventTarget`): `open({part, offset, rate})`, `play()`, `pause()`, `toggle()`, `seek(part, offset)`, `seekGlobal(s)`, `seekSentence(part, i)`, `skip(±s)`, `nextSentence()`, `prevSentence()`, `nextChapter()`, `prevChapter()`, `setRate(r)`, `destroy()`; getters `part`, `offset`, `global`, `sentence`, `playing`, `rate`, `duration`. Events: `position {part, offset, sentence, global, duration}`, `partchange {part}`, `chapterchange {index, entry}`, `statechange {playing}`, `ratechange {rate}`, `seek {part, offset, global}` (every landed seek, including the one in `open`; natural playback never emits it), `ended`, `error {error, part}`.
+- Speeds: `MIN_RATE` 0.5, `MAX_RATE` 2, `clampRate(r)` snaps to a 0.05 grid (so the 0.75/1.25 presets are exact); the speed buttons step to the next multiple of 0.1; `SKIP_SECONDS` 15.
+- `sync.js`: `ensureMedia` and `fetchAudio(source, store, id, part) -> {blob, storeError}` share in-flight downloads (per item and per part), so the player and the background download never fetch a part twice; a failed store write still returns the blob. `isDownloading(id)`; `isQuotaError(e)`; `syncLibrary` returns `quotaExceeded` and stops all downloads when storage is full; `cleanup(..., {keep})` skips the open item and anything downloading. `source.writeProgress(file, etag)` throws an error with `conflict: true` when the file changed since it was read; `syncProgress` then re-reads, re-merges and retries.
 
 **Store (`store.js`)**, IndexedDB database `anagnostes`, all methods async:
 ```js
@@ -418,12 +419,12 @@ store.estimate() -> { usage, quota } | null;  store.persist() -> bool   // navig
 
 **UI modules.** Each `ui/*.js` exports one `create*` function that builds its own DOM inside the element it is given, subscribes to player events, and returns an object with at least `destroy()` (removes listeners and DOM). No module touches another module's DOM, the `<audio>` elements, or global state; `main.js` wires them.
 ```js
-createLibrary(root, { store, progress /* LocalProgress */, onOpen(id), getInbox() /* -> Promise<{name, created}[]> */ }) -> { refresh(), destroy() }
+createLibrary(root, { store, progress /* LocalProgress */, onOpen(id), getInbox() /* -> Promise<{name, created}[]> */, isDownloading(id) }) -> { refresh(), destroy() }
 createReader(root, { manifest, timeline, player }) -> { destroy() }        // timings are already in the timeline
 createToc(button, host, { manifest, timeline, player }) -> { open(), close(), destroy() }
 createControls(root, host, { manifest, timeline, player }) -> { destroy() } // transport, progress bar, speed sheet, sleep timer
 ```
-`host` is the shared overlay container for slide-up sheets (TOC panel, speed sheet, sleep sheet); one sheet open at a time, closed by a backdrop tap, Escape, or a swipe down.
+`host` is the shared overlay container for slide-up sheets (TOC panel, speed sheet, sleep sheet); one sheet open at a time, closed by a backdrop tap, Escape, or a swipe down. Built by `openSheet` in `ui/controls.js` with the classes `.sheet-backdrop .sheet .sheet-handle .sheet-header .sheet-title .sheet-body`, `.is-open`, and `body.sheet-open` (styled in `css/app.css`). Sheet openers carry `aria-haspopup` and `aria-expanded`.
 
 **Page skeleton (`index.html`)**, ids that `main.js` uses:
 `#view-library` (contains `#library`), `#view-player` (contains `#btn-back`, `#player-title`, `#player-author`, `#btn-toc`, `#reader`, `#controls`), `#sheet-host`, `#toast`. Views are switched with the `hidden` attribute. Routes: `#/` library, `#/item/<id>` player.
@@ -443,7 +444,7 @@ On launch and on `visibilitychange` → visible:
 3. Read `state/progress.json`, merge with local (§2.4), write back if local had newer entries.
 4. List `Inbox/` for "Waiting for PC" entries (only phone uploads are visible to the app).
 5. Run storage cleanup (§4.3).
-Progress is also written (debounced ~15 s) on pause, part change, and `pagehide`.
+Progress is merged **before** media downloads (step 3 runs between 1 and 2), since downloads can take minutes. If the open item is paused and the merge brings a newer entry from another device, the player moves there. The app saves a position only after the user has played, seeked or changed speed in this session (opening an item never overwrites a newer remote position). Local saves: every ~2 s while playing, and on pause, part change, speed change and `pagehide`. Remote writes: ~15 s after a pause or part change; at once when the item ends, the app is hidden, or the item is closed.
 
 ---
 

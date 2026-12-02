@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Controls harness</title>
+<!-- Dev harness for ui/controls.js and ui/toc.js. Serve the repo root and open
+     /app/dev/controls.html?item=library_local/step3/the-ferry-a6214f48
+     Options: &sleep=10 adds a 10-second sleep choice; &shell=1 also loads css/app.css;
+     &theme=dark|light forces a theme. -->
+<style>
+  :root {
+    --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f1efe9; --fg: #1d1b18; --muted: #6b665d;
+    --border: #e2ded5; --accent: #2f6f5e; --accent-fg: #ffffff;
+    --highlight: #f4e3a6; --highlight-fg: #1d1b18; --footnote: #8a847a;
+    --font-text: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --radius: 12px; --space: 8px; --tap: 44px;
+    --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #151412; --surface: #201e1b; --surface-2: #2a2824; --fg: #ebe7df; --muted: #a39d92;
+      --border: #36332e; --accent: #7cc2ad; --accent-fg: #0f1a17;
+      --highlight: #4a3f1c; --highlight-fg: #f6efd9; --footnote: #8d877c;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #151412; --surface: #201e1b; --surface-2: #2a2824; --fg: #ebe7df; --muted: #a39d92;
+    --border: #36332e; --accent: #7cc2ad; --accent-fg: #0f1a17;
+    --highlight: #4a3f1c; --highlight-fg: #f6efd9; --footnote: #8d877c;
+  }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg); font-family: var(--font-ui);
+    display: flex; flex-direction: column; height: 100dvh;
+  }
+  header {
+    display: flex; align-items: center; gap: var(--space);
+    padding: calc(var(--space) + var(--safe-top)) var(--space) var(--space) calc(var(--space) * 2);
+    background: var(--surface); border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 1rem; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool {
+    min-height: var(--tap); min-width: var(--tap); border-radius: var(--radius); border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--fg); font: inherit; padding: 0 12px;
+  }
+  main { flex: 1; min-height: 0; overflow: auto; padding: calc(var(--space) * 2); color: var(--muted);
+    font-variant-numeric: tabular-nums; }
+  #controls {
+    flex: none; background: var(--surface); border-top: 1px solid var(--border);
+    padding: var(--space) calc(var(--space) * 2) calc(var(--space) + var(--safe-bottom));
+  }
+</style>
+<link rel="stylesheet" href="../css/toc.css">
+<link rel="stylesheet" href="../css/controls.css">
+</head>
+<body>
+<header>
+  <h1 id="title">Loading…</h1>
+  <button class="tool" id="theme" type="button">Theme</button>
+  <button class="tool" id="btn-toc" type="button" aria-label="Contents">☰</button>
+</header>
+<main><pre id="log"></pre></main>
+<footer id="controls"></footer>
+<div id="sheet-host"></div>
+<script type="module">
+  import { parseManifest, parseTiming } from '../js/formats.js';
+  import { Timeline } from '../js/timeline.js';
+  import { Player } from '../js/player.js';
+  import { createControls, SLEEP_OPTIONS } from '../js/ui/controls.js';
+  import { createToc } from '../js/ui/toc.js';
+
+  const q = new URLSearchParams(location.search);
+  if (q.get('shell')) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '../css/app.css';
+    // After the inline fallback tokens (so app.css's win), before the module stylesheets.
+    document.head.insertBefore(link, document.querySelector('link[href="../css/toc.css"]'));
+  }
+  if (q.get('theme')) document.documentElement.dataset.theme = q.get('theme');
+  document.getElementById('theme').onclick = () => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme
+      ? root.dataset.theme === 'dark'
+      : matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme = dark ? 'light' : 'dark';
+  };
+
+  const item = q.get('item') || 'library_local/step3/the-ferry-a6214f48';
+  const folder = '/' + item.replace(/^\/+|\/+$/g, '');
+  const getJson = async (path) => {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    return r.json();
+  };
+
+  const manifest = parseManifest(await getJson(`${folder}/manifest.json`));
+  const timings = {};
+  for (const p of manifest.parts) timings[p.index] = parseTiming(await getJson(`${folder}/${p.timing}`));
+  const timeline = new Timeline(manifest, timings);
+  const player = new Player({
+    timeline,
+    getAudioUrl: (part) => `${folder}/${manifest.parts[part - 1].audio}`,
+    meta: { title: manifest.title, author: manifest.author },
+  });
+  document.getElementById('title').textContent = manifest.title;
+  await player.open({ part: 1, offset: 0, rate: 1 });
+
+  const sleepOptions = q.get('sleep')
+    ? [SLEEP_OPTIONS[0], { label: `${q.get('sleep')} s`, seconds: Number(q.get('sleep')) }, ...SLEEP_OPTIONS.slice(1)]
+    : SLEEP_OPTIONS;
+  const ctx = { manifest, timeline, player };
+  const ui = [
+    createToc(document.getElementById('btn-toc'), document.getElementById('sheet-host'), ctx),
+    createControls(document.getElementById('controls'), document.getElementById('sheet-host'), { ...ctx, sleepOptions }),
+  ];
+
+  const log = document.getElementById('log');
+  const lines = [];
+  const note = (s) => {
+    lines.unshift(`${new Date().toLocaleTimeString()}  ${s}`);
+    lines.length = Math.min(lines.length, 30);
+    log.textContent = lines.join('\n');
+  };
+  for (const name of ['partchange', 'chapterchange', 'statechange', 'ratechange', 'ended', 'error']) {
+    player.addEventListener(name, (e) => {
+      const d = { ...e.detail };
+      delete d.entry;
+      note(`${name} ${JSON.stringify(d)}`);
+    });
+  }
+  // Exposed for poking at from the console / automated checks.
+  window.harness = { manifest, timeline, player, ui };
+</script>
+</body>
+</html>

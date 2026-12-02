@@ -43,6 +43,33 @@ export function isQuotaError(e) {
   return e?.name === 'QuotaExceededError' || e?.code === 22;
 }
 
+const partFlight = new Map();
+
+/**
+ * Download one part's audio and store it. Concurrent callers (the background download and
+ * the player asking for the part it needs now) share one fetch. A failed store write (e.g.
+ * quota) does not lose the fetched audio: it comes back as `storeError` next to the blob, so
+ * the player can still play it while a background download stops.
+ * @returns {Promise<{blob: Blob, storeError: Error|null}>}
+ */
+export function fetchAudio(source, store, id, part) {
+  const key = `${id}\u0000${part}`;
+  if (!partFlight.has(key)) {
+    const p = (async () => {
+      const blob = await source.getAudio(id, part);
+      let storeError = null;
+      try {
+        await store.putAudio(id, part, blob);
+      } catch (e) {
+        storeError = e;
+      }
+      return { blob, storeError };
+    })().finally(() => partFlight.delete(key));
+    partFlight.set(key, p);
+  }
+  return partFlight.get(key);
+}
+
 async function downloadMedia(source, store, id, { onPart, signal } = {}) {
   const item = await store.getItem(id);
   if (!item) throw new Error(`unknown item ${id}`);
@@ -57,7 +84,8 @@ async function downloadMedia(source, store, id, { onPart, signal } = {}) {
   for (const p of manifest.parts) {
     signal?.throwIfAborted?.();
     if (!(await store.hasAudio(id, p.index))) {
-      await store.putAudio(id, p.index, await source.getAudio(id, p.index));
+      const { storeError } = await fetchAudio(source, store, id, p.index);
+      if (storeError) throw storeError;
       onPart?.({ id, part: p.index, kind: 'audio' });
     }
   }
