@@ -1,0 +1,74 @@
+# Anagnostes pronunciation dictionary. Edit freely; see docs/pronunciations.md.
+#
+# Each line is   written form = how to say it
+# The right side is either a respelling in plain words ("akwynus"), used by every voice, or
+# { say = "respelling", ipa = "phonemes" }. The ipa part is only used by the simple (Kokoro)
+# engine in English; everything else falls back to the respelling.
+# Keys are matched as whole words, ignoring capitals ("Deo gratias" also matches "DEO GRATIAS").
+# Exceptions that must match exactly: acronyms (one word with two capitals, like "US") and
+# capitalised abbreviations ending in a full stop ("M." must not hit "5 m.").
+#
+# Left out on purpose: "St." (Saint or Street? the right answer depends on the sentence) and
+# "p." (page, but also an initial). Add them yourself if your books use only one meaning.
+
+[en]
+# --- Abbreviations the voices spell out letter by letter ---
+"cf." = "compare"
+"e.g." = "for example"
+"i.e." = "that is"
+"viz." = "namely"
+"ibid." = { say = "ibbidem", ipa = "ˈɪbɪdəm" }
+"op. cit." = { say = "opus sitatum", ipa = ["ˈQpəs", "sɪtˈɑːtəm"] }
+"et al." = "et alia"
+"etc." = "et cetera"
+"vol." = "volume"
+"vols." = "volumes"
+"ch." = "chapter"
+"chs." = "chapters"
+"pp." = "pages"
+"ca." = "circa"
+
+# --- Latin and Greek words and phrases ---
+# ipa is what the simple (Kokoro) voice uses; say is for the expressive voice and French.
+# The say forms avoid hyphens and tiny chunks like "ay" or "eh", which the voices misread.
+"ibidem" = { say = "ibbidem", ipa = "ˈɪbɪdəm" }
+"quidditas" = { say = "kwiditahs", ipa = "kwˈɪdɪtˌɑːs" }
+"haecceitas" = { say = "hexeeitahs", ipa = "hɛksˈiːɪtˌɑːs" }
+"esse" = { say = "essay", ipa = "ˈɛsA" }
+"actus purus" = { say = "actus poorus", ipa = ["ˈaktəs", "pˈʊəɹəs"] }
+"ex nihilo" = { say = "ex nihiloh", ipa = ["ˈɛks", "nˈɪhɪlˌQ"] }
+"tolle" = { say = "tolly", ipa = "tˈɒlA" }
+"lege" = { say = "leggy", ipa = "lˈɛɡA" }
+"Deo gratias" = { say = "dayoh gratsiahs", ipa = ["dˈAQ", "ɡɹˈɑːtsiˌɑːs"] }
+"Pater noster" = { say = "pahter noster", ipa = ["pˈɑːtə", "nˈɒstə"] }
+"Ave Maria" = { say = "ahvay mareeah", ipa = ["ˈɑːvA", "mɑːɹˈiːə"] }
+"Te Deum" = { say = "tay dayum", ipa = ["tˈA", "dˈAəm"] }
+"Kyrie eleison" = { say = "kirriay elayson", ipa = ["kˈɪɹiˌA", "ɛlˈAɪsɒn"] }
+"Filioque" = { say = "feeleeokway", ipa = "fˌiːlɪˈQkwA" }
+"Summa Theologiae" = { say = "summa theolojiye", ipa = ["sˈʊmə", "θiːəlˈQʤɪˌI"] }
+"Summa contra Gentiles" = { say = "summa contra gentiles", ipa = ["sˈʊmə", "kˈɒntɹɑː", "ʤˈɛntIlz"] }
+
+# --- Greek terms ---
+"Theotokos" = { say = "theeotokos", ipa = "θˌiːɒtˈQkɒs" }
+"homoousios" = { say = "homoouseeos", ipa = "hˌɒmuːˈuːsiɒs" }
+
+# --- Names ---
+"Aquinas" = { say = "akwynus", ipa = "əkwˈInəs" }
+"Eriugena" = { say = "erioogena", ipa = "ˌɛɹɪˈuːʤənə" }
+"Cassiodorus" = { say = "kassiodorus", ipa = "kˌasɪˈQdəɹəs" }
+
+[fr]
+# Kokoro's French spells "M." and "MM." out as letters, so they are expanded here.
+"cf." = "confer"
+"p. ex." = "par exemple"
+"c.-à-d." = "c'est-à-dire"
+"ibid." = "ibidem"
+"op. cit." = "opus citatum"
+"vol." = "volume"
+"chap." = "chapitre"
+"M." = "Monsieur"
+"MM." = "Messieurs"
+"Mmes" = "Mesdames"
+"Mgr" = "Monseigneur"
+"av. J.-C." = "avant Jésus-Christ"
+"apr. J.-C." = "après Jésus-Christ"
