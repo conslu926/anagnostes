@@ -18,6 +18,9 @@ dependencies = [
   "librosa",
   "scipy",
   "transformers",
+  "lxml",
+  "pymupdf",        # AGPL; fine for personal, non-distributed use
+  "trafilatura",
 ]
 
 [project.optional-dependencies]
@@ -31,8 +34,9 @@ markers = [
   "gpu: needs the GPU and model weights",
   "network: needs internet",
   "slow: takes more than a few seconds",
+  "ocr: needs Tesseract installed",
 ]
-addopts = "-m 'not gpu and not network'"
+addopts = "-m 'not gpu and not network and not ocr'"
 
 [tool.ruff]
 line-length = 100

@@ -343,6 +343,9 @@ def _chapters(blocks: list[Block]) -> list[Chapter]:
     return chapters
 
 
+chapters_from_blocks = _chapters  # public name for the HTML extractor
+
+
 def _same_title(a: str, b: str) -> bool:
     def norm(t: str) -> str:
         return "".join(ch for ch in t.casefold() if ch.isalnum())

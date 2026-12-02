@@ -163,7 +163,7 @@ def test_markdown_chapters_and_level_normalisation(tmp_path):
 
 
 def test_errors(tmp_path):
-    with pytest.raises(ExtractError, match="epub input is not supported yet"):
+    with pytest.raises(ExtractError):  # dispatched to the EPUB extractor: not a zip
         extract(write(tmp_path, "a.epub", "x"))
     with pytest.raises(ExtractError):
         extract(write(tmp_path, "a.docx", "x"))
