@@ -11,6 +11,7 @@ from pathlib import Path
 
 from anagnostes.config import Config, ConfigError, load_config
 from anagnostes.inputs import parse_hints
+from anagnostes.models import ItemHints
 
 log = logging.getLogger("anagnostes")
 
@@ -45,17 +46,32 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--voice", help="expressive voice name")
     c.add_argument("--lang", choices=["en", "fr"])
     c.add_argument("--no-dialogue", action="store_true", help="read quoted speech in one voice")
-    for name in ("run", "reconvert", "status"):
+    r = sub.add_parser(
+        "reconvert", help="convert an item again, e.g. after editing pronunciations.toml"
+    )
+    r.add_argument("item_id", help="the item id printed by convert (its folder name)")
+    r.add_argument("--out", type=Path, default=None, help="output folder (default: library_local)")
+    for name in ("run", "status"):
         sub.add_parser(name, help=f"({_NOT_YET})")
     return p
 
 
-def _convert(args: argparse.Namespace, cfg: Config) -> int:
-    from anagnostes.extract import ExtractError
-    from anagnostes.pipeline import PipelineError, convert_item
-    from anagnostes.text.partition import PlanError
-    from anagnostes.tts.base import TTSError
+def _reconvert(args: argparse.Namespace, cfg: Config) -> int:
+    src_dir = cfg.work_dir / args.item_id / "source"
+    files = sorted(src_dir.iterdir()) if src_dir.is_dir() else []
+    if len(files) != 1:
+        print(
+            f"error: no saved source for {args.item_id!r} in {cfg.work_dir}; "
+            "convert the original file again instead",
+            file=sys.stderr,
+        )
+        return 1
+    hints, clean_name = parse_hints(files[0].name)  # the saved copy keeps its [tags]
+    out_root = args.out if args.out is not None else cfg.repo_root / "library_local"
+    return _run(files[0], hints, Path(clean_name).stem.strip() or None, out_root, cfg)
 
+
+def _convert(args: argparse.Namespace, cfg: Config) -> int:
     source: Path = args.file
     if not source.is_file():
         print(f"error: file not found: {source}", file=sys.stderr)
@@ -70,9 +86,23 @@ def _convert(args: argparse.Namespace, cfg: Config) -> int:
     if args.no_dialogue:
         hints.dialogue = False
     out_root = args.out if args.out is not None else cfg.repo_root / "library_local"
-    title_hint = Path(clean_name).stem.strip() or None
+    return _run(source, hints, Path(clean_name).stem.strip() or None, out_root, cfg)
+
+
+def _run(
+    source: Path, hints: ItemHints, title_hint: str | None, out_root: Path, cfg: Config
+) -> int:
+    from anagnostes.extract import ExtractError
+    from anagnostes.pipeline import PipelineError, convert_item
+    from anagnostes.text.partition import PlanError
+    from anagnostes.text.pronounce import PronounceError
+    from anagnostes.tts.base import TTSError
+
     try:
         result = convert_item(source, hints, cfg, out_root, progress=print, title_hint=title_hint)
+    except PronounceError as e:
+        print(f"error in {cfg.pronunciations.name}: {e}", file=sys.stderr)
+        return 1
     except (ExtractError, PlanError, PipelineError, TTSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -99,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     args = _parser().parse_args(argv)
-    if args.command in ("run", "reconvert", "status"):
+    if args.command in ("run", "status"):
         print(f"{args.command}: {_NOT_YET}")
         return 2
     try:
@@ -108,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     _setup_logging(cfg)
-    return _convert(args, cfg)
+    return _reconvert(args, cfg) if args.command == "reconvert" else _convert(args, cfg)
 
 
 if __name__ == "__main__":

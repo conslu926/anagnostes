@@ -229,6 +229,8 @@ def detect_input(path: Path) -> Literal["epub","pdf","html","txt","md","url"]  #
 def strip_citations(text: str) -> str                   # (Smith 2019, 45), (ibid.), (ibid., 12), (cf. …)
 def is_reference_section(title: str) -> bool            # Bibliography, References, Works Cited, Bibliographie, …
 def normalize_whitespace(text: str) -> str
+def strip_footnote_markers(text: str) -> str            # ¹² † [3] 'end.12' — never real numbers
+def spoken_text(text: str) -> str                      # markers + citations removed; display keeps them
 
 # text/language.py
 def detect_language(text: str) -> Lang                  # en | fr, default en
@@ -237,7 +239,8 @@ def detect_language(text: str) -> Lang                  # en | fr, default en
 def split_sentences(text: str, lang: Lang) -> list[str] # abbreviation-safe: St. cf. e.g. i.e. Mr. Dr. p. pp. vol. M. Mme …
 
 # text/dialogue.py
-def split_dialogue(sentence: str, lang: Lang) -> list[Segment]
+def split_dialogue(sentence: str, lang: Lang, open_quote: str | None = None
+                   ) -> tuple[list[Segment], str | None]   # (segments, quote still open)
 # quoted speech -> role "dialogue", the rest -> "narration"; quote marks themselves are dropped
 # from the spoken text. Handles " " ' ' « » and French em-dash dialogue; never treats an
 # apostrophe (don't, l'abbaye, the Joneses') as a quote; a quote left open at the end of a
@@ -253,13 +256,20 @@ def chunk_for_synthesis(seg: Segment, max_chars: int) -> list[Segment]
 class Pronouncer:
     @classmethod
     def load(cls, path: Path) -> "Pronouncer"
-    def apply(self, text: str, lang: Lang) -> str        # whole-word, case-aware; returns spoken text
+    def apply(self, text: str, lang: Lang, engine: EngineName) -> str  # whole-word; returns spoken text
+    # Kokoro English gets misaki `[word](/phonemes/)` markup when an entry has `ipa`; French and the
+    # expressive engine get the plain respelling (`say`). fingerprint() hashes the entries.
 
 # text/partition.py
 def plan_item(doc: Document, hints: ItemHints, cfg: Config, *,
               source_name: str, source_sha256: str, pron: Pronouncer | None = None) -> ItemPlan
 # splits chapters > ~45 min (estimated from char count × engine chars/sec) at section breaks;
 # type is decided after splitting (TXT/MD/HTML/URL become a book when they produce >= 2 parts)
+# Language: hint, else detection over the text (file tag only for very short text). Reference
+# sections are dropped. After the engine is chosen, each sentence's segments are filled:
+# split_dialogue (only when a dialogue voice exists; carry reset per paragraph) ->
+# clean.spoken_text -> narrow/no-break spaces to plain -> Pronouncer.apply(engine).
+# A sentence with nothing speakable (e.g. a stray "[12]") becomes a FootnoteUnit.
 
 # audio/assemble.py
 def assemble_part(sentences: list[np.ndarray], sample_rate: int,

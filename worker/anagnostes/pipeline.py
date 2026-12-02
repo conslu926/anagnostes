@@ -33,6 +33,7 @@ from anagnostes.config import Config
 from anagnostes.models import ItemHints, ItemPlan, PartPlan, PartResult, SentenceUnit
 from anagnostes.text.chunking import chunk_for_synthesis
 from anagnostes.text.partition import plan_item
+from anagnostes.text.pronounce import Pronouncer
 from anagnostes.tts import registry
 
 log = logging.getLogger(__name__)
@@ -269,7 +270,7 @@ def convert_item(
     source = Path(source)
     sha = ids.sha256_file(source)
     doc = extract_mod.extract(source, title_hint=title_hint)
-    pron = None  # pronunciation dictionary arrives in Step 3
+    pron = Pronouncer.load(cfg.pronunciations)
     plan = plan_item(doc, hints, cfg, source_name=source.name, source_sha256=sha, pron=pron)
 
     work = cfg.work_dir / plan.id

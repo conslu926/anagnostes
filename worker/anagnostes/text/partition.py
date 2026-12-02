@@ -25,6 +25,9 @@ from anagnostes.models import (
     TocEntry,
     Unit,
 )
+from anagnostes.text import clean
+from anagnostes.text.dialogue import split_dialogue
+from anagnostes.text.language import detect_language
 from anagnostes.text.sentences import split_sentences
 
 log = logging.getLogger(__name__)
@@ -149,18 +152,91 @@ def _split_blocks(blocks: list[Block], limit: int) -> list[list[Block]]:
     return groups
 
 
+# ---- language and reference sections -------------------------------------------------------------
+LANG_SAMPLE_MIN_CHARS = 2000  # below this, a language tag from the file beats detection
+
+
+def _choose_language(doc: Document, hints: ItemHints) -> Lang:
+    if hints.language:
+        return hints.language
+    text = " ".join(b.text for c in doc.chapters for b in c.blocks if isinstance(b, Paragraph))
+    if doc.language and len(text) < LANG_SAMPLE_MIN_CHARS:
+        return doc.language
+    detected = detect_language(text)
+    if doc.language and doc.language != detected:
+        log.info("File says language %r but the text reads as %r; using %r",
+                 doc.language, detected, detected)  # fmt: skip
+    return detected
+
+
+def _drop_reference_sections(blocks: list[Block]) -> list[Block]:
+    """Bibliographies, reference lists, 'External links' etc. are not read: drop each such
+    heading and everything under it, up to the next heading at the same or a higher level."""
+    out: list[Block] = []
+    skip_level: int | None = None
+    for b in blocks:
+        if isinstance(b, Heading):
+            if skip_level is not None and b.level <= skip_level:
+                skip_level = None
+            if skip_level is None and clean.is_reference_section(b.title):
+                skip_level = b.level
+        if skip_level is None:
+            out.append(b)
+    return out
+
+
+def _without_reference_sections(doc: Document) -> list[Chapter]:
+    chapters = []
+    for c in doc.chapters:
+        if c.title and clean.is_reference_section(c.title):
+            log.info("Not reading reference section %r", c.title)
+            continue
+        chapters.append(Chapter(c.title, c.level, _drop_reference_sections(c.blocks)))
+    return chapters
+
+
 # ---- units ---------------------------------------------------------------------------------------
-def _spoken(display: str, lang: Lang, pron: Any) -> str:
-    if pron is None:
-        return display
-    out = pron.apply(display, lang)
-    return out if out and out.strip() else display
+def _speakable(text: str) -> bool:
+    return any(ch.isalnum() for ch in clean.spoken_text(text))
 
 
-def _build_units(
-    blocks: list[Block], lang: Lang, pron: Any
-) -> tuple[list[Unit], list[tuple[Heading, int]]]:
-    """Units for one part, plus (heading, sentence index) for each heading kept."""
+def _spoken(text: str, lang: Lang, engine: str, pron: Any) -> str:
+    """What the engine is given for one piece of a sentence: no citations or note markers,
+    plain spaces (French narrow no-break spaces are for display), then the dictionary."""
+    out = clean.spoken_text(text).replace("\u202f", " ").replace("\u00a0", " ")
+    if pron is not None:
+        out = pron.apply(out, lang, engine)
+    return out.strip()
+
+
+def _voice_segments(
+    plan_parts: list[PartPlan], lang: Lang, engine: str, dialogue: bool, pron: Any
+) -> None:
+    """Fill in each sentence's spoken segments once the engine and voices are known: quoted
+    speech becomes 'dialogue' pieces only when a dialogue voice will read them."""
+    for part in plan_parts:
+        carry: str | None = None
+        para = -1
+        for u in part.units:
+            if not isinstance(u, SentenceUnit):
+                continue
+            if u.paragraph != para:  # an open quotation never runs past its paragraph
+                para, carry = u.paragraph, None
+            if u.kind == "heading" or not dialogue:
+                pieces = [Segment(u.display, "narration")]
+            else:
+                pieces, carry = split_dialogue(u.display, lang, carry)
+            segs = []
+            for seg in pieces:
+                text = _spoken(seg.text, lang, engine, pron)
+                if any(ch.isalnum() for ch in text):
+                    segs.append(Segment(text, seg.role))
+            u.segments = segs or [Segment(_spoken(u.display, lang, engine, pron) or u.display)]
+
+
+def _build_units(blocks: list[Block], lang: Lang) -> tuple[list[Unit], list[tuple[Heading, int]]]:
+    """Units for one part, plus (heading, sentence index) for each heading kept. Segments are
+    placeholders here; _voice_segments fills them once the engine is chosen."""
     units: list[Unit] = []
     heads: list[tuple[Heading, int]] = []
     para = -1  # index of the most recent paragraph or heading
@@ -174,7 +250,7 @@ def _build_units(
             heads.append((Heading(title, b.level), n_sent))
             units.append(SentenceUnit(
                 display=title,
-                segments=[Segment(_spoken(title, lang, pron), "narration")],
+                segments=[Segment(title, "narration")],
                 paragraph=para,
                 kind="heading",
             ))  # fmt: skip
@@ -185,9 +261,12 @@ def _build_units(
                 continue
             para += 1
             for s in sentences:
+                if not _speakable(s):  # e.g. a stray "[12]": shown, never played
+                    units.append(FootnoteUnit(text=s, paragraph=para))
+                    continue
                 units.append(SentenceUnit(
                     display=s,
-                    segments=[Segment(_spoken(s, lang, pron), "narration")],
+                    segments=[Segment(s, "narration")],
                     paragraph=para,
                 ))  # fmt: skip
                 n_sent += 1
@@ -222,8 +301,9 @@ def plan_item(
     source_sha256: str,
     pron: Any = None,
 ) -> ItemPlan:
-    lang: Lang = hints.language or doc.language or "en"
-    chapters = [c for c in doc.chapters if _has_text(c.blocks)]
+    lang = _choose_language(doc, hints)
+    all_chapters = _without_reference_sections(doc)
+    chapters = [c for c in all_chapters if _has_text(c.blocks)]
     if not chapters:
         raise PlanError("No readable text found")
 
@@ -236,7 +316,7 @@ def plan_item(
     if per_chapter:
         carry: list[tuple[str, int]] = []
         untitled = "Partie" if lang == "fr" else "Part"
-        for c in doc.chapters:
+        for c in all_chapters:
             if _has_text(c.blocks):
                 title = c.title or f"{untitled} {len(groups_in) + 1}"
                 groups_in.append((title, c.level, c.blocks, carry))
@@ -246,13 +326,13 @@ def plan_item(
         if carry:  # heading-only chapters after the last text have nothing to point at
             log.info("Dropping trailing headings with no text: %s", [t for t, _ in carry])
     else:
-        groups_in.append((doc.title, 0, [b for c in doc.chapters for b in c.blocks], []))
+        groups_in.append((doc.title, 0, [b for c in all_chapters for b in c.blocks], []))
 
     built: list[_Built] = []
     for title, level, blocks, carried in groups_in:
         first = True
         for group in _split_blocks(blocks, limit):
-            units, heads = _build_units(group, lang, pron)
+            units, heads = _build_units(group, lang)
             if not any(isinstance(u, SentenceUnit) for u in units):
                 continue
             sentences = [u for u in units if isinstance(u, SentenceUnit)]
@@ -280,6 +360,7 @@ def plan_item(
     if engine == "simple" and hints.voice:
         log.warning("Voice %r ignored: the simple engine uses the configured voice", hints.voice)
     voice, dialogue_voice = _choose_voices(cfg, hints, engine, lang)
+    _voice_segments([b.part for b in built], lang, engine, dialogue_voice is not None, pron)
 
     toc: list[TocEntry] = []
     for b in built:

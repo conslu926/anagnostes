@@ -175,7 +175,8 @@ def test_book_chapter_without_heading_gets_toc_entry(cfg):
 
 def test_pronouncer_applied_to_spoken_only(cfg):
     class Pron:
-        def apply(self, text, lang):
+        def apply(self, text, lang, engine):
+            assert engine == "simple"
             return text.replace("Aquinas", "Ah-kwy-nus")
 
     p = plan(article(Paragraph("Aquinas wrote.")), cfg, pron=Pron())
@@ -349,3 +350,84 @@ def test_trailing_heading_only_chapter_is_dropped(cfg):
         )
         == []
     )
+
+
+# ---- Step 3 wiring: cleanup, dialogue, reference sections, language ------------------------------
+def test_citations_and_markers_are_shown_but_not_spoken(cfg):
+    p = plan(
+        article(Paragraph("Grace perfects nature¹ (Aquinas 1265, 12). Next one.")), cfg, SIMPLE
+    )
+    u = sentences(p.parts[0])[0]
+    assert "(Aquinas 1265, 12)" in u.display
+    assert u.segments[0].text == "Grace perfects nature."
+
+
+def test_marker_only_sentence_is_not_played(cfg):
+    p = plan(article(Paragraph("Real words here. [12]")), cfg, SIMPLE)
+    units = p.parts[0].units
+    assert [u.display for u in sentences(p.parts[0])] == ["Real words here."]
+    assert any(isinstance(u, FootnoteUnit) and u.text == "[12]" for u in units)
+
+
+def test_dialogue_segments_only_with_dialogue_voice(cfg):
+    add_voice(cfg, "me")
+    text = '"Come down," her father called. "Now."'
+    p = plan(article(Paragraph(text)), cfg, ItemHints(engine="expressive"))
+    assert p.dialogue_voice is None
+    assert all(len(u.segments) == 1 for u in sentences(p.parts[0]))
+    add_voice(cfg, "me_dialogue")
+    p = plan(article(Paragraph(text)), cfg, ItemHints(engine="expressive"))
+    assert p.dialogue_voice == "me_dialogue"
+    first, second = sentences(p.parts[0])
+    assert [(s.text, s.role) for s in first.segments] == [
+        ("Come down,", "dialogue"),
+        ("her father called.", "narration"),
+    ]
+    assert second.segments[0].role == "dialogue"
+    assert first.display == '"Come down," her father called.'
+
+
+def test_open_quote_does_not_cross_paragraphs(cfg):
+    add_voice(cfg, "me")
+    add_voice(cfg, "me_dialogue")
+    doc = article(Paragraph('"I never close this.'), Paragraph("Plain narration."))
+    p = plan(doc, cfg, ItemHints(engine="expressive"))
+    assert sentences(p.parts[0])[1].segments[0].role == "narration"
+
+
+def test_reference_sections_are_not_read(cfg):
+    doc = Document(
+        "Book", None, "txt",
+        [
+            Chapter("One", 0, [Heading("One", 0), Paragraph("Alpha."),
+                               Heading("References", 1), Paragraph("Smith, J. 2019. A book."),
+                               Heading("After", 1), Paragraph("Beta.")]),
+            Chapter("Two", 0, [Heading("Two", 0), Paragraph("Gamma.")]),
+            Chapter("Bibliography", 0, [Heading("Bibliography", 0), Paragraph("Jones 2020.")]),
+        ],
+    )  # fmt: skip
+    p = plan(doc, cfg, SIMPLE)
+    spoken = [u.display for pt in p.parts for u in sentences(pt)]
+    assert spoken == ["One", "Alpha.", "After", "Beta.", "Two", "Gamma."]
+    assert [t.title for t in p.toc] == ["One", "After", "Two"]
+
+
+FRENCH = (
+    "Le matin, il est parti dans la ville avec les enfants de son frère. "
+    "Elle était dans le jardin et nous avons parlé pendant une heure de la pluie et du temps. "
+) * 30
+
+
+def test_language_detected_from_text(cfg):
+    p = plan(article(Paragraph(FRENCH)), cfg)
+    assert p.language == "fr" and p.engine == "simple" and p.voice == cfg.simple.voice_fr
+
+
+def test_language_hint_wins(cfg):
+    p = plan(article(Paragraph(FRENCH)), cfg, ItemHints(language="en", engine="simple"))
+    assert p.language == "en"
+
+
+def test_file_language_used_for_short_text(cfg):
+    doc = dataclasses.replace(article(Paragraph("Bonjour.")), language="fr")
+    assert plan(doc, cfg, SIMPLE).language == "fr"
