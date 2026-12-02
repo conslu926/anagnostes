@@ -1,21 +1,23 @@
 # Google setup (one time, about 15 minutes)
 
+The setup steps below are lettered **A–H** so they are not confused with the project's **Build Steps 1–6**. This whole guide belongs to Build Step 5.
+
 Anagnostes uses your own Google Cloud project so the PC worker and the phone app can share one `Anagnostes` folder in your Google Drive. It asks only for the **`drive.file`** permission: the app can see the files it creates and nothing else in your Drive.
 
 You will create one project with two "clients": a **Desktop** client for the PC worker and a **Web** client for the phone app.
 
 > Do **not** create an `Anagnostes` folder in Drive yourself. The worker creates it on first run; a folder you make by hand is invisible to the app.
 
-## 1. Create the project
+## A. Create the project
 1. Open <https://console.cloud.google.com/> and sign in with the Google account whose Drive you want to use.
 2. Click the project picker at the top of the page → **New project**.
 3. Project name: `Anagnostes` → **Create**. Wait for it to finish, then make sure the picker shows `Anagnostes`.
 
-## 2. Turn on the Google Drive API
+## B. Turn on the Google Drive API
 1. Menu (☰) → **APIs & Services** → **Library**.
 2. Search for `Google Drive API`, open it, click **Enable**.
 
-## 3. Set up the sign-in screen
+## C. Set up the sign-in screen
 1. Open **Google Auth Platform**. It is not always in the menu; any of these works:
    - go to <https://console.cloud.google.com/auth/overview> (check the project picker says `Anagnostes`);
    - type `OAuth consent screen` in the console's top search bar;
@@ -27,21 +29,21 @@ You will create one project with two "clients": a **Desktop** client for the PC 
 4. **Contact information:** your address → **Next**.
 5. **Finish:** tick "I agree to the Google API Services: User Data Policy" → **Continue** → **Create**.
 
-## 4. Allow only the Drive file permission
+## D. Allow only the Drive file permission
 1. In Google Auth Platform, open **Data Access** → **Add or remove scopes**.
 2. In the filter, type `drive.file` and tick **`.../auth/drive.file`** ("See, edit, create, and delete only the specific Google Drive files you use with this app").
 3. **Update** → **Save**.
 
-## 5. Add yourself as a test user (publish later, in Step 6)
-Google only lets you publish ("In production") once the Branding page has a homepage URL and a privacy policy URL. Those pages go up with the app on GitHub Pages in Step 6, so for now:
+## E. Add yourself as a test user (publish later, in Build Step 6)
+Google only lets you publish ("In production") once the Branding page has a homepage URL and a privacy policy URL. Those pages go up with the app on GitHub Pages in Build Step 6, so for now:
 1. Open **Audience** → **Test users** → **Add users**, enter your own Google address → **Save**.
 2. Leave the Publishing status on **Testing**.
 
-While in Testing, Google expires the PC worker's sign-in after 7 days; if the worker log says to run `anagnostes auth`, do step 8 again.
+While in Testing, Google expires the PC worker's sign-in after 7 days; if the worker log says to run `anagnostes auth`, do setup step H again.
 
 **Not now. Later, in Build Step 6:** Claude will put a home page and a privacy page online with the app and give you the two exact links. You then paste them into **Branding** (Application home page, Application privacy policy link, and the Authorized domain), **Save**, and press **Audience** → **Publish app**. Nothing to do about this today.
 
-## 6. Create the Desktop client (for the PC worker)
+## F. Create the Desktop client (for the PC worker)
 1. Open **Clients** → **Create client**.
 2. Application type: **Desktop app**. Name: `Anagnostes worker` → **Create**.
 3. In the dialog that appears, click **Download JSON** right away (Google hides the secret afterwards).
@@ -49,16 +51,16 @@ While in Testing, Google expires the PC worker's sign-in after 7 days; if the wo
    `C:\Users\const\Documents\Anagnostes\secrets\client_secret_desktop.json`
    (create the `secrets` folder if it is missing). This folder is never committed to git. Do not share this file.
 
-## 7. Create the Web client (for the phone app)
+## G. Create the Web client (for the phone app)
 1. **Clients** → **Create client**.
 2. Application type: **Web application**. Name: `Anagnostes app`.
 3. Under **Authorized JavaScript origins** click **Add URI** and enter exactly:
    - `http://localhost:8000`
-   (In Step 6 you will add your GitHub Pages address here too, e.g. `https://yourname.github.io`: no path, no trailing slash.)
+   - `https://conslu926.github.io` (where the app will live on GitHub Pages; no path, no trailing slash)
 4. Leave **Authorized redirect URIs** empty → **Create**.
 5. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) and send it to Claude in the chat. A web client ID is public by design (it is visible in any web page that uses it), so it is safe to share and to commit. There is no secret for this client.
 
-## 8. Sign the PC worker in (after Claude says the worker is ready)
+## H. Sign the PC worker in (once the Desktop client file is saved)
 ```powershell
 cd C:\Users\const\Documents\Anagnostes
 .venv\Scripts\python -m anagnostes auth
@@ -72,5 +74,5 @@ A browser tab opens: pick your account and allow access. If Google shows "Google
 
 ## If something goes wrong
 - **"Access blocked" or "redirect_uri_mismatch" in the app:** the page's address is not in the Web client's Authorized JavaScript origins. Add it exactly (scheme, host, port; no path).
-- **The worker log says to run `anagnostes auth`:** the PC sign-in was revoked or unused for 6 months. Run step 8 again.
+- **The worker log says to run `anagnostes auth`:** the PC sign-in was revoked or unused for 6 months. Run setup step H again.
 - **Signing out everywhere:** <https://myaccount.google.com/permissions> → Anagnostes → Remove access.
