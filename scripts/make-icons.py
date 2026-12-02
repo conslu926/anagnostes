@@ -10,6 +10,8 @@ Usage (from the repo root):
 3. Scales that master down with Pillow into app/icons/: icon-180.png (apple-touch-icon),
    icon-192.png, icon-512.png, icon-maskable-512.png and favicon-32.png. The art is an all-over
    pattern with nothing that matters near the edges, so the maskable icon is the plain 512 px one.
+4. After changing the icon, bump the "?v=N" on the icon links in app/index.html and
+   app/manifest.webmanifest: iOS caches home-screen icons by URL and never refetches them.
 """
 
 from __future__ import annotations
