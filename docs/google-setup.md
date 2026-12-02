@@ -16,7 +16,12 @@ You will create one project with two "clients": a **Desktop** client for the PC 
 2. Search for `Google Drive API`, open it, click **Enable**.
 
 ## 3. Set up the sign-in screen
-1. Menu (☰) → **Google Auth Platform** → **Branding** → **Get started**.
+1. Open **Google Auth Platform**. It is not always in the menu; any of these works:
+   - go to <https://console.cloud.google.com/auth/overview> (check the project picker says `Anagnostes`);
+   - type `OAuth consent screen` in the console's top search bar;
+   - Menu (☰) → **APIs & Services** → **OAuth consent screen** (it now opens Google Auth Platform).
+
+   You should see **Get started**, or a left sidebar with Overview, Branding, Audience, Clients, Data Access. Click **Get started** (or **Branding** → **Get started**).
 2. **App information:** App name `Anagnostes`; User support email: your address → **Next**.
 3. **Audience:** choose **External** → **Next**.
 4. **Contact information:** your address → **Next**.
