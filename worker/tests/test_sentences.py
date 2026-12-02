@@ -132,3 +132,133 @@ def test_abbreviation_and_initials_splits_unchanged():
         "He left.",
     ]
     assert split_sentences("See no. 5. Then stop.", "en") == ["See no. 5.", "Then stop."]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "En 52 av. J.-C. César arriva.",
+        "Vers 1200 av. J.-C. Rome fut fondée.",
+        "Mme Dupont et Mlle Martin ont vu Ste Anne et St-Denis.",
+        "Le Dr Martin et le Pr Durand sont venus.",
+        "Voir Dupont, éd. Gallimard, vol. 3, t. 2, p. 12 et pp. 14-20.",
+        "Il y avait env. 50 personnes.",
+        "Il a acheté des pommes, etc. et il est parti.",
+        "Voir ex. 3 et n° 5 puis chap. IV.",
+        "J. Dupont est arrivé hier.",
+        "Il attendit… puis il partit.",
+        "Il attendit... puis il partit.",
+        "Le 1er janvier 1900 fut calme.",
+        "La hausse est de 12,5 % cette année.",
+        "Au XIXe siècle, tout changea.",
+        "« Venez ici ! » dit-il.",
+    ],
+)
+def test_fr_more_no_split(text):
+    assert split_sentences(text, "fr") == [text]
+
+
+@pytest.mark.parametrize("sp", [" ", " ", " "])
+def test_fr_spacing_before_punctuation(sp):
+    # Lone no-break spaces are kept so display text keeps French typography.
+    assert split_sentences(f"Vraiment{sp}? Oui{sp}! Bien.", "fr") == [
+        f"Vraiment{sp}?",
+        f"Oui{sp}!",
+        "Bien.",
+    ]
+    assert split_sentences(f"Il dit{sp}: «{sp}Venez.{sp}» Puis il partit.", "fr") == [
+        f"Il dit{sp}: «{sp}Venez.{sp}»",
+        "Puis il partit.",
+    ]
+
+
+def test_ordinary_whitespace_runs_still_collapse():
+    assert split_sentences("Il  dit	:   «  Oui.  »", "fr") == ["Il dit : « Oui. »"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "— En 52 av. J.-C. César arriva, dit-il.",
+        "« Viens ! » — cria-t-il.",
+        "« Oui. » — dit-il.",
+        "Le texte, trad. Dupont, coll. Poche, dir. Martin, Cie Dupont, p. 3 sq. et sqq.",
+    ],
+)
+def test_fr_review_fixes_no_split(text):
+    assert split_sentences(text, "fr") == [text]
+
+
+def test_fr_jc_intro_after_opening_guillemet():
+    assert split_sentences("« En 52 av. J.-C. César arriva. » Fin.", "fr") == [
+        "« En 52 av. J.-C. César arriva. »",
+        "Fin.",
+    ]
+
+
+def test_fr_dialogue_dash_without_guillemet_still_splits():
+    assert split_sentences("— Non ! s'écria-t-elle. — Si, répondit-il.", "fr") == [
+        "— Non ! s'écria-t-elle.",
+        "— Si, répondit-il.",
+    ]
+
+
+def test_fr_ellipsis_capital_splits():
+    assert split_sentences("Il attendit… Puis il partit.", "fr") == [
+        "Il attendit…",
+        "Puis il partit.",
+    ]
+    assert split_sentences("Il attendit... Puis il partit.", "fr") == [
+        "Il attendit...",
+        "Puis il partit.",
+    ]
+
+
+def test_fr_dialogue_dashes():
+    assert split_sentences("— Bonjour, dit-il. — Bonsoir.", "fr") == [
+        "— Bonjour, dit-il.",
+        "— Bonsoir.",
+    ]
+    assert split_sentences("— Bonjour ! — Bonsoir.", "fr") == ["— Bonjour !", "— Bonsoir."]
+
+
+def test_fr_abbreviation_then_real_boundary():
+    assert split_sentences("Il parla à M. Dupont. Puis il partit.", "fr") == [
+        "Il parla à M. Dupont.",
+        "Puis il partit.",
+    ]
+    assert split_sentences("Il est né en 50 apr. J.-C. Il mourut tard.", "fr") == [
+        "Il est né en 50 apr. J.-C.",
+        "Il mourut tard.",
+    ]
+
+
+def test_en_unaffected_by_french_rules():
+    assert split_sentences("He left. — Then he came back.", "en") == [
+        "He left. — Then he came back."
+    ]
+
+
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_footnote_markers_after_terminator(lang):
+    assert split_sentences("Grace perfects nature.¹ Next one.", lang) == [
+        "Grace perfects nature.¹",
+        "Next one.",
+    ]
+    assert split_sentences("It ended.²³ Then “yes”.* Next.†", lang) == [
+        "It ended.²³",
+        "Then “yes”.*",
+        "Next.†",
+    ]
+    assert split_sentences("Le texte finit.12 Next one.", lang) == [
+        "Le texte finit.12",
+        "Next one.",
+    ]
+    assert split_sentences("the end.12 Next", lang) == ["the end.12", "Next"]
+
+
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_plain_digits_after_terminator_do_not_oversplit(lang):
+    assert split_sentences("Pi is 3.14 Then more.", lang) == ["Pi is 3.14 Then more."]
+    assert split_sentences("See end.1945 Next.", lang) == ["See end.1945 Next."]
+    assert split_sentences("Il a fini.1 puis il partit.", lang) == ["Il a fini.1 puis il partit."]

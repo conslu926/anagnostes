@@ -14,6 +14,8 @@ from anagnostes.models import Lang
 _TERMINATORS = ".!?…"
 _CLOSERS = "\"”’')]"
 _OPENERS = "\"“«‘'([¿¡"
+_DASHES = "—–"  # French dialogue lines start with a dash
+_NOTE_MARKS = "¹²³⁴⁵⁶⁷⁸⁹⁰⁺⁻*†‡"
 _SPACES = " \t  "
 
 # Abbreviations that never end a sentence (compared lowercase, without the final period).
@@ -62,8 +64,42 @@ _ALWAYS = frozenset(
 )
 # Reference abbreviations that only hold when a number follows ("no. 5", "p. 12", "vol. IV").
 _BEFORE_NUMBER = frozenset(["no", "nos", "p", "pp", "vol", "vols", "ch", "chap", "fig"])
-_FR_ALWAYS = frozenset(["mme", "mlle", "mm", "mgr", "av", "apr", "s", "ex", "pr"])
+_FR_ALWAYS = frozenset(
+    [
+        "mme",
+        "mlle",
+        "mm",
+        "mgr",
+        "av",
+        "apr",
+        "s",
+        "ex",
+        "pr",
+        "ste",
+        "éd",
+        "env",
+        "suiv",
+        "trad",
+        "coll",
+        "cie",
+        "dir",
+        "sq",
+        "sqq",
+    ]
+)
+_FR_BEFORE_NUMBER = frozenset(["t", "tt", "n", "ch", "art"])
+# "En 52 av. J.-C. César arriva." keeps going; only a short introductory date phrase qualifies,
+# otherwise "J.-C." genuinely ends the sentence ("Il est né en 50 apr. J.-C. Il mourut.").
+_FR_INTRO = frozenset(
+    ["en", "vers", "dès", "avant", "après", "depuis", "au", "aux", "sous", "entre", "pendant",
+     "lors", "dans", "jusqu'en", "durant"]
+)  # fmt: skip
+_JC = frozenset(["j.-c", "j.c"])
+_INTRO_MAX = 50
+_INTRO_SKIP = "«—–\"“‘'(["
 
+# Ordinary whitespace only: a lone no-break / narrow no-break space keeps French typography.
+_WS_RUN = re.compile(r"[^\S\u00a0\u202f]+")
 _INITIALS = re.compile(r"^(?:[A-Z]\.)*[A-Z]$")
 _ROMAN = re.compile(r"^[IVXLCDM]+\b")
 _MAX_TOKEN = 30  # longest abbreviation/initials token worth checking
@@ -84,7 +120,14 @@ def _is_abbreviation(line: str, start: int, dot: int, nxt: str, lang: Lang) -> b
     low = token.lower()
     if low in _ALWAYS or (lang == "fr" and low in _FR_ALWAYS):
         return True
-    if low in _BEFORE_NUMBER:
+    if lang == "fr" and low in _JC:
+        # Skip leading dialogue/quote marks so « En 52 av. J.-C. ... still counts as an intro.
+        a = start
+        while a < dot and (line[a] in _INTRO_SKIP or line[a] in _SPACES):
+            a += 1
+        first = line[a : a + 12].split(" ", 1)[0].lower()
+        return dot - a <= _INTRO_MAX and first in _FR_INTRO
+    if low in _BEFORE_NUMBER or (lang == "fr" and low in _FR_BEFORE_NUMBER):
         return nxt[:1].isdigit() or bool(_ROMAN.match(nxt))
     return bool(_INITIALS.match(token)) and token != "I"
 
@@ -109,10 +152,20 @@ def _split_line(line: str, lang: Lang) -> list[str]:
             j += 1
         run = line[i:j]
         k = j
-        while k < n:  # closing quotes/brackets stay with the sentence
-            if line[k] in _CLOSERS or line[k] == "»":
+        # Footnote numbers glued to the terminator ("end.12 Next") belong to the sentence.
+        # A digit before the terminator means a decimal or a section number, not a note.
+        d = j
+        while d < n and d - j < 3 and line[d].isdigit():
+            d += 1
+        if d > j and not line[i - 1 : i].isdigit() and (d == n or line[d].isspace()):
+            k = d
+        closed_guillemet = False
+        while k < n:  # closing quotes/brackets and footnote marks stay with the sentence
+            if line[k] in _CLOSERS or line[k] in _NOTE_MARKS or line[k] == "»":
+                closed_guillemet = closed_guillemet or line[k] == "»"
                 k += 1
             elif line[k] in _SPACES and _guillemet_after_spaces(line, k):
+                closed_guillemet = True
                 k = line.index("»", k) + 1
             else:
                 break
@@ -121,7 +174,13 @@ def _split_line(line: str, lang: Lang) -> list[str]:
             w += 1
         if w >= n:
             break
-        if w == k or not (line[w].isupper() or line[w].isdigit() or line[w] in _OPENERS):
+        c = line[w]
+        if w == k or not (
+            c.isupper()
+            or c.isdigit()
+            or c in _OPENERS
+            or (lang == "fr" and c in _DASHES and not closed_guillemet)
+        ):
             i = j
             continue
         if run == "." and _is_abbreviation(line, start, i, line[w : w + _LOOKAHEAD], lang):
@@ -141,7 +200,7 @@ def split_sentences(text: str, lang: Lang) -> list[str]:
         if not line:
             continue
         for s in _split_line(line, lang):
-            s = re.sub(r"\s+", " ", s).strip()
+            s = _WS_RUN.sub(" ", s).strip()
             if any(c.isalnum() for c in s):
                 out.append(s)
     return out
