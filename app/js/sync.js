@@ -22,7 +22,18 @@ function sameConversion(a, b) {
  * can start before the rest arrives). Already-stored pieces are skipped.
  * @param {(ev:{id:string, part:number, kind:'timing'|'audio'}) => void} [onPart]
  */
-export async function ensureMedia(source, store, id, { onPart, signal } = {}) {
+export function ensureMedia(source, store, id, opts = {}) {
+  // One download per item at a time: opening an item while sync fetches it shares the work.
+  if (!inFlight.has(id)) {
+    const p = downloadMedia(source, store, id, opts).finally(() => inFlight.delete(id));
+    inFlight.set(id, p);
+  }
+  return inFlight.get(id);
+}
+
+const inFlight = new Map();
+
+async function downloadMedia(source, store, id, { onPart, signal } = {}) {
   const item = await store.getItem(id);
   if (!item) throw new Error(`unknown item ${id}`);
   const { manifest } = item;
@@ -40,7 +51,9 @@ export async function ensureMedia(source, store, id, { onPart, signal } = {}) {
       onPart?.({ id, part: p.index, kind: 'audio' });
     }
   }
-  await store.putItem({ ...(await store.getItem(id)), complete: true });
+  // Only mark complete if the item was not reconverted while we were downloading.
+  const now = await store.getItem(id);
+  if (now && sameConversion(now.manifest, manifest)) await store.putItem({ ...now, complete: true });
 }
 
 /**
@@ -50,7 +63,15 @@ export async function ensureMedia(source, store, id, { onPart, signal } = {}) {
  * re-downloaded; they come back when opened (ensureMedia).
  * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[]}>}
  */
-export async function syncLibrary(
+export function syncLibrary(source, store, opts = {}) {
+  // One sync at a time; a second caller (launch + quick return to the app) joins the first.
+  if (!running) running = doSync(source, store, opts).finally(() => (running = null));
+  return running;
+}
+
+let running = null;
+
+async function doSync(
   source,
   store,
   { progress = { items: {} }, now = new Date(), onChange, onPart, signal } = {},
@@ -61,7 +82,8 @@ export async function syncLibrary(
     signal?.throwIfAborted?.();
     try {
       const stored = await store.getItem(id);
-      if (stored && stored.manifestUpdated === manifestUpdated) continue;
+      // No timestamp from the source: fetch the manifest every time rather than never.
+      if (stored && manifestUpdated && stored.manifestUpdated === manifestUpdated) continue;
       const manifest = await source.getManifest(id);
       if (stored && !sameConversion(stored.manifest, manifest)) {
         await store.deleteMedia(id);
@@ -107,9 +129,10 @@ function isStale(entry, now, days = 7) {
  * stays, so the item still shows and re-downloads when opened.
  * @returns {Promise<string[]>} the ids cleaned
  */
-export async function cleanup(store, progress, now = new Date(), days = 7) {
+export async function cleanup(store, progress, now = new Date(), days = 7, { keep = [] } = {}) {
   const cleaned = [];
   for (const item of await store.listItems()) {
+    if (keep.includes(item.id) || inFlight.has(item.id)) continue; // open or downloading now
     if (isStale(progress.items?.[item.id], now, days) && (item.complete || (await store.hasAudio(item.id, 1)))) {
       await store.deleteMedia(item.id);
       cleaned.push(item.id);
@@ -120,13 +143,22 @@ export async function cleanup(store, progress, now = new Date(), days = 7) {
 
 /**
  * Merge the source's progress file with this device's, and write it back when this device
- * has newer entries.
+ * has newer entries. `writeProgress` throws an error with `conflict: true` when the file
+ * changed since it was read (Drive etag); the read-merge-write is then retried here.
  * @param {import('./progress.js').LocalProgress} local
  * @returns {Promise<import('./formats.js').ProgressFile>} the merged file
  */
-export async function syncProgress(source, local) {
-  const { file: remote, etag } = await source.readProgress();
-  const merged = local.merge(remote);
-  if (newerIn(merged, remote).length > 0) await source.writeProgress(merged, etag);
-  return merged;
+export async function syncProgress(source, local, { attempts = 3 } = {}) {
+  for (let k = 1; ; k++) {
+    const { file: remote, etag } = await source.readProgress();
+    const merged = local.merge(remote);
+    if (newerIn(merged, remote).length === 0) return merged;
+    try {
+      await source.writeProgress(merged, etag);
+      return merged;
+    } catch (e) {
+      // Another device wrote in between (etag mismatch): read, merge and try again.
+      if (!e?.conflict || k >= attempts) throw e;
+    }
+  }
 }

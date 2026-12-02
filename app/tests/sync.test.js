@@ -146,3 +146,67 @@ test('progress sync writes back only when this device has newer entries', async 
   assert.equal(src.etag, 'e1');
   assert.deepEqual(Object.keys(src.progress.items).sort(), ['a', 'b']);
 });
+
+test('overlapping syncs share one run; ensureMedia shares one download', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const [a, b] = await Promise.all([syncLibrary(src, store), syncLibrary(src, store)]);
+  assert.equal(a, b);
+  assert.equal(src.calls.filter((c) => c === 'audio 1').length, 1);
+  await store.deleteMedia('book-12345678');
+  src.calls = [];
+  await Promise.all([ensureMedia(src, store, 'book-12345678'), ensureMedia(src, store, 'book-12345678')]);
+  assert.equal(src.calls.filter((c) => c === 'audio 1').length, 1);
+});
+
+test('a download that finishes after a reconversion does not mark the new version complete', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await store.putItem({ id: 'book-12345678', manifest: parseManifest(rawManifest()), manifestUpdated: 'v1', complete: false });
+  const realAudio = src.getAudio.bind(src);
+  src.getAudio = async (id, part) => {
+    if (part === 2) {
+      const it = await store.getItem(id);
+      await store.putItem({ ...it, manifest: parseManifest(rawManifest({ converted: 'x' })), complete: false });
+    }
+    return realAudio(id, part);
+  };
+  await ensureMedia(src, store, 'book-12345678');
+  assert.equal((await store.getItem('book-12345678')).complete, false);
+});
+
+test('cleanup skips the item that is open', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  const progress = { version: 1, items: { 'book-12345678': { part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: '2026-01-01T00:00:00Z', updated: '2026-01-01T00:00:00Z', device: 'x' } } };
+  assert.deepEqual(await cleanup(store, progress, new Date('2026-12-01T00:00:00Z'), 7, { keep: ['book-12345678'] }), []);
+});
+
+test('a missing manifest timestamp still picks up changes', async () => {
+  const src = new FakeSource();
+  src.list = [{ id: 'book-12345678', manifestUpdated: '' }];
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  src.manifests['book-12345678'] = rawManifest({ title: 'Renamed' });
+  await syncLibrary(src, store);
+  assert.equal((await store.getItem('book-12345678')).manifest.title, 'Renamed');
+});
+
+test('progress write conflicts are retried with a fresh read', async () => {
+  const src = new FakeSource();
+  const local = new LocalProgress(new MemoryStorage());
+  const entry = (u, part) => ({ part, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: u, device: 'x' });
+  local.set('mine', entry('2026-12-01T11:00:00Z', 1));
+  let fails = 1;
+  const write = src.writeProgress.bind(src);
+  src.writeProgress = async (file, etag) => {
+    if (fails-- > 0) {
+      src.progress = { version: 1, items: { theirs: entry('2026-12-01T12:00:00Z', 5) } };
+      throw Object.assign(new Error('etag mismatch'), { conflict: true });
+    }
+    return write(file, etag);
+  };
+  await syncProgress(src, local);
+  assert.deepEqual(Object.keys(src.progress.items).sort(), ['mine', 'theirs']);
+});

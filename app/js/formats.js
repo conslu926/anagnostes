@@ -9,8 +9,6 @@ export class FormatError extends Error {
 }
 
 const TYPES = new Set(['book', 'article']);
-const LANGS = new Set(['en', 'fr']);
-const ENGINES = new Set(['simple', 'expressive']);
 
 function load(json, what) {
   if (typeof json === 'string') {
@@ -58,8 +56,8 @@ function oneOf(obj, key, allowed, where) {
 /**
  * @typedef {{index:number,title:string,audio:string,timing:string,duration:number,start:number}} Part
  * @typedef {{title:string,level:number,part:number,sentence:number}} TocEntry
- * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:'en'|'fr',
- *   created:string,converted:string|null,engine:'simple'|'expressive',voice:string,
+ * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:string,
+ *   created:string,converted:string|null,engine:string,voice:string,
  *   totalDuration:number,parts:Part[],toc:TocEntry[]}} Manifest
  */
 
@@ -73,16 +71,20 @@ export function parseManifest(json) {
     title: str(m, 'title', W),
     author: str(m, 'author', W, { optional: true }),
     type: oneOf(m, 'type', TYPES, W),
-    language: oneOf(m, 'language', LANGS, W),
+    // A language or engine this app version does not know must not hide the whole item.
+    language: str(m, 'language', W),
     created: str(m, 'created', W),
     converted: str(m, 'converted', W, { optional: true }),
-    engine: oneOf(m, 'engine', ENGINES, W),
+    engine: str(m, 'engine', W),
     voice: str(m, 'voice', W),
     totalDuration: 0,
     parts: [],
     toc: [],
   };
   if (!out.id) throw new FormatError('manifest: empty "id"');
+  if (!/^[a-z]{2,3}(-[A-Za-z0-9]+)*$/.test(out.language)) {
+    throw new FormatError('manifest: "language" must be a language code like "en"');
+  }
   if (!Array.isArray(m.parts) || m.parts.length === 0) {
     throw new FormatError('manifest: "parts" must be a non-empty array');
   }

@@ -28,7 +28,7 @@ test('manifest without toc or author is fine', () => {
 
 for (const [name, over, msg] of [
   ['bad type', { type: 'novel' }, /type/],
-  ['bad language', { language: 'de' }, /language/],
+  ['bad language', { language: 'German' }, /language/],
   ['no parts', { parts: [] }, /parts/],
   ['index gap', { parts: [{ index: 2, title: 'x', audio: 'a', timing: 't', duration: 1 }] }, /index 2/],
   ['toc part missing', { toc: [{ title: 'x', level: 0, part: 3, sentence: 0 }] }, /part 3/],
@@ -83,4 +83,10 @@ test('progress drops bad entries instead of failing', () => {
   assert.equal(p.items.oddSpeed.speed, 1);
   assert.deepEqual(parseProgress(null), { version: 1, items: {} });
   assert.throws(() => parseProgress('[1]'), FormatError);
+});
+
+test('an unknown language or engine is accepted (a future worker must not hide items)', () => {
+  const m = parseManifest(rawManifest({ language: 'de', engine: 'neural' }));
+  assert.equal(m.language, 'de');
+  assert.equal(m.engine, 'neural');
 });

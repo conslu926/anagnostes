@@ -3,32 +3,59 @@ import assert from 'node:assert/strict';
 import { Player, clampRate } from '../js/player.js';
 import { makeTimeline, FakeAudio, FakeMediaSession, tick } from './helpers.js';
 
-const URLS = { 1: 'blob:p1', 2: 'blob:p2' };
+const THREE = {
+  totalDuration: 180,
+  parts: [1, 2, 3].map((index) => ({
+    index,
+    title: `P${index}`,
+    audio: `part-00${index}.mp3`,
+    timing: `part-00${index}.json`,
+    duration: 60,
+  })),
+  toc: [],
+};
 
-function setup({ ms = new FakeMediaSession() } = {}) {
-  const durations = { 'blob:p1': 100, 'blob:p2': 50 };
+/** Deferred promise, to hold a URL fetch open. */
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  return { promise, resolve, reject };
+}
+
+function setup({ ms = new FakeMediaSession(), over = {}, durations, getAudioUrl, now } = {}) {
+  const dur = durations ?? { 'blob:p1': 100, 'blob:p2': 50, 'blob:p3': 60 };
   const els = [];
   const events = [];
+  const urlCalls = [];
   const player = new Player({
-    timeline: makeTimeline(),
-    getAudioUrl: async (part) => URLS[part],
+    timeline: makeTimeline(over),
+    getAudioUrl: (part) => {
+      urlCalls.push(part);
+      return getAudioUrl ? getAudioUrl(part) : `blob:p${part}`;
+    },
     meta: { title: 'A Book', author: 'An Author' },
     createAudio: () => {
-      const el = new FakeAudio(durations);
+      const el = new FakeAudio(dur);
       els.push(el);
       return el;
     },
     mediaSession: ms,
     doc: null,
     raf: null,
+    now,
   });
-  for (const name of ['position', 'partchange', 'chapterchange', 'statechange', 'ratechange', 'ended', 'error']) {
+  for (const name of ['position', 'partchange', 'chapterchange', 'statechange', 'ratechange', 'seek', 'ended', 'error']) {
     player.addEventListener(name, (ev) => events.push([name, ev.detail]));
   }
-  return { player, els, events, ms };
+  return { player, els, events, ms, urlCalls };
 }
 
 const names = (events) => events.map((e) => e[0]);
+const errors = (events) => events.filter((e) => e[0] === 'error');
 
 test('clampRate snaps to 0.1 inside 0.5..2', () => {
   assert.equal(clampRate(0.2), 0.5);
@@ -37,12 +64,12 @@ test('clampRate snaps to 0.1 inside 0.5..2', () => {
   assert.equal(clampRate(NaN), 1);
 });
 
-test('open loads the part, seeks and applies rate with natural pitch', async () => {
-  const { player, els } = setup();
+test('open loads the part, seeks, applies rate with natural pitch, preloads the next', async () => {
+  const { player, els, events } = setup();
   await player.open({ part: 1, offset: 35, rate: 1.26 });
   assert.equal(player.part, 1);
-  assert.equal(els[0].src, 'blob:p1');
-  assert.equal(els[0].currentTime, 35);
+  assert.equal(player.current.src, 'blob:p1');
+  assert.equal(player.current.currentTime, 35);
   assert.equal(player.sentence, 3);
   assert.equal(player.rate, 1.3);
   for (const el of els) {
@@ -50,84 +77,169 @@ test('open loads the part, seeks and applies rate with natural pitch', async () 
     assert.equal(el.preservesPitch, true);
     assert.equal(el.webkitPreservesPitch, true);
   }
+  await tick();
+  assert.equal(els[1].src, 'blob:p2', 'next part preloaded as soon as a part is open');
+  assert.deepEqual(events.find((e) => e[0] === 'seek')[1], { part: 1, offset: 35, global: 35 });
 });
 
-test('preloads the next part near the end and swaps in the same task on ended', async () => {
+test('ended swaps to the preloaded part and plays it in the same task', async () => {
   const { player, els, events } = setup();
   await player.open();
   await player.play();
-  els[0].at(60);
   await tick();
-  assert.equal(els[1].src, '', 'no preload with 40 s left');
-  els[0].at(75);
-  await tick();
-  assert.equal(els[1].src, 'blob:p2');
-  assert.equal(els[1].readyState, 1);
   events.length = 0;
   els[0].finish();
-  // play() on the next element happened synchronously inside the ended handler
-  assert.equal(els[1].playCalls, 1);
+  assert.equal(els[1].playCalls, 1, 'play() ran inside the ended handler');
   assert.equal(player.part, 2);
-  assert.equal(player.playing, true, 'the pause before ended is not a user pause');
-  assert.ok(names(events).includes('partchange'));
   assert.equal(player.global, 100);
+  assert.ok(names(events).includes('partchange'));
+  assert.ok(!names(events).includes('seek'));
+  await tick();
+  assert.equal(player.playing, true, 'the pause before ended is not a user pause');
+  assert.equal(errors(events).length, 0);
 });
 
 test('ended on the last part stops and emits ended', async () => {
   const { player, els, events } = setup();
   await player.open({ part: 2, offset: 49 });
   await player.play();
-  els[0].finish();
+  player.current.finish();
+  await tick();
   assert.equal(player.playing, false);
   assert.ok(names(events).includes('ended'));
+  assert.ok(els.length === 2);
 });
 
-test('ended without a preloaded next part still continues', async () => {
-  const { player, els } = setup();
-  await player.open({ part: 1, offset: 0 });
+test('ended before the preload arrived still continues', async () => {
+  const slow = deferred();
+  const { player, events } = setup({ getAudioUrl: (p) => (p === 2 ? slow.promise : `blob:p${p}`) });
+  await player.open();
   await player.play();
-  els[0].currentTime = 100; // no timeupdate, so no preload happened
-  els[0].finish();
+  player.current.finish();
+  slow.resolve('blob:p2');
   await tick(10);
   assert.equal(player.part, 2);
   assert.equal(player.current.paused, false);
+  assert.equal(player.playing, true);
+  assert.equal(errors(events).length, 0);
 });
 
-test('seek across parts keeps playing', async () => {
-  const { player, els } = setup();
+test('a preload in flight never replaces the element we jump back to', async () => {
+  const slow3 = deferred();
+  const { player, els } = setup({
+    over: THREE,
+    durations: { 'blob:p1': 60, 'blob:p2': 60, 'blob:p3': 60 },
+    getAudioUrl: (p) => (p === 3 ? slow3.promise : `blob:p${p}`),
+  });
   await player.open();
   await player.play();
-  await player.seekGlobal(120);
+  await tick();
+  player.current.finish(); // now part 2 on B; part 3 preload into A is waiting for its URL
   assert.equal(player.part, 2);
-  assert.equal(player.offset, 20);
-  assert.equal(player.playing, true);
-  assert.equal(player.current.paused, false);
-  await player.seek(1, 5);
+  await player.seek(1, 5); // A still holds part 1: swap back to it
+  slow3.resolve('blob:p3');
+  await tick(10);
   assert.equal(player.part, 1);
-  assert.equal(player.playing, true);
+  assert.equal(player.current.src, 'blob:p1');
   assert.equal(player.offset, 5);
+  assert.ok(els.some((e) => e.src === 'blob:p2'));
 });
 
-test('rapid seeks: the last one wins', async () => {
-  const { player } = setup();
-  await player.open();
-  const a = player.seek(2, 10);
-  const b = player.seek(1, 42);
-  await Promise.all([a, b]);
-  assert.equal(player.part, 1);
-  assert.equal(player.offset, 42);
-});
-
-test('an outside pause (phone call) updates state; internal pauses do not', async () => {
-  const { player, events } = setup();
+test('a part that fails to decode reports an error instead of wedging', async () => {
+  const { player, events } = setup({ durations: { 'blob:p1': 100, 'blob:p2': 'error' } });
   await player.open();
   await player.play();
-  await player.seek(2, 0); // pauses the old element internally
+  await tick(10); // the preload of part 2 fails quietly
+  assert.equal(errors(events).length, 0, 'a failed preload is not reported');
+  player.current.finish();
+  await tick(20);
+  assert.equal(player.playing, false);
+  assert.deepEqual(errors(events).map((e) => e[1].part), [2]);
+  // A later seek to it settles (fails again) rather than hanging.
+  await Promise.race([player.seek(2, 0), tick(200).then(() => assert.fail('seek hung'))]);
+  assert.equal(errors(events).length, 2);
+  await player.seek(1, 10); // and the player still works
+  assert.equal(player.part, 1);
+  assert.equal(player.offset, 10);
+});
+
+test('a failed preload backs off instead of retrying every tick', async () => {
+  let t = 0;
+  const { player, urlCalls, events } = setup({
+    now: () => t,
+    getAudioUrl: (p) => (p === 2 ? Promise.reject(new Error('not downloaded')) : `blob:p${p}`),
+  });
+  await player.open();
+  await player.play();
+  for (let i = 0; i < 60; i++) {
+    player.current.at(i);
+    await tick(0);
+  }
+  assert.equal(urlCalls.filter((p) => p === 2).length, 1);
+  assert.equal(errors(events).length, 0);
+  t = 20000;
+  player.current.at(61);
+  await tick();
+  assert.equal(urlCalls.filter((p) => p === 2).length, 2, 'retried after the back-off');
+});
+
+test('an outside pause stops; our own pauses during seeks do not', async () => {
+  const { player, events } = setup({ over: THREE, durations: { 'blob:p1': 60, 'blob:p2': 60, 'blob:p3': 60 } });
+  await player.open();
+  await player.play();
+  await player.seek(3, 0); // pauses the old element; its pause event is queued
+  await player.seek(1, 0);
+  await tick(10);
   assert.equal(player.playing, true);
   events.length = 0;
-  player.current.pause();
+  player.current.pause(); // a phone call
+  await tick();
   assert.equal(player.playing, false);
   assert.deepEqual(events.filter((e) => e[0] === 'statechange').map((e) => e[1]), [{ playing: false }]);
+  await player.play();
+  await tick();
+  player.current.pause(); // and again: nothing swallowed the second one
+  await tick();
+  assert.equal(player.playing, false);
+});
+
+test('rapid cross-part seeks while playing end playing, with no error', async () => {
+  const { player, events } = setup({ over: THREE, durations: { 'blob:p1': 60, 'blob:p2': 60, 'blob:p3': 60 } });
+  await player.open();
+  await player.play();
+  const a = player.seek(3, 10);
+  const b = player.seek(2, 20);
+  const c = player.seek(1, 42);
+  await Promise.all([a, b, c]);
+  await tick(10);
+  assert.equal(player.part, 1);
+  assert.equal(player.offset, 42);
+  assert.equal(player.playing, true);
+  assert.equal(player.current.paused, false);
+  assert.equal(errors(events).length, 0);
+});
+
+test('play() while open() is still loading starts playback when it lands', async () => {
+  const { player, events } = setup();
+  const opening = player.open({ part: 2, offset: 10 });
+  const playing = player.play();
+  await Promise.all([opening, playing]);
+  await tick();
+  assert.equal(player.part, 2);
+  assert.equal(player.current.paused, false);
+  assert.equal(player.playing, true);
+  assert.equal(errors(events).length, 0);
+});
+
+test('skip pressed while a cross-part seek is loading counts from the target', async () => {
+  const { player } = setup();
+  await player.open({ part: 1, offset: 55 });
+  await player.seek(1, 55);
+  const a = player.seekGlobal(130);
+  assert.equal(player.global, 130);
+  const b = player.skip(-15);
+  await Promise.all([a, b]);
+  assert.equal(player.global, 115);
 });
 
 test('sentence navigation crosses parts and restarts after 1.5 s', async () => {
@@ -179,8 +291,7 @@ test('chapterchange and media session', async () => {
     assert.equal(player.global, 120);
     await ms.handlers.seekbackward({});
     assert.equal(player.global, 105);
-    const last = ms.positions.at(-1);
-    assert.deepEqual(last, { duration: 150, playbackRate: 1, position: 105 });
+    assert.deepEqual(ms.positions.at(-1), { duration: 150, playbackRate: 1, position: 105 });
     await ms.handlers.play();
     assert.equal(ms.playbackState, 'playing');
     player.destroy();
@@ -190,32 +301,28 @@ test('chapterchange and media session', async () => {
   }
 });
 
-test('a failing audio URL emits error and does not throw', async () => {
-  const { player, events } = setup();
-  player._getAudioUrl = async () => {
-    throw new Error('gone');
-  };
-  await player.seek(2, 0);
-  assert.ok(events.some((e) => e[0] === 'error' && e[1].part === 2));
-});
-
-test('skip pressed while a cross-part seek is loading counts from the target', async () => {
-  const { player } = setup();
-  await player.open({ part: 1, offset: 55 });
-  const a = player.seekGlobal(120);
-  assert.equal(player.global, 120);
-  const b = player.skip(-15);
-  await Promise.all([a, b]);
-  assert.equal(player.global, 105);
-});
-
-test('a superseded cross-part load does not replace the source', async () => {
-  const { player, els } = setup();
-  await player.open();
-  const a = player.seek(2, 10);
-  const b = player.seek(1, 42);
-  await Promise.all([a, b]);
-  await tick(10);
-  assert.equal(els[player._cur].src, 'blob:p1');
-  assert.equal(player.offset, 42);
+test('blob URLs are released when no element needs them, and all on destroy', async () => {
+  const released = [];
+  const els = [];
+  const player = new Player({
+    timeline: makeTimeline(THREE),
+    getAudioUrl: (p) => `blob:p${p}`,
+    releaseUrl: (url) => released.push(url),
+    createAudio: () => {
+      const el = new FakeAudio({ 'blob:p1': 60, 'blob:p2': 60, 'blob:p3': 60 });
+      els.push(el);
+      return el;
+    },
+    mediaSession: null,
+    doc: null,
+    raf: null,
+  });
+  await player.open({ part: 1 });
+  await tick();
+  await player.seek(3, 0); // part 1 or 2 is now on neither element
+  await tick();
+  assert.ok(released.length >= 1);
+  player.destroy();
+  await tick();
+  assert.deepEqual([...new Set(released)].sort(), ['blob:p1', 'blob:p2', 'blob:p3']);
 });

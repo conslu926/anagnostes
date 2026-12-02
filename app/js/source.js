@@ -48,7 +48,12 @@ export class LocalFolderSource {
   /** @returns {Promise<{id:string, manifestUpdated:string}[]>} */
   async listItems() {
     const res = await this._get(this._url('index.json'));
-    const data = await res.json();
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      throw new SourceError(`index.json is not valid JSON (${e.message})`);
+    }
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
       .filter((x) => x && typeof x.id === 'string' && x.id)

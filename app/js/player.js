@@ -1,25 +1,33 @@
 // Multi-part audio engine (ARCHITECTURE §4.2). Lead-owned. The UI never touches the <audio>
 // elements; it calls these methods and listens for events.
 //
-// Two elements: the current part plays on one while the next part loads on the other once
-// <= 30 s remain. On `ended` the elements swap and play() is called in the same task, which is
-// what keeps iOS's media session alive with the screen locked.
+// Two elements: the current part plays on one while the next part is loaded on the other as
+// soon as the current one starts (blob URLs are cheap, and a locked iPhone may throttle the
+// timers a later preload would need). On `ended` the elements swap and play() is called in the
+// same task, which is what keeps iOS's media session alive with the screen locked.
+//
+// Browser realities this code is written against: `pause`/`play` events are queued tasks and a
+// new load cancels queued ones; a pending play() promise rejects with AbortError when the
+// element is paused or reloaded; a failed source fires `error` once (possibly before anyone
+// waits for it).
 //
 // Events (CustomEvent, data in `detail`):
-//   position     {part, offset, sentence, global, duration}  ~every frame while visible
-//   partchange   {part}
+//   position      {part, offset, sentence, global, duration}  ~every frame while visible
+//   partchange    {part}
 //   chapterchange {index, entry}   index into timeline.tocWithDurations(), -1 before the first
-//   statechange  {playing}
-//   ratechange   {rate}
-//   ended        {}
-//   error        {error, part}
+//   statechange   {playing}
+//   ratechange    {rate}
+//   seek          {part, offset, global}  a jump landed (not normal playback or a part swap)
+//   ended         {}
+//   error         {error, part}    only for a part the listener actually needs, never a preload
 
 export const MIN_RATE = 0.5;
 export const MAX_RATE = 2;
 export const SKIP_SECONDS = 15;
-const PRELOAD_SECONDS = 30;
 const RESTART_SENTENCE_AFTER = 1.5; // "previous sentence" restarts the current one after this
 const RESTART_CHAPTER_AFTER = 3;
+const PRELOAD_RETRY_MS = 15000; // after a failed preload, wait this long before trying again
+const NETWORK_NO_SOURCE = 3;
 
 /** Snap to the 0.1 grid inside [0.5, 2]. */
 export function clampRate(r) {
@@ -27,17 +35,20 @@ export function clampRate(r) {
   return Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, x)) * 10) / 10;
 }
 
+const isAbort = (e) => e?.name === 'AbortError';
+
 export class Player extends EventTarget {
   /**
    * @param {object} o
-   * @param {import('./timeline.js').Timeline} o.timeline
+   * @param {import('./timeline.js').Timeline} o.timeline  with every part's timing loaded
    * @param {(part:number) => string|Promise<string>} o.getAudioUrl  URL (usually a blob: URL)
-   * @param {(url:string, part:number) => void} [o.releaseUrl]  called for each URL on destroy()
+   * @param {(url:string, part:number) => void} [o.releaseUrl]  called when a URL is no longer used
    * @param {{title:string, author?:string|null, artwork?:MediaImage[]}} [o.meta]  Media Session
    * @param {() => HTMLAudioElement} [o.createAudio]
    * @param {MediaSession|null} [o.mediaSession]
    * @param {Document|null} [o.doc]
    * @param {(cb:FrameRequestCallback) => number} [o.raf]
+   * @param {() => number} [o.now]
    */
   constructor({
     timeline,
@@ -48,6 +59,7 @@ export class Player extends EventTarget {
     mediaSession = globalThis.navigator?.mediaSession ?? null,
     doc = globalThis.document ?? null,
     raf = globalThis.requestAnimationFrame?.bind(globalThis),
+    now = () => Date.now(),
   }) {
     super();
     this.timeline = timeline;
@@ -57,17 +69,18 @@ export class Player extends EventTarget {
     this._ms = mediaSession;
     this._doc = doc;
     this._raf = raf;
+    this._now = now;
     this._rafId = null;
     this._rate = 1;
-    this._playing = false;
+    this._playing = false; // what the listener wants, not what the element is doing
     this._cur = 0;
-    this._elPart = [0, 0]; // part whose source each element holds
+    this._elPart = [0, 0]; // part whose source each element holds (0 = none / failed)
     this._loading = [0, 0]; // part each element is fetching a URL for
-    this._pending = null; // {part, offset} of a seek still loading
-    this._urls = new Map(); // part -> Promise<string>
-    this._ignorePause = 0;
+    this._pending = null; // {part, offset} of a seek still in progress
     this._token = 0; // latest seek wins
-    this._last = { part: 0, sentence: -2, global: -1, toc: -2 };
+    this._urls = new Map(); // part -> Promise<string>
+    this._failedAt = new Map(); // part -> time of the last failed load
+    this._last = { part: 0, sentence: -2, global: -1, toc: -2, meta: '' };
     this._destroyed = false;
     this.els = [createAudio(), createAudio()];
     this.els.forEach((el, k) => this._wire(el, k));
@@ -112,8 +125,10 @@ export class Player extends EventTarget {
   destroy() {
     this._destroyed = true;
     this._playing = false;
+    this._token++;
+    if (this._rafId !== null) globalThis.cancelAnimationFrame?.(this._rafId);
     for (const el of this.els) {
-      this._quietPause(el);
+      if (!el.paused) el.pause();
       el.removeAttribute?.('src');
       try {
         el.load?.();
@@ -132,29 +147,35 @@ export class Player extends EventTarget {
       }
       this._ms.playbackState = 'none';
     }
-    for (const [part, p] of this._urls) p.then((url) => this._releaseUrl?.(url, part), () => {});
-    this._urls.clear();
+    for (const part of [...this._urls.keys()]) this._dropUrl(part);
   }
 
   // ---- transport ------------------------------------------------------------------------------
   async play() {
-    if (this._destroyed || !this.part) return;
+    if (this._destroyed) return;
+    if (!this._pending && !this._elPart[this._cur]) {
+      // Nothing loaded (never opened, or the part failed): reload where we were.
+      const part = this._last.part || 1;
+      this._playing = true;
+      this._emitState();
+      return this.seek(part, this._last.part ? this.timeline.fromGlobal(this._last.global).offset : 0);
+    }
     this._playing = true;
     this._emitState();
     this._loop();
+    if (this._pending) return; // the seek in progress starts playback when it lands
+    const token = this._token;
     try {
       await this.current.play();
     } catch (error) {
-      // Autoplay refused (no user gesture yet) or the source failed.
-      this._playing = false;
-      this._emitState();
-      this._emit('error', { error, part: this.part });
+      if (isAbort(error) || token !== this._token) return; // superseded by a seek or pause
+      this._fail(error, this.part); // autoplay refused (no user gesture yet) or a bad source
     }
   }
 
   pause() {
     this._playing = false;
-    this._quietPause(this.current);
+    if (!this.current.paused) this.current.pause();
     this._emitState();
     this._tick(true);
   }
@@ -173,51 +194,53 @@ export class Player extends EventTarget {
   // ---- seeking --------------------------------------------------------------------------------
   /** Jump to `offset` seconds into `part`. Keeps playing if it was playing. */
   async seek(part, offset = 0) {
+    if (this._destroyed) return;
     const tl = this.timeline;
     const p = tl.clampPart(part);
     const o = Math.min(Math.max(0, offset || 0), tl.partDuration(p));
     const token = ++this._token;
+    const before = this._elPart[this._cur];
     this._pending = { part: p, offset: o };
-    this._loading[this._cur] = 0; // cancel a load an earlier seek started on this element
-    const changed = p !== this._elPart[this._cur];
-    if (changed) {
+    if (this._elPart[this._cur] !== p) {
       const other = 1 - this._cur;
-      this._quietPause(this.current);
-      if (this._elPart[other] === p) {
+      if (!this.current.paused) this.current.pause();
+      if (this._elPart[other] === p && !this.els[other].error) {
         this._cur = other;
       } else {
-        await this._loadInto(this._cur, p);
+        await this._loadInto(this._cur, p, { preload: false });
         if (token !== this._token) return;
-        if (this._elPart[this._cur] !== p) {
-          // The audio could not be loaded (error already emitted); stay stopped.
-          this._pending = null;
-          this._playing = false;
-          this._emitState();
-          return;
-        }
       }
     }
-    await this._whenReady(this.current);
+    // A preload must never land on the element we are about to play.
+    this._loading[this._cur] = 0;
+    const el = this.current;
+    await this._whenReady(el);
     if (token !== this._token || this._destroyed) return;
-    this._applyRate(this.current);
+    if (this._elPart[this._cur] !== p || el.error) {
+      this._fail(el.error ?? new Error(`part ${p} could not be loaded`), p);
+      return;
+    }
+    this._applyRate(el);
     try {
-      this.current.currentTime = o;
+      el.currentTime = o;
     } catch {
       /* not seekable yet; stays at 0 */
     }
     this._pending = null;
-    if (changed) this._emit('partchange', { part: p });
+    if (p !== before) this._emit('partchange', { part: p });
+    this._emit('seek', { part: p, offset: o, global: tl.toGlobal(p, o) });
     if (this._playing) {
+      this._loop();
       try {
-        await this.current.play();
+        await el.play();
       } catch (error) {
-        this._playing = false;
-        this._emitState();
-        this._emit('error', { error, part: p });
+        if (!isAbort(error) && token === this._token) this._fail(error, p);
       }
     }
+    if (token !== this._token) return;
     this._tick(true);
     this._updatePositionState();
+    this._preloadNext();
   }
 
   seekGlobal(seconds) {
@@ -298,45 +321,97 @@ export class Player extends EventTarget {
     this._updatePositionState();
   }
 
+  /** Playback of `part` cannot continue: stop and tell the listener. */
+  _fail(error, part) {
+    this._pending = null;
+    if (this._playing) {
+      this._playing = false;
+      this._emitState();
+    }
+    this._emit('error', { error, part });
+  }
+
   _url(part) {
     if (!this._urls.has(part)) {
       const p = Promise.resolve().then(() => this._getAudioUrl(part));
-      p.catch(() => this._urls.delete(part)); // allow a retry
+      p.catch(() => {
+        if (this._urls.get(part) === p) this._urls.delete(part); // allow a retry
+      });
       this._urls.set(part, p);
     }
     return this._urls.get(part);
   }
 
-  async _loadInto(k, part) {
+  _dropUrl(part) {
+    const p = this._urls.get(part);
+    if (!p) return;
+    this._urls.delete(part);
+    p.then(
+      (url) => this._releaseUrl?.(url, part),
+      () => {},
+    );
+  }
+
+  /** Release URLs of parts that no element holds or is about to hold. */
+  _gcUrls() {
+    const keep = new Set([...this._elPart, ...this._loading, this._pending?.part ?? 0]);
+    for (const part of [...this._urls.keys()]) if (!keep.has(part)) this._dropUrl(part);
+  }
+
+  /**
+   * Give element k the source of `part`. A preload never writes to the current element, does
+   * not report errors (the part is not needed yet) and backs off after a failure.
+   */
+  async _loadInto(k, part, { preload }) {
     if (this._elPart[k] === part || this._loading[k] === part) return;
+    if (preload) {
+      const failed = this._failedAt.get(part);
+      if (failed !== undefined && this._now() - failed < PRELOAD_RETRY_MS) return;
+    }
     this._loading[k] = part;
     let url;
     try {
       url = await this._url(part);
     } catch (error) {
       if (this._loading[k] === part) this._loading[k] = 0;
-      this._emit('error', { error, part });
+      this._failedAt.set(part, this._now());
+      if (!preload) this._fail(error, part);
       return;
     }
     if (this._loading[k] !== part || this._destroyed) return; // superseded
     this._loading[k] = 0;
+    if (preload && k === this._cur) return;
     const el = this.els[k];
-    el.src = url;
     this._elPart[k] = part;
+    this._failedAt.delete(part);
+    el.src = url; // starts the load; an extra load() would restart it
     this._applyRate(el);
-    el.load?.();
+    this._gcUrls();
   }
 
+  _preloadNext() {
+    const part = this._elPart[this._cur];
+    if (!part || this._pending || part >= this.timeline.partCount) return;
+    const other = 1 - this._cur;
+    if (this._elPart[other] !== part + 1) this._loadInto(other, part + 1, { preload: true });
+  }
+
+  /** Resolves once metadata is in, or the load has failed or was never started. */
   _whenReady(el) {
-    if (el.readyState >= 1 || !el.src) return Promise.resolve();
+    const settled = () =>
+      el.readyState >= 1 || !el.src || el.error || el.networkState === NETWORK_NO_SOURCE;
+    if (settled()) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
         el.removeEventListener('loadedmetadata', done);
         el.removeEventListener('error', done);
+        el.removeEventListener('emptied', check);
         resolve();
       };
+      const check = () => settled() && done();
       el.addEventListener('loadedmetadata', done);
       el.addEventListener('error', done);
+      el.addEventListener('emptied', check);
     });
   }
 
@@ -349,50 +424,45 @@ export class Player extends EventTarget {
     el.mozPreservesPitch = true;
   }
 
-  _quietPause(el) {
-    if (!el.paused) {
-      this._ignorePause++;
-      el.pause();
-    }
-  }
-
   _wire(el, k) {
     el.preload = 'auto';
     el.addEventListener('timeupdate', () => {
       if (k === this._cur) this._tick();
     });
     el.addEventListener('ended', () => {
-      if (k === this._cur) this._advance();
+      if (k === this._cur && !this._pending) this._advance();
     });
     el.addEventListener('pause', () => {
-      if (this._ignorePause > 0) {
-        this._ignorePause--;
-        return;
-      }
-      // The pause that precedes `ended`, or a stale element: not a user pause.
-      if (k !== this._cur || el.ended) return;
-      // Paused from outside (a phone call, headphones unplugged, the OS).
-      if (this._playing) {
-        this._playing = false;
-        this._emitState();
-      }
+      // Our own pauses, the pause queued before `ended`, a stale element, a pause that a later
+      // play() already undid, or one during a seek: none of these is the listener pausing.
+      if (k !== this._cur || el.ended || !el.paused || this._pending || !this._playing) return;
+      // Paused from outside: a phone call, headphones removed, the OS.
+      this._playing = false;
+      this._emitState();
+      this._tick(true);
     });
     el.addEventListener('play', () => {
-      if (k === this._cur && !this._playing) {
-        this._playing = true;
+      if (k === this._cur && !this._playing && !this._pending) {
+        this._playing = true; // started from outside (e.g. the OS)
         this._emitState();
         this._loop();
       }
     });
     el.addEventListener('error', () => {
-      if (this._elPart[k]) this._emit('error', { error: el.error, part: this._elPart[k] });
+      const part = this._elPart[k];
+      if (!part) return;
+      this._elPart[k] = 0;
+      this._failedAt.set(part, this._now());
+      this._dropUrl(part);
+      // A preload failing is not news; a pending seek reports it itself.
+      if (k === this._cur && !this._pending) this._fail(el.error, part);
     });
   }
 
   /** Current part finished: start the next one in this same task when it is preloaded. */
   _advance() {
     const tl = this.timeline;
-    const part = this.part;
+    const part = this._elPart[this._cur];
     if (part >= tl.partCount) {
       this._playing = false;
       this._tick(true);
@@ -402,24 +472,24 @@ export class Player extends EventTarget {
     }
     const next = part + 1;
     const other = 1 - this._cur;
-    if (this._elPart[other] === next && this.els[other].readyState >= 1) {
+    const el = this.els[other];
+    if (this._elPart[other] === next && el.readyState >= 1 && !el.error) {
       this._cur = other;
-      const el = this.current;
+      this._loading[other] = 0;
       if (el.currentTime > 0) el.currentTime = 0;
       this._applyRate(el);
+      const token = this._token;
       if (this._playing) {
-        const p = el.play();
-        p?.catch?.((error) => {
-          this._playing = false;
-          this._emitState();
-          this._emit('error', { error, part: next });
+        el.play()?.catch?.((error) => {
+          if (!isAbort(error) && token === this._token) this._fail(error, next);
         });
       }
       this._emit('partchange', { part: next });
       this._tick(true);
       this._updatePositionState();
+      this._preloadNext();
     } else {
-      // Not preloaded (very short part or slow storage): load, then continue.
+      // Not preloaded (storage slow, or the preload failed): load it, then continue.
       this.seek(next, 0);
     }
   }
@@ -445,7 +515,12 @@ export class Player extends EventTarget {
     const sentence = tl.sentenceAt(part, offset);
     const global = tl.toGlobal(part, offset);
     const last = this._last;
-    if (force || sentence !== last.sentence || part !== last.part || Math.abs(global - last.global) >= 0.25) {
+    if (
+      force ||
+      sentence !== last.sentence ||
+      part !== last.part ||
+      Math.abs(global - last.global) >= 0.25
+    ) {
       last.part = part;
       last.sentence = sentence;
       last.global = global;
@@ -463,13 +538,7 @@ export class Player extends EventTarget {
       last.meta = metaKey;
       this._updateMetadata(entry);
     }
-    // Preload the next part on the idle element.
-    const el = this.current;
-    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : tl.partDuration(part);
-    const other = 1 - this._cur;
-    if (part < tl.partCount && dur - offset <= PRELOAD_SECONDS && this._elPart[other] !== part + 1) {
-      this._loadInto(other, part + 1);
-    }
+    this._preloadNext();
   }
 
   // ---- Media Session --------------------------------------------------------------------------
@@ -527,4 +596,12 @@ export class Player extends EventTarget {
   }
 }
 
-const ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'seekto'];
+const ACTIONS = [
+  'play',
+  'pause',
+  'seekbackward',
+  'seekforward',
+  'previoustrack',
+  'nexttrack',
+  'seekto',
+];
