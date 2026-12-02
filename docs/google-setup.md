@@ -39,7 +39,7 @@ Google only lets you publish ("In production") once the Branding page has a home
 
 While in Testing, Google expires the PC worker's sign-in after 7 days; if the worker log says to run `anagnostes auth`, do step 8 again.
 
-**In Step 6:** on **Branding**, fill in Application home page `https://<you>.github.io/<repo>/` and Application privacy policy link `https://<you>.github.io/<repo>/privacy.html`, add `<you>.github.io` under Authorized domains, **Save**; then **Audience** → **Publish app** → **Confirm**. The status becomes **In production** and the 7-day expiry stops. `drive.file` is a non-sensitive permission, so publishing needs no review by Google.
+**Not now. Later, in Build Step 6:** Claude will put a home page and a privacy page online with the app and give you the two exact links. You then paste them into **Branding** (Application home page, Application privacy policy link, and the Authorized domain), **Save**, and press **Audience** → **Publish app**. Nothing to do about this today.
 
 ## 6. Create the Desktop client (for the PC worker)
 1. Open **Clients** → **Create client**.
