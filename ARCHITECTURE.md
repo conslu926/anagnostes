@@ -123,7 +123,8 @@ Exactly the SPEC shape. Additional rules:
 - **URL:** a `.url` file (`[InternetShortcut]\nURL=https://…`) or a `.txt` whose only non-blank line is a URL.
 - **Reconvert:** `Inbox/<id>.reconvert.json` = `{"action":"reconvert","id":"<id>","engine":"simple|expressive","voice":"optional"}`. The worker re-runs the item from its cached source (`Library/<id>/source/<original name>` in Drive, also cached locally) and replaces the item in place.
 
-### 2.4 `state/progress.json`
+### 2.4 `state/progress-<deviceId>.json` (decided in Step 5)
+Drive v3 has no compare-and-swap (`If-Match` is not supported), so a single shared file would lose updates when two devices write at once. Instead **each device owns one file**, `state/progress-<deviceId>.json`, and is the only writer of it. `deviceId` is a random id made once per browser (`<kind>-<8 hex>`, e.g. `iphone-3fa9c1d2`, kept in localStorage). Readers list `state/progress-*.json`, parse each (tolerantly), and merge them all with the local copy; a device then writes the merged result to its own file. The worker never reads or writes progress. Each file has this shape:
 ```json
 {
   "version": 1,
@@ -139,7 +140,7 @@ Exactly the SPEC shape. Additional rules:
 }
 ```
 - `offset` = seconds into that part. `sentence` lets a position survive reconversion in another voice (re-seek by sentence when the item's `converted` differs from what the device last saw).
-- Merge rule: **per item, newest `updated` wins**; items are never deleted from the file by a merge. Writers read-merge-write with the Drive file's `version`/etag check and retry on conflict.
+- Merge rule: **per item, newest `updated` wins**; items are never deleted by a merge. Writing your own file is a plain overwrite: nobody else writes it, so nothing is lost.
 
 ---
 
@@ -331,6 +332,9 @@ Both engines feed the same `assemble_part` → `encode_mp3` path, so output form
 - Local Inbox = the Drive for Desktop mirror (auto-detected `G:\My Drive\Anagnostes\Inbox`, overridable in config). Phone uploads also appear here, so local files whose (name, size) match an API-visible Inbox file are ignored. A local file is processed only after its size is unchanged across two polls.
 - Library output is **only ever written through the API**, never into the local mirror.
 - The worker creates `Anagnostes/` via the API on first run and stores folder ids in `worker/state/layout.json`. A manually created `Anagnostes` folder would be invisible to it, so docs tell the human not to make one.
+- Files someone adds to Inbox through drive.google.com or the Drive phone app are invisible to the API (drive.file). Added through the Drive for Desktop folder they are still processed (local scan); added through the web they are not. Docs say: add through the PC folder or the Anagnostes app.
+- **Worker auth (decided in Step 5):** a "Desktop app" OAuth client in the same Cloud project as the web client (drive.file access is shared per project). Client file `secrets/client_secret_desktop.json`, token `secrets/token.json` (both gitignored). `python -m anagnostes auth` runs `InstalledAppFlow.run_local_server(port=0)` once; later runs load the token and refresh it. A missing or revoked token never crashes `run`: it logs "run `python -m anagnostes auth`", writes the error to `logs/status.json`, keeps polling the local Inbox for nothing, and retries the token every poll. The consent screen is "In production" so the refresh token does not expire after 7 days (it still expires after 6 months unused).
+- **Worker uploads:** `MediaFileUpload(path, resumable=True, chunksize=8 MiB)`, `next_chunk(num_retries=5)`; every other call `.execute(num_retries=5)`. Upload into `Library/<id>/` with parts first and `manifest.json` last (the app ignores folders without a manifest). Re-uploads compare name + size and skip matches; a reconversion that changes parts replaces changed files, deletes extra old part files, and uploads the manifest last. `appProperties: {anagnostes: "1"}` on every created file and folder.
 
 ### 3.6 Engine isolation
 If an expressive model's dependencies conflict with Kokoro's, it runs in `.venv-<model>` as `python -m anagnostes.tts.subproc <module>`; `subproc.py` exposes the same `TTSEngine` protocol over stdin/stdout JSON lines with PCM in temp `.npy` files. Decided per model during Step 1.
@@ -384,7 +388,8 @@ interface LibrarySource {
   getManifest(id) -> Manifest
   getTiming(id, part) -> Timing
   getAudio(id, part) -> Blob
-  readProgress() -> { file: ProgressFile, etag }; writeProgress(ProgressFile, etag?)
+  readProgress() -> { file: ProgressFile, etag }  // merged over every device's file; etag unused by DriveSource
+  writeProgress(ProgressFile, etag?)                // DriveSource: overwrite this device's own file
   listInbox() -> [{ name, created }]               // "Waiting for PC"
   upload(file | url, { engine, voice, language }) // writes Inbox with prefixes (§2.3)
   requestReconvert(id, engine, voice?)
@@ -394,7 +399,17 @@ interface LibrarySource {
 A static server cannot list folders, so a local Library has `index.json` = `{"items":[{"id","updated"}]}` (written by `scripts/make-testlib.py`); `updated` plays the role of the Drive manifest `modifiedTime`.
 
 ### 4.5 Auth (`auth.js`), decided in Step 5
-Must survive iOS standalone-PWA limits. The module exposes `getAccessToken({ interactive }) -> token | null` so nothing else cares which approach wins. Options are listed under "Open questions" in the Step 0 plan.
+A static site gets **no refresh tokens** from Google (a Web client's code exchange needs the client secret; Desktop clients allow only loopback redirects), and iOS blocks every tap-free renewal (popups need a user gesture; hidden-iframe `prompt=none` dies on third-party-cookie blocking; full-page redirects out of a home-screen app escape to Safari). So:
+- **Google Identity Services token client** (`google.accounts.oauth2.initTokenClient`, scope `drive.file`), script `https://accounts.google.com/gsi/client` loaded on demand. The popup is always opened **synchronously inside a tap handler** (nothing awaited before `requestAccessToken`).
+- The access token (about 1 h) and its expiry are kept in localStorage with the account email (used as `login_hint`). `getAccessToken({interactive:false})` returns the cached token if it has ≥ 2 min left, else null. `getAccessToken({interactive:true})` must be called from a tap; it uses `prompt: ''` (no consent screen after the first grant).
+- No valid token ⇒ the library shows a **"Sign in to sync"** chip; one tap gets a token and runs the queued sync. Playback never needs a token.
+- A 401 from Drive clears the cached token and shows the chip.
+- Exposed API: `initAuth({clientId})`, `getAccessToken({interactive})`, `signOut()`, `onAuthChange(fn)`, `account()` → `{email}|null`. Nothing else knows how tokens are obtained, so a token service can replace this later.
+- Unconfirmed until a real iPhone test (Step 6, do it first): that the GIS popup returns its token to a standalone home-screen PWA. If it does not, fall back to opening the app in Safari to sign in.
+
+**Drive layout lookup (app).** The app never creates folders. It finds `Anagnostes` with `name='Anagnostes' and mimeType='application/vnd.google-apps.folder' and 'root' in parents and trashed=false` (drive.file returns only folders this Cloud project created, i.e. the worker's), then its children by name. Not found ⇒ "Start the PC worker once to create the Drive folders." Ids are cached in localStorage.
+
+**Drive calls (app, `drive.js`).** `fetch` with `Authorization: Bearer`. Downloads: `files.get?alt=media`. Uploads to Inbox: multipart for ≤ 5 MB, resumable (8 MiB chunks, multiples of 256 KiB) above that. Retry 429/5xx with backoff (3 tries). All Drive file names from the API are data: render with `textContent` only.
 
 ### 4.6 Step 4 UI contracts (lead-owned; implementers build against these)
 **Modules already written** (do not edit; report problems): `formats.js`, `timeline.js`, `player.js`, `progress.js`, `sync.js`, `source.js`. Read their header comments for the full API. Key points:
@@ -441,7 +456,7 @@ Themes: `prefers-color-scheme`, overridden by `data-theme="light|dark"` on `<htm
 On launch and on `visibilitychange` → visible:
 1. `getAccessToken({interactive:false})`; if none, use offline data and show a small "Sign in to sync" chip.
 2. List `Library/` folders that have `manifest.json`; for new or changed items (manifest `modifiedTime`), fetch the manifest and timings, then audio parts in order (first part first so playback can start early).
-3. Read `state/progress.json`, merge with local (§2.4), write back if local had newer entries.
+3. Read every `state/progress-*.json`, merge with local (§2.4), write this device's own file if the merge has entries newer than that file.
 4. List `Inbox/` for "Waiting for PC" entries (only phone uploads are visible to the app).
 5. Run storage cleanup (§4.3).
 Progress is merged **before** media downloads (step 3 runs between 1 and 2), since downloads can take minutes. If the open item is paused and the merge brings a newer entry from another device, the player moves there. The app saves a position only after the user has played, seeked or changed speed in this session (opening an item never overwrites a newer remote position). Local saves: every ~2 s while playing, and on pause, part change, speed change and `pagehide`. Remote writes: ~15 s after a pause or part change; at once when the item ends, the app is hidden, or the item is closed.
