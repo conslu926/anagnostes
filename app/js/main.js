@@ -7,7 +7,7 @@
 
 import { parseManifest } from './formats.js';
 import { Timeline } from './timeline.js';
-import { Player } from './player.js';
+import { Player, unlockAudio } from './player.js';
 import { LocalProgress, makeEntry } from './progress.js';
 import {
   syncLibrary,
@@ -43,6 +43,10 @@ import { createSettings } from './ui/settings.js';
 
 const $ = (sel) => document.querySelector(sel);
 const DEVICE = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'iphone' : 'desktop';
+// iOS/iPadOS (iPadOS reports itself as a Mac with touch). Its lock screen shows track buttons
+// instead of the ±skip ones when track handlers exist, so the Player registers none there.
+const APPLE_TOUCH =
+  DEVICE === 'iphone' || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const SAVE_LOCAL_MS = 2000;
 // Pauses and part changes reach the shared progress file after this; hiding the app or
 // finishing an item sends at once.
@@ -60,9 +64,47 @@ const app = {
   syncing: null,
   lastOpened: null, // id whose library card gets focus back
   playOnOpen: null, // id the Continue card's play button opened: start it once loaded
+  audio: null, // the one <audio> element every Player uses (see sharedAudio)
 };
 
 // ---- small helpers ------------------------------------------------------------------------------
+/**
+ * One <audio> element for the whole app session. iOS lets script start an element only after
+ * a tap has started that same element once (unlockAudio), so every item reuses it.
+ */
+function sharedAudio() {
+  if (!app.audio) app.audio = new Audio();
+  return app.audio;
+}
+
+const ICON_ARTWORK = [512, 192].map((n) => ({
+  src: new URL(`icons/icon-${n}.png?v=2`, location.href).href,
+  sizes: `${n}x${n}`,
+  type: 'image/png',
+}));
+
+/**
+ * Lock-screen artwork. The cover goes in alone: WebKit loads artwork like an <img> (so a blob:
+ * URL works), but it ranks candidates by their `sizes` and prefers square ones, so a portrait
+ * cover listed with the square icons would lose to them. The real size is read here because an
+ * entry without `sizes` ranks last. A cover that cannot be decoded falls back to the icon.
+ * @returns {Promise<{artwork: MediaImage[], url: string|null}>}  url: revoke on close
+ */
+async function lockScreenArtwork(blob) {
+  if (!blob) return { artwork: ICON_ARTWORK, url: null };
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const sizes = `${bitmap.width}x${bitmap.height}`;
+    bitmap.close?.();
+    const url = URL.createObjectURL(blob);
+    const image = { src: url, sizes };
+    if (blob.type) image.type = blob.type;
+    return { artwork: [image], url };
+  } catch {
+    return { artwork: ICON_ARTWORK, url: null };
+  }
+}
+
 let toastTimer = null;
 function toast(message, ms = 4000) {
   const el = $('#toast');
@@ -363,18 +405,18 @@ async function openItem(id) {
   if (!current()) return;
   const coverImage = await coverBlob; // settled already: read while the timings loaded
   if (!current()) return;
+  const art = await lockScreenArtwork(coverImage);
+  if (!current()) {
+    if (art.url) URL.revokeObjectURL(art.url);
+    return;
+  }
   app.opening = null;
 
   const player = new Player({
     timeline,
-    meta: {
-      title: manifest.title,
-      author: manifest.author,
-      artwork: [
-        { src: new URL('icons/icon-512.png', location.href).href, sizes: '512x512', type: 'image/png' },
-        { src: new URL('icons/icon-192.png', location.href).href, sizes: '192x192', type: 'image/png' },
-      ],
-    },
+    meta: { title: manifest.title, author: manifest.author, artwork: art.artwork },
+    createAudio: sharedAudio,
+    trackButtons: !APPLE_TOUCH,
     getAudioUrl: async (part) => {
       let blob = await app.store.getAudio(id, part);
       if (!blob) {
@@ -425,6 +467,7 @@ async function openItem(id) {
     finishedAt: entry?.finishedAt ?? null,
     known: entry?.updated ?? null, // `updated` of the entry this session last loaded or saved
     cover,
+    artworkUrl: art.url,
     ready: false, // the start position is loaded; events before that are not the user's
     touched: false, // the user played, seeked or changed speed: only then is a save news
     adopting: false, // moving to another device's position (not the user's doing)
@@ -520,7 +563,8 @@ function closeItem() {
       console.warn(e);
     }
   }
-  s.player.destroy();
+  s.player.destroy(); // clears the lock-screen metadata first, so the artwork URL is unused
+  if (s.artworkUrl) URL.revokeObjectURL(s.artworkUrl);
   disposeCover(s.cover);
   $('#player-cover')?.replaceChildren();
   app.session = null;
@@ -630,6 +674,9 @@ async function boot() {
     store: app.store,
     progress: app.progress,
     onOpen: (id, { play = false } = {}) => {
+      // Still inside the Continue tap: opening the item awaits storage, and iOS refuses a
+      // play() that late unless this tap has started the element once already.
+      if (play) unlockAudio(sharedAudio());
       app.playOnOpen = play ? id : null;
       location.hash = `#/item/${encodeURIComponent(id)}`;
     },

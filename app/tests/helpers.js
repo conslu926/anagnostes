@@ -71,6 +71,8 @@ export class FakeAudio extends EventTarget {
     this.defaultPlaybackRate = 1;
     this.playCalls = 0;
     this.error = null;
+    this.loop = false;
+    this.fastSeeks = [];
   }
   get src() {
     return this._src;
@@ -171,6 +173,16 @@ export class FakeAudio extends EventTarget {
   at(t) {
     this.currentTime = t;
     this._fire('timeupdate');
+  }
+  /** With `loop`, reaching the end seeks back to 0 (seeking, then timeupdate) and plays on. */
+  wrap() {
+    this.currentTime = 0;
+    this._fire('seeking');
+    this._fire('timeupdate');
+  }
+  fastSeek(t) {
+    this.fastSeeks.push(t);
+    this.currentTime = t;
   }
 }
 
