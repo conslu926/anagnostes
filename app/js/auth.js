@@ -293,16 +293,13 @@ export class Auth {
     this._emit();
   }
 
-  /** Revoke the token with Google (when the script is loaded) and clear the cache. */
+  /**
+   * Forget the token on this device. Deliberately NOT revoked with Google: a revoke cancels the
+   * owner's whole grant to the Cloud project, which also signs the PC worker out (its refresh
+   * token dies with it). To remove access everywhere, use myaccount.google.com/permissions.
+   */
   signOut() {
-    const rec = this._record();
     this._settle(null, 'signed-out');
-    try {
-      const oauth2 = this._google?.accounts?.oauth2;
-      if (rec?.token && typeof oauth2?.revoke === 'function') oauth2.revoke(rec.token, () => {});
-    } catch {
-      /* revocation is best effort; the cache is cleared anyway */
-    }
     this._write(null);
     this._emit();
   }

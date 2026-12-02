@@ -188,11 +188,11 @@ test('invalidateToken drops the token but keeps the account for login_hint', () 
   assert.deepEqual(changes, [false]);
 });
 
-test('signOut revokes (when Google is loaded) and clears the cache', async () => {
+test('signOut clears the cache and does not revoke (that would sign the PC worker out)', async () => {
   const { auth, storage, google } = setup({ cached: { token: 'live', expiresAt: 9e15, email: 'r@e.com' } });
   await auth.preload();
   auth.signOut();
-  assert.deepEqual(google.revoked, ['live']);
+  assert.deepEqual(google.revoked, []);
   assert.equal(storage.getItem('anagnostes.auth'), null);
   assert.equal(auth.account(), null);
   assert.equal(await auth.getAccessToken(), null);
