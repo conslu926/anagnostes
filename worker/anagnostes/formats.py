@@ -119,7 +119,9 @@ def validate_timing(obj: Any) -> list[str]:
             if s < 0 or e <= s:
                 errs.append(f"{where}: need 0 <= start < end (got {s}, {e})")
             if s < prev_end:
-                errs.append(f"{where}: starts at {s} before the previous sentence ends ({prev_end})")
+                errs.append(
+                    f"{where}: starts at {s} before the previous sentence ends ({prev_end})"
+                )
             prev_end = e
         elif t == "footnote":
             extra = {"i", "start", "end"} & set(b)
@@ -201,7 +203,9 @@ def validate_manifest(obj: Any, sentence_counts: dict[int, int] | None = None) -
             errs.append(f"part {n}: not an object")
             continue
         if p.get("index") != n:
-            errs.append(f"part {n}: index must be {n} (1-based, contiguous), got {p.get('index')!r}")
+            errs.append(
+                f"part {n}: index must be {n} (1-based, contiguous), got {p.get('index')!r}"
+            )
         audio, timing = part_filenames(n, len(parts))
         if p.get("audio") != audio or p.get("timing") != timing:
             errs.append(f"part {n}: files must be {audio} / {timing}")
