@@ -74,7 +74,7 @@ app/
   icons/                 icon.svg + generated PNGs (180, 192, 512, maskable)
   css/app.css            typography, light/dark via prefers-color-scheme + override
   js/
-    main.js              boot, routing (library / player / upload / settings), visibility hooks
+    main.js              boot, routing (library / player / upload / settings), visibility hooks  [LEAD OWNS]
     formats.js           parse + validate manifest / timing / progress           [LEAD OWNS]
     timeline.js          global time <-> (part, sentence) math, pure               [LEAD OWNS]
     player.js            multi-part audio engine, preload, rate, Media Session     [LEAD OWNS]
@@ -384,16 +384,55 @@ interface LibrarySource {
   getManifest(id) -> Manifest
   getTiming(id, part) -> Timing
   getAudio(id, part) -> Blob
-  readProgress() -> ProgressFile; writeProgress(ProgressFile, etag?)
+  readProgress() -> { file: ProgressFile, etag }; writeProgress(ProgressFile, etag?)
   listInbox() -> [{ name, created }]               // "Waiting for PC"
   upload(file | url, { engine, voice, language }) // writes Inbox with prefixes (§2.3)
   requestReconvert(id, engine, voice?)
 }
 ```
 `LocalFolderSource` reads a static `testdata/library/` served by a local web server (Step 4). `DriveSource` uses `drive.js` (Step 5).
+A static server cannot list folders, so a local Library has `index.json` = `{"items":[{"id","updated"}]}` (written by `scripts/make-testlib.py`); `updated` plays the role of the Drive manifest `modifiedTime`.
 
 ### 4.5 Auth (`auth.js`), decided in Step 5
 Must survive iOS standalone-PWA limits. The module exposes `getAccessToken({ interactive }) -> token | null` so nothing else cares which approach wins. Options are listed under "Open questions" in the Step 0 plan.
+
+### 4.6 Step 4 UI contracts (lead-owned; implementers build against these)
+**Modules already written** (do not edit; report problems): `formats.js`, `timeline.js`, `player.js`, `progress.js`, `sync.js`, `source.js`. Read their header comments for the full API. Key points:
+- `Timeline`: `totalDuration`, `toGlobal`, `fromGlobal`, `sentenceAt`, `sentencePosition`, `sentenceCount(part)`, `timing(part)`, `setTiming`, `tocWithDurations()` → `[{title, level, part, sentence, index, start, duration, finished(globalPos)}]`, `tocIndexAt(global)`.
+- `Player` (an `EventTarget`): `open({part, offset, rate})`, `play()`, `pause()`, `toggle()`, `seek(part, offset)`, `seekGlobal(s)`, `seekSentence(part, i)`, `skip(±s)`, `nextSentence()`, `prevSentence()`, `nextChapter()`, `prevChapter()`, `setRate(r)`, `destroy()`; getters `part`, `offset`, `global`, `sentence`, `playing`, `rate`, `duration`. Events: `position {part, offset, sentence, global, duration}`, `partchange {part}`, `chapterchange {index, entry}`, `statechange {playing}`, `ratechange {rate}`, `ended`, `error {error, part}`.
+- Speeds: `MIN_RATE` 0.5, `MAX_RATE` 2, `clampRate(r)` snaps to 0.1; `SKIP_SECONDS` 15.
+
+**Store (`store.js`)**, IndexedDB database `anagnostes`, all methods async:
+```js
+export async function openStore(name = 'anagnostes') -> Store
+// StoredItem = { id, manifest, manifestUpdated, addedAt, complete }  (manifest = parseManifest output)
+store.listItems() -> StoredItem[]        store.getItem(id) -> StoredItem | undefined
+store.putItem(item)                      // replaces the record
+store.getTiming(id, part) / putTiming(id, part, timing)   // timing = parseTiming output (structured-clonable)
+store.getAudio(id, part) -> Blob | undefined;  putAudio(id, part, blob);  hasAudio(id, part) -> bool
+store.deleteMedia(id)                    // timings + audio; item stays, complete = false
+store.deleteItem(id)
+store.getMeta(key) / setMeta(key, value)
+store.estimate() -> { usage, quota } | null;  store.persist() -> bool   // navigator.storage
+```
+
+**UI modules.** Each `ui/*.js` exports one `create*` function that builds its own DOM inside the element it is given, subscribes to player events, and returns an object with at least `destroy()` (removes listeners and DOM). No module touches another module's DOM, the `<audio>` elements, or global state; `main.js` wires them.
+```js
+createLibrary(root, { store, progress /* LocalProgress */, onOpen(id), getInbox() /* -> Promise<{name, created}[]> */ }) -> { refresh(), destroy() }
+createReader(root, { manifest, timeline, player }) -> { destroy() }        // timings are already in the timeline
+createToc(button, host, { manifest, timeline, player }) -> { open(), close(), destroy() }
+createControls(root, host, { manifest, timeline, player }) -> { destroy() } // transport, progress bar, speed sheet, sleep timer
+```
+`host` is the shared overlay container for slide-up sheets (TOC panel, speed sheet, sleep sheet); one sheet open at a time, closed by a backdrop tap, Escape, or a swipe down.
+
+**Page skeleton (`index.html`)**, ids that `main.js` uses:
+`#view-library` (contains `#library`), `#view-player` (contains `#btn-back`, `#player-title`, `#player-author`, `#btn-toc`, `#reader`, `#controls`), `#sheet-host`, `#toast`. Views are switched with the `hidden` attribute. Routes: `#/` library, `#/item/<id>` player.
+
+**CSS.** `css/app.css` (shell) defines the design tokens below, base typography, the page layout and the light/dark themes; every UI module has its own stylesheet `css/<module>.css` that uses only these tokens:
+`--bg --surface --surface-2 --fg --muted --border --accent --accent-fg --highlight --highlight-fg --footnote --font-text --font-ui --radius --space --tap --safe-top --safe-bottom`.
+Themes: `prefers-color-scheme`, overridden by `data-theme="light|dark"` on `<html>`. `--space` = 8px base unit; `--tap` = 44px minimum touch target; `--safe-*` = `env(safe-area-inset-*)`.
+
+**Accessibility and phone rules.** Real `<button>`s with labels; visible focus; works one-handed at 375 px wide; no hover-only affordances; respect `prefers-reduced-motion`.
 
 ---
 

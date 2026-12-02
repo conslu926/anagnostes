@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { syncLibrary, cleanup, syncProgress, ensureMedia } from '../js/sync.js';
+import { parseManifest, parseTiming } from '../js/formats.js';
+import { LocalProgress } from '../js/progress.js';
+import { rawManifest, rawTiming, MemoryStorage } from './helpers.js';
+
+class MemoryStore {
+  constructor() {
+    this.items = new Map();
+    this.timings = new Map();
+    this.audio = new Map();
+  }
+  async listItems() {
+    return [...this.items.values()];
+  }
+  async getItem(id) {
+    return this.items.get(id);
+  }
+  async putItem(item) {
+    this.items.set(item.id, structuredClone(item));
+  }
+  async getTiming(id, part) {
+    return this.timings.get(`${id}/${part}`);
+  }
+  async putTiming(id, part, t) {
+    this.timings.set(`${id}/${part}`, t);
+  }
+  async hasAudio(id, part) {
+    return this.audio.has(`${id}/${part}`);
+  }
+  async getAudio(id, part) {
+    return this.audio.get(`${id}/${part}`);
+  }
+  async putAudio(id, part, b) {
+    this.audio.set(`${id}/${part}`, b);
+  }
+  async deleteMedia(id) {
+    for (const m of [this.timings, this.audio]) for (const k of [...m.keys()]) if (k.startsWith(`${id}/`)) m.delete(k);
+    const it = this.items.get(id);
+    if (it) it.complete = false;
+  }
+}
+
+class FakeSource {
+  constructor() {
+    this.list = [{ id: 'book-12345678', manifestUpdated: 'v1' }];
+    this.manifests = { 'book-12345678': rawManifest() };
+    this.calls = [];
+    this.progress = { version: 1, items: {} };
+    this.writes = 0;
+  }
+  async listItems() {
+    return this.list;
+  }
+  async getManifest(id) {
+    this.calls.push(`manifest ${id}`);
+    return parseManifest(this.manifests[id]);
+  }
+  async getTiming(id, part) {
+    this.calls.push(`timing ${part}`);
+    return parseTiming(rawTiming(3));
+  }
+  async getAudio(id, part) {
+    this.calls.push(`audio ${part}`);
+    return `blob-${part}`;
+  }
+  async readProgress() {
+    return { file: this.progress, etag: 'e1' };
+  }
+  async writeProgress(file, etag) {
+    this.writes++;
+    this.progress = file;
+    this.etag = etag;
+  }
+}
+
+test('sync stores manifests, then timings, then audio first part first', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const r = await syncLibrary(src, store);
+  assert.deepEqual(r.added, ['book-12345678']);
+  assert.deepEqual(src.calls, ['manifest book-12345678', 'timing 1', 'timing 2', 'audio 1', 'audio 2']);
+  assert.equal((await store.getItem('book-12345678')).complete, true);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [], 'unchanged items are not fetched again');
+});
+
+test('a reconversion replaces stored media; a metadata-only change keeps it', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'v2' }];
+  src.manifests['book-12345678'] = rawManifest({ title: 'Renamed' });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, ['manifest book-12345678']);
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'v3' }];
+  src.manifests['book-12345678'] = rawManifest({ converted: '2026-12-02T00:00:00Z' });
+  src.calls = [];
+  const r = await syncLibrary(src, store);
+  assert.deepEqual(r.updated, ['book-12345678']);
+  assert.deepEqual(src.calls, ['manifest book-12345678', 'timing 1', 'timing 2', 'audio 1', 'audio 2']);
+});
+
+test('one failing item does not stop the others', async () => {
+  const src = new FakeSource();
+  src.list = [{ id: 'broken', manifestUpdated: 'v1' }, ...src.list];
+  src.manifests.broken = { nope: true };
+  const store = new MemoryStore();
+  const r = await syncLibrary(src, store);
+  assert.equal(r.failed.length, 1);
+  assert.equal(r.failed[0].id, 'broken');
+  assert.deepEqual(r.added, ['book-12345678']);
+});
+
+test('items finished over 7 days ago are cleaned and not re-downloaded until opened', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  await syncLibrary(src, store);
+  const now = new Date('2026-12-20T00:00:00Z');
+  const progress = { version: 1, items: { 'book-12345678': { part: 2, sentence: 0, offset: 0, speed: 1, finishedAt: '2026-12-10T00:00:00Z', updated: '2026-12-10T00:00:00Z', device: 'x' } } };
+  assert.deepEqual(await cleanup(store, progress, now), ['book-12345678']);
+  assert.equal(await store.hasAudio('book-12345678', 1), false);
+  assert.ok(await store.getItem('book-12345678'), 'manifest kept');
+  src.calls = [];
+  await syncLibrary(src, store, { progress, now });
+  assert.deepEqual(src.calls, []);
+  await ensureMedia(src, store, 'book-12345678');
+  assert.equal(await store.hasAudio('book-12345678', 2), true);
+  assert.deepEqual(await cleanup(store, progress, new Date('2026-12-12T00:00:00Z')), []);
+});
+
+test('progress sync writes back only when this device has newer entries', async () => {
+  const src = new FakeSource();
+  const local = new LocalProgress(new MemoryStorage());
+  const entry = (u, part) => ({ part, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: u, device: 'x' });
+  src.progress = { version: 1, items: { a: entry('2026-12-01T10:00:00Z', 2) } };
+  await syncProgress(src, local);
+  assert.equal(src.writes, 0);
+  assert.equal(local.get('a').part, 2);
+  local.set('b', entry('2026-12-01T11:00:00Z', 1));
+  await syncProgress(src, local);
+  assert.equal(src.writes, 1);
+  assert.equal(src.etag, 'e1');
+  assert.deepEqual(Object.keys(src.progress.items).sort(), ['a', 'b']);
+});

@@ -1,0 +1,7 @@
+{
+  "name": "anagnostes-app",
+  "private": true,
+  "type": "module",
+  "description": "Static PWA; no runtime dependencies. package.json exists only so node --test loads ES modules.",
+  "scripts": { "test": "node --test \"tests/*.test.js\"" }
+}

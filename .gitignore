@@ -29,6 +29,7 @@ bakeoff/**/*.wav
 output/
 work/
 library_local/
+testdata/library/
 
 # --- Model weights & caches ---
 models/

@@ -1,0 +1,210 @@
+// Parse and validate the shared file formats (SPEC §4, ARCHITECTURE §2). Lead-owned.
+// Pure: no DOM, no fetch. Every parser accepts a JSON string or an already-parsed object.
+
+export class FormatError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'FormatError';
+  }
+}
+
+const TYPES = new Set(['book', 'article']);
+const LANGS = new Set(['en', 'fr']);
+const ENGINES = new Set(['simple', 'expressive']);
+
+function load(json, what) {
+  if (typeof json === 'string') {
+    try {
+      return JSON.parse(json);
+    } catch (e) {
+      throw new FormatError(`${what}: not valid JSON (${e.message})`);
+    }
+  }
+  return json;
+}
+
+function isObj(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function str(obj, key, where, { optional = false } = {}) {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    if (optional) return null;
+    throw new FormatError(`${where}: missing "${key}"`);
+  }
+  if (typeof v !== 'string') throw new FormatError(`${where}: "${key}" must be a string`);
+  return v;
+}
+
+function num(obj, key, where, { min = -Infinity, int = false } = {}) {
+  const v = obj[key];
+  if (typeof v !== 'number' || !Number.isFinite(v)) {
+    throw new FormatError(`${where}: "${key}" must be a number`);
+  }
+  if (int && !Number.isInteger(v)) throw new FormatError(`${where}: "${key}" must be an integer`);
+  if (v < min) throw new FormatError(`${where}: "${key}" must be >= ${min}`);
+  return v;
+}
+
+function oneOf(obj, key, allowed, where) {
+  const v = str(obj, key, where);
+  if (!allowed.has(v)) {
+    throw new FormatError(`${where}: "${key}" must be one of ${[...allowed].join(', ')}`);
+  }
+  return v;
+}
+
+/**
+ * @typedef {{index:number,title:string,audio:string,timing:string,duration:number,start:number}} Part
+ * @typedef {{title:string,level:number,part:number,sentence:number}} TocEntry
+ * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:'en'|'fr',
+ *   created:string,converted:string|null,engine:'simple'|'expressive',voice:string,
+ *   totalDuration:number,parts:Part[],toc:TocEntry[]}} Manifest
+ */
+
+/** @returns {Manifest} `parts[].start` is added: seconds from the start of the item. */
+export function parseManifest(json) {
+  const m = load(json, 'manifest');
+  if (!isObj(m)) throw new FormatError('manifest: must be an object');
+  const W = 'manifest';
+  const out = {
+    id: str(m, 'id', W),
+    title: str(m, 'title', W),
+    author: str(m, 'author', W, { optional: true }),
+    type: oneOf(m, 'type', TYPES, W),
+    language: oneOf(m, 'language', LANGS, W),
+    created: str(m, 'created', W),
+    converted: str(m, 'converted', W, { optional: true }),
+    engine: oneOf(m, 'engine', ENGINES, W),
+    voice: str(m, 'voice', W),
+    totalDuration: 0,
+    parts: [],
+    toc: [],
+  };
+  if (!out.id) throw new FormatError('manifest: empty "id"');
+  if (!Array.isArray(m.parts) || m.parts.length === 0) {
+    throw new FormatError('manifest: "parts" must be a non-empty array');
+  }
+  let start = 0;
+  m.parts.forEach((p, k) => {
+    const w = `manifest.parts[${k}]`;
+    if (!isObj(p)) throw new FormatError(`${w}: must be an object`);
+    const index = num(p, 'index', w, { min: 1, int: true });
+    if (index !== k + 1) throw new FormatError(`${w}: index ${index}, expected ${k + 1}`);
+    const duration = num(p, 'duration', w, { min: 0 });
+    out.parts.push({
+      index,
+      title: str(p, 'title', w, { optional: true }) ?? `Part ${index}`,
+      audio: str(p, 'audio', w),
+      timing: str(p, 'timing', w),
+      duration,
+      start,
+    });
+    start += duration;
+  });
+  // The sum of the parts is the truth; the stored total is rounded independently.
+  out.totalDuration = start;
+  const toc = m.toc ?? [];
+  if (!Array.isArray(toc)) throw new FormatError('manifest: "toc" must be an array');
+  toc.forEach((e, k) => {
+    const w = `manifest.toc[${k}]`;
+    if (!isObj(e)) throw new FormatError(`${w}: must be an object`);
+    const part = num(e, 'part', w, { min: 1, int: true });
+    if (part > out.parts.length) throw new FormatError(`${w}: part ${part} does not exist`);
+    out.toc.push({
+      title: str(e, 'title', w),
+      level: num(e, 'level', w, { min: 0, int: true }),
+      part,
+      sentence: num(e, 'sentence', w, { min: 0, int: true }),
+    });
+  });
+  // Stable sort keeps the writer's order for entries at the same position (Part I, Chapter 1).
+  out.toc.sort((a, b) => a.part - b.part || a.sentence - b.sentence);
+  return out;
+}
+
+/**
+ * @typedef {{type:'sentence',i:number,text:string,start:number,end:number,paragraph:number}} SentenceBlock
+ * @typedef {{type:'footnote',text:string,paragraph:number}} FootnoteBlock
+ * @typedef {{blocks:(SentenceBlock|FootnoteBlock)[], sentences:SentenceBlock[], starts:Float64Array}} Timing
+ */
+
+/** @returns {Timing} `sentences[i]` is the block with that `i`; `starts` is for binary search. */
+export function parseTiming(json) {
+  const t = load(json, 'timing');
+  if (!isObj(t) || !Array.isArray(t.blocks)) {
+    throw new FormatError('timing: must be an object with a "blocks" array');
+  }
+  const blocks = [];
+  const sentences = [];
+  let prevEnd = -Infinity;
+  let prevPara = -1;
+  t.blocks.forEach((b, k) => {
+    const w = `timing.blocks[${k}]`;
+    if (!isObj(b)) throw new FormatError(`${w}: must be an object`);
+    const paragraph = num(b, 'paragraph', w, { min: 0, int: true });
+    if (paragraph < prevPara) throw new FormatError(`${w}: paragraph goes backwards`);
+    prevPara = paragraph;
+    const text = str(b, 'text', w);
+    if (b.type === 'footnote') {
+      blocks.push({ type: 'footnote', text, paragraph });
+      return;
+    }
+    if (b.type !== 'sentence') throw new FormatError(`${w}: unknown type ${JSON.stringify(b.type)}`);
+    const i = num(b, 'i', w, { min: 0, int: true });
+    if (i !== sentences.length) throw new FormatError(`${w}: sentence i=${i}, expected ${sentences.length}`);
+    const start = num(b, 'start', w, { min: 0 });
+    const end = num(b, 'end', w, { min: 0 });
+    if (end < start) throw new FormatError(`${w}: end before start`);
+    // 2-decimal rounding on the writer side may touch, but never overlap by more than that.
+    if (start < prevEnd - 0.011) throw new FormatError(`${w}: starts before the previous sentence ends`);
+    prevEnd = end;
+    const s = { type: 'sentence', i, text, start, end, paragraph };
+    blocks.push(s);
+    sentences.push(s);
+  });
+  return { blocks, sentences, starts: Float64Array.from(sentences, (s) => s.start) };
+}
+
+/**
+ * @typedef {{part:number,sentence:number,offset:number,speed:number,finishedAt:string|null,
+ *   updated:string,device:string}} ProgressEntry
+ * @typedef {{version:1, items:Object<string,ProgressEntry>}} ProgressFile
+ */
+
+/**
+ * Tolerant: another device may have written something odd, so invalid entries are dropped
+ * rather than failing the whole file. Only a non-object top level throws.
+ * @returns {ProgressFile}
+ */
+export function parseProgress(json) {
+  const p = load(json, 'progress');
+  if (p === null || p === undefined) return { version: 1, items: {} };
+  if (!isObj(p)) throw new FormatError('progress: must be an object');
+  const items = {};
+  if (isObj(p.items)) {
+    for (const [id, e] of Object.entries(p.items)) {
+      const entry = normalizeEntry(e);
+      if (entry) items[id] = entry;
+    }
+  }
+  return { version: 1, items };
+}
+
+function normalizeEntry(e) {
+  if (!isObj(e)) return null;
+  const okNum = (v) => typeof v === 'number' && Number.isFinite(v);
+  if (!Number.isInteger(e.part) || e.part < 1) return null;
+  if (typeof e.updated !== 'string' || Number.isNaN(Date.parse(e.updated))) return null;
+  return {
+    part: e.part,
+    sentence: Number.isInteger(e.sentence) && e.sentence >= 0 ? e.sentence : 0,
+    offset: okNum(e.offset) && e.offset >= 0 ? e.offset : 0,
+    speed: okNum(e.speed) && e.speed >= 0.5 && e.speed <= 2 ? e.speed : 1,
+    finishedAt:
+      typeof e.finishedAt === 'string' && !Number.isNaN(Date.parse(e.finishedAt)) ? e.finishedAt : null,
+    updated: e.updated,
+    device: typeof e.device === 'string' ? e.device : 'unknown',
+  };
+}

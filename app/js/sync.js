@@ -1,0 +1,132 @@
+// Library and progress sync (ARCHITECTURE §5). Lead-owned. Works with any LibrarySource
+// (LocalFolderSource now, DriveSource in Step 5) and the Store from store.js.
+
+import { newerIn } from './progress.js';
+
+/** @typedef {import('./formats.js').Manifest} Manifest */
+
+const DAY_MS = 24 * 3600 * 1000;
+
+/** A stored copy is out of date when the conversion changed (other voice, other parts). */
+function sameConversion(a, b) {
+  return (
+    a.converted === b.converted &&
+    a.created === b.created &&
+    a.parts.length === b.parts.length &&
+    a.parts.every((p, k) => p.audio === b.parts[k].audio && p.duration === b.parts[k].duration)
+  );
+}
+
+/**
+ * Download one item's timings, then its audio part by part (first part first, so playback
+ * can start before the rest arrives). Already-stored pieces are skipped.
+ * @param {(ev:{id:string, part:number, kind:'timing'|'audio'}) => void} [onPart]
+ */
+export async function ensureMedia(source, store, id, { onPart, signal } = {}) {
+  const item = await store.getItem(id);
+  if (!item) throw new Error(`unknown item ${id}`);
+  const { manifest } = item;
+  for (const p of manifest.parts) {
+    signal?.throwIfAborted?.();
+    if (!(await store.getTiming(id, p.index))) {
+      await store.putTiming(id, p.index, await source.getTiming(id, p.index));
+      onPart?.({ id, part: p.index, kind: 'timing' });
+    }
+  }
+  for (const p of manifest.parts) {
+    signal?.throwIfAborted?.();
+    if (!(await store.hasAudio(id, p.index))) {
+      await store.putAudio(id, p.index, await source.getAudio(id, p.index));
+      onPart?.({ id, part: p.index, kind: 'audio' });
+    }
+  }
+  await store.putItem({ ...(await store.getItem(id)), complete: true });
+}
+
+/**
+ * Bring the on-device library up to date with the source.
+ * New or changed manifests are stored first (so every item shows on the shelves at once),
+ * then media is fetched item by item. Items finished more than 7 days ago are not
+ * re-downloaded; they come back when opened (ensureMedia).
+ * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[]}>}
+ */
+export async function syncLibrary(
+  source,
+  store,
+  { progress = { items: {} }, now = new Date(), onChange, onPart, signal } = {},
+) {
+  const result = { added: [], updated: [], failed: [] };
+  const remote = await source.listItems();
+  for (const { id, manifestUpdated } of remote) {
+    signal?.throwIfAborted?.();
+    try {
+      const stored = await store.getItem(id);
+      if (stored && stored.manifestUpdated === manifestUpdated) continue;
+      const manifest = await source.getManifest(id);
+      if (stored && !sameConversion(stored.manifest, manifest)) {
+        await store.deleteMedia(id);
+      }
+      const complete = Boolean(stored?.complete) && sameConversion(stored.manifest, manifest);
+      await store.putItem({
+        id,
+        manifest,
+        manifestUpdated,
+        addedAt: stored?.addedAt ?? now.toISOString(),
+        complete,
+      });
+      (stored ? result.updated : result.added).push(id);
+      onChange?.(id);
+    } catch (error) {
+      result.failed.push({ id, error });
+    }
+  }
+  for (const { id } of remote) {
+    signal?.throwIfAborted?.();
+    if (result.failed.some((f) => f.id === id)) continue;
+    const item = await store.getItem(id);
+    if (!item || item.complete || isStale(progress.items?.[id], now)) continue;
+    try {
+      await ensureMedia(source, store, id, { onPart, signal });
+      onChange?.(id);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      result.failed.push({ id, error });
+    }
+  }
+  return result;
+}
+
+function isStale(entry, now, days = 7) {
+  if (!entry?.finishedAt) return false;
+  const t = Date.parse(entry.finishedAt);
+  return !Number.isNaN(t) && now.getTime() - t > days * DAY_MS;
+}
+
+/**
+ * Free space: drop audio and timings of items finished more than `days` ago. The manifest
+ * stays, so the item still shows and re-downloads when opened.
+ * @returns {Promise<string[]>} the ids cleaned
+ */
+export async function cleanup(store, progress, now = new Date(), days = 7) {
+  const cleaned = [];
+  for (const item of await store.listItems()) {
+    if (isStale(progress.items?.[item.id], now, days) && (item.complete || (await store.hasAudio(item.id, 1)))) {
+      await store.deleteMedia(item.id);
+      cleaned.push(item.id);
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Merge the source's progress file with this device's, and write it back when this device
+ * has newer entries.
+ * @param {import('./progress.js').LocalProgress} local
+ * @returns {Promise<import('./formats.js').ProgressFile>} the merged file
+ */
+export async function syncProgress(source, local) {
+  const { file: remote, etag } = await source.readProgress();
+  const merged = local.merge(remote);
+  if (newerIn(merged, remote).length > 0) await source.writeProgress(merged, etag);
+  return merged;
+}

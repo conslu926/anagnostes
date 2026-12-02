@@ -48,7 +48,7 @@ secrets/                 OAuth client + tokens (gitignored)
 .venv\Scripts\python -m ruff check worker
 
 # Web app (pure-logic modules)
-node --test app\tests
+node --test "app/tests/*.test.js"
 ```
 Pytest markers: `gpu`, `network`, `slow`. Unmarked tests must run offline on CPU in under ~30 s total.
 

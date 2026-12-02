@@ -1,0 +1,86 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseManifest, parseTiming, parseProgress, FormatError } from '../js/formats.js';
+import { rawManifest, rawTiming } from './helpers.js';
+
+test('manifest parses, adds part starts and recomputes the total', () => {
+  const m = parseManifest(JSON.stringify(rawManifest({ totalDuration: 149.9 })));
+  assert.equal(m.parts[1].start, 100);
+  assert.equal(m.totalDuration, 150);
+  assert.equal(m.converted, null);
+  assert.equal(m.toc.length, 4);
+});
+
+test('manifest toc is sorted by position, keeping writer order at equal positions', () => {
+  const raw = rawManifest();
+  raw.toc = [raw.toc[3], raw.toc[0], raw.toc[1], raw.toc[2]];
+  const m = parseManifest(raw);
+  assert.deepEqual(m.toc.map((e) => e.title), ['Part I', 'Chapter 1', 'Section', 'Chapter 2']);
+});
+
+test('manifest without toc or author is fine', () => {
+  const raw = rawManifest({ author: null });
+  delete raw.toc;
+  const m = parseManifest(raw);
+  assert.deepEqual(m.toc, []);
+  assert.equal(m.author, null);
+});
+
+for (const [name, over, msg] of [
+  ['bad type', { type: 'novel' }, /type/],
+  ['bad language', { language: 'de' }, /language/],
+  ['no parts', { parts: [] }, /parts/],
+  ['index gap', { parts: [{ index: 2, title: 'x', audio: 'a', timing: 't', duration: 1 }] }, /index 2/],
+  ['toc part missing', { toc: [{ title: 'x', level: 0, part: 3, sentence: 0 }] }, /part 3/],
+  ['negative duration', { parts: [{ index: 1, title: 'x', audio: 'a', timing: 't', duration: -1 }] }, /duration/],
+]) {
+  test(`manifest rejects ${name}`, () => {
+    assert.throws(() => parseManifest(rawManifest(over)), (e) => e instanceof FormatError && msg.test(e.message));
+  });
+}
+
+test('manifest rejects invalid JSON with a FormatError', () => {
+  assert.throws(() => parseManifest('{nope'), FormatError);
+});
+
+test('timing parses sentences, footnotes and starts', () => {
+  const t = parseTiming(rawTiming(4));
+  assert.equal(t.sentences.length, 4);
+  assert.equal(t.blocks.length, 5);
+  assert.equal(t.blocks[3].type, 'footnote');
+  assert.deepEqual([...t.starts], [0, 10, 20, 30]);
+});
+
+test('timing rejects gaps in i, overlaps and unknown block types', () => {
+  const a = rawTiming(3);
+  a.blocks[1].i = 5;
+  assert.throws(() => parseTiming(a), /expected 1/);
+  const b = rawTiming(3);
+  b.blocks[1].start = 3; // sentence 0 ends at 8
+  assert.throws(() => parseTiming(b), /before the previous/);
+  const c = rawTiming(1);
+  c.blocks.push({ type: 'image', text: 'x', paragraph: 0 });
+  assert.throws(() => parseTiming(c), /unknown type/);
+});
+
+test('timing tolerates touching sentences from 2-decimal rounding', () => {
+  const t = rawTiming(2);
+  t.blocks[1].start = 7.99; // previous ends at 8
+  assert.equal(parseTiming(t).sentences.length, 2);
+});
+
+test('progress drops bad entries instead of failing', () => {
+  const p = parseProgress({
+    version: 1,
+    items: {
+      good: { part: 2, sentence: 4, offset: 12.5, speed: 1.3, finishedAt: null, updated: '2026-12-01T10:00:00Z', device: 'iphone' },
+      noPart: { sentence: 1, updated: '2026-12-01T10:00:00Z' },
+      badDate: { part: 1, updated: 'yesterday' },
+      oddSpeed: { part: 1, speed: 9, updated: '2026-12-01T10:00:00Z' },
+    },
+  });
+  assert.deepEqual(Object.keys(p.items).sort(), ['good', 'oddSpeed']);
+  assert.equal(p.items.oddSpeed.speed, 1);
+  assert.deepEqual(parseProgress(null), { version: 1, items: {} });
+  assert.throws(() => parseProgress('[1]'), FormatError);
+});
