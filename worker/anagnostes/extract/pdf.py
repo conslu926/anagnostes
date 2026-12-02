@@ -766,12 +766,15 @@ def extract_pdf(
             ok = td is not None
             for i in scanned if ok else []:
                 got = None
+                # The OCR text page only weakly references its page: keep one page object alive
+                # (a fresh doc[i] per call is collected and the read fails).
+                page = doc[i]
                 for lang in _OCR_LANGS:
                     try:
-                        tp = doc[i].get_textpage_ocr(
+                        tp = page.get_textpage_ocr(
                             language=lang, dpi=300, full=True, tessdata=str(td)
                         )
-                        got = _page_lines(doc[i].get_text("dict", textpage=tp, flags=flags), i)
+                        got = _page_lines(page.get_text("dict", textpage=tp, flags=flags), i)
                         break
                     except Exception as e:  # noqa: BLE001 - missing language data or no Tesseract
                         log.warning("OCR (%s) failed on page %d: %s", lang, i + 1, e)
