@@ -264,9 +264,11 @@ class Pronouncer:
 
 # text/partition.py
 def plan_item(doc: Document, hints: ItemHints, cfg: Config, *,
-              source_name: str, source_sha256: str, pron: Pronouncer | None = None) -> ItemPlan
+              source_name: str, source_sha256: str, pron: Pronouncer | None = None,
+              page_count: int | None = None) -> ItemPlan
 # splits chapters > ~45 min (estimated from char count × engine chars/sec) at section breaks;
-# type is decided after splitting (TXT/MD/HTML/URL become a book when they produce >= 2 parts)
+# type is decided after splitting (TXT/MD/HTML/URL become a book when they produce >= 2 parts;
+# a PDF also when page_count >= scheduler.PDF_BOOK_PAGES (30), counted by the pipeline)
 # Language: hint, else detection over the text (file tag only for very short text). Reference
 # sections are dropped. After the engine is chosen, each sentence's segments are filled:
 # split_dialogue (only when a dialogue voice exists; carry reset per paragraph) ->
@@ -346,7 +348,7 @@ If an expressive model's dependencies conflict with Kokoro's, it runs in `.venv-
 Sections: `[paths]` (local inbox, work dir, log dir), `[poll]` (interval_s = 30), `[engines.simple]` (model, voice_en, voice_fr, speed), `[engines.expressive]` (model, default_voice, speed, languages), `[defaults]` (book_engine = "expressive", article_engine = "simple"), `[audio]` (bitrate = "64k", sentence_pause_s, paragraph_pause_s, heading_pause_s), `[parts]` (max_minutes = 45), `[gpu]` (unload_idle_s). `config.local.toml` overrides any key.
 
 ### 3.8 Autostart and status
-Task Scheduler entry "Anagnostes Worker" at logon, running `pythonw -m anagnostes run` from the repo (no console window). Logs to `logs/worker.log` (rotating). `logs/status.json` = `{state: idle|converting|error, item, part ("2/5"), progress, message, updated}`; optional tray icon (pystray) reads the same state.
+Task Scheduler entry "Anagnostes Worker" at logon, running `pythonw -m anagnostes run` from the repo (no console window). Installed per user, unelevated, by `scripts/install-autostart.ps1` (`-Uninstall`, `-Start`, `-WhatIf`); 30 s logon delay, no time limit, 3 retries a minute apart if the task fails to launch (Task Scheduler does not restart a program that exits or crashes), one instance. `anagnostes status` probes the lock and says "not running" when no worker holds it, since a killed worker leaves a stale `status.json`. **Single instance (decided in Step 5):** `run` holds an OS lock on `logs/worker.lock` for its lifetime (released by the OS when the process dies, so no stale locks); a second `run` logs "already running" and exits 0. Under pythonw, missing stdout/stderr are pointed at `os.devnull` after logging is set up. Logs to `logs/worker.log` (rotating). `logs/status.json` = `{state: idle|converting|error, item, part ("2/5"), progress, message, updated}`; optional tray icon (pystray) reads the same state.
 
 ---
 

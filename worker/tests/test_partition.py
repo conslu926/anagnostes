@@ -310,6 +310,30 @@ def test_type_decided_after_split(cfg):
     assert forced.engine == "simple"
 
 
+@pytest.mark.parametrize(
+    ("source_type", "pages", "expected"),
+    [
+        ("pdf", 30, "book"),
+        ("pdf", 29, "article"),
+        ("pdf", None, "article"),  # page count unknown: decided by parts alone
+        ("html", 300, "article"),  # the page rule is for PDFs only
+    ],
+)
+def test_long_pdf_is_a_book_even_in_one_part(cfg, source_type, pages, expected):
+    from anagnostes.scheduler import PDF_BOOK_PAGES
+
+    assert PDF_BOOK_PAGES == 30
+    add_voice(cfg, "me")
+    doc = article(Paragraph("One short page. Two."), source_type=source_type)
+    p = plan(doc, cfg, page_count=pages)
+    assert len(p.parts) == 1 and p.type == expected
+    assert p.engine == ("expressive" if expected == "book" else "simple")
+    if expected == "book":  # every part of a book starts with a TOC entry
+        assert [(t.title, t.part, t.sentence) for t in p.toc] == [("An Article", 1, 0)]
+    else:
+        assert p.toc == []
+
+
 def test_voice_hint_ignored_for_simple_warns(cfg, caplog):
     with caplog.at_level("WARNING"):
         plan(article(Paragraph("Hello.")), cfg, ItemHints(voice="zed"))

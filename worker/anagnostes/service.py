@@ -100,6 +100,17 @@ class _Gone(Exception):
     """The Inbox original disappeared before we could download it."""
 
 
+def _grant_refused(e: BaseException) -> bool:
+    """Google refused the saved sign-in (revoked, expired, client deleted) during an API call.
+    Retrying cannot help; the owner must run `anagnostes auth` again. Network trouble while
+    refreshing is a TransportError, not a RefreshError, and stays a retryable Drive problem."""
+    try:
+        from google.auth.exceptions import RefreshError
+    except ImportError:  # google libraries missing: nothing to classify
+        return False
+    return isinstance(e, RefreshError) and getattr(e, "retryable", False) is not True
+
+
 def _http_status(e: BaseException) -> int | None:
     resp = getattr(e, "resp", None)
     try:
@@ -303,7 +314,7 @@ class Service:
         self.status.write("error", message=msg)
 
     def _drive_problem(self, what: str, e: BaseException, quiet: bool = False) -> None:
-        if isinstance(e, AuthError):
+        if isinstance(e, AuthError) or _grant_refused(e):
             self._auth_problem(e)
             return
         if _http_status(e) == 401:

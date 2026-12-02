@@ -380,6 +380,21 @@ def test_revoked_token_during_refresh_reconnects(env):
     assert status(env)["state"] == "idle"
 
 
+def test_refused_grant_during_a_call_is_an_auth_problem_not_an_outage(env):
+    # A web sign-out that revoked the grant: the next API call's token refresh fails with
+    # invalid_grant. That needs `anagnostes auth`, not "Drive unreachable; will retry".
+    from google.auth.exceptions import RefreshError
+
+    env.drive.fail("list_inbox", RefreshError("invalid_grant: Token has been expired or revoked."))
+    svc = env.make()
+    svc.poll_once()
+    st = status(env)
+    assert st["state"] == "error"
+    assert "python -m anagnostes auth" in st["message"]
+    assert "unreachable" not in st["message"]
+    assert svc.drive is None
+
+
 def test_article_preempts_a_book_which_then_resumes(env):
     env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
 

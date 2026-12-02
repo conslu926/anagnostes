@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "testdata" / "library-src"
@@ -46,6 +47,9 @@ class Input:
     name: str
     build: Callable[[Path], Path]  # writes or locates the input file inside a temp dir
     args: list[str] = field(default_factory=list)
+    # Draws this item's cover (a PIL image). The sources carry no cover image, so the script
+    # adds one after converting; items without one keep exercising the app's Endpaper fallback.
+    cover: Callable[[], Any] | None = None
 
 
 def _zip_epub(dest: Path, files: dict[str, str]) -> Path:
@@ -183,10 +187,171 @@ def _copy(name: str) -> Callable[[Path], Path]:
     return build
 
 
+# ---- covers -------------------------------------------------------------------------------------
+# Simple drawn art; deterministic, so a rebuild writes identical bytes and the item is untouched.
+_FALLBACK_TONES = {"clockmaker": "#1f3a2e", "article-headings": "#1d3a42"}  # bottle green, teal
+
+
+def _font(size: int) -> Any:
+    from PIL import ImageFont
+
+    try:
+        return ImageFont.load_default(size=size)  # FreeType build of Pillow >= 10.1
+    except (TypeError, OSError, ImportError):
+        return ImageFont.load_default()
+
+
+def _vertical_gradient(size: tuple[int, int], top: tuple, bottom: tuple) -> Any:
+    from PIL import Image
+
+    w, h = size
+    im = Image.new("RGB", size)
+    px = im.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        c = tuple(round(a + (b - a) * t) for a, b in zip(top, bottom))
+        for x in range(w):
+            px[x, y] = c
+    return im
+
+
+def draw_clockmaker_cover() -> Any:
+    """2:3 book cover: a brass-rimmed clock face on bottle green, hands at ten past ten."""
+    import math
+
+    from PIL import ImageDraw
+
+    w, h = 600, 900
+    im = _vertical_gradient((w, h), (38, 74, 58), (16, 34, 26))
+    d = ImageDraw.Draw(im)
+    brass, cream, ink = (184, 146, 70), (239, 230, 207), (40, 32, 24)
+    d.rectangle((18, 18, w - 19, h - 19), outline=brass, width=4)
+    d.rectangle((30, 30, w - 31, h - 31), outline=brass, width=1)
+    for gx, gy, gr in ((110, 140, 40), (488, 152, 30), (468, 590, 22)):  # gears
+        teeth = 12
+        pts = []
+        for k in range(teeth * 2):
+            a = math.pi * k / teeth
+            r = gr if k % 2 == 0 else gr * 0.78
+            pts.append((gx + r * math.cos(a), gy + r * math.sin(a)))
+        d.polygon(pts, fill=(120, 96, 46))
+        d.ellipse((gx - gr * 0.3, gy - gr * 0.3, gx + gr * 0.3, gy + gr * 0.3), fill=(16, 34, 26))
+    cx, cy, r = w // 2, 380, 190
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=cream, outline=brass, width=14)
+    for k in range(60):
+        a = math.radians(k * 6)
+        outer = r - 18
+        inner = outer - (22 if k % 5 == 0 else 9)
+        d.line(
+            (cx + inner * math.sin(a), cy - inner * math.cos(a),
+             cx + outer * math.sin(a), cy - outer * math.cos(a)),
+            fill=ink, width=5 if k % 5 == 0 else 2,
+        )  # fmt: skip
+    for angle, length, width in ((-55.0, 95, 9), (60.0, 140, 5)):  # hour 10, minute 2
+        a = math.radians(angle)
+        d.line(
+            (cx, cy, cx + length * math.sin(a), cy - length * math.cos(a)), fill=ink, width=width
+        )
+    d.ellipse((cx - 11, cy - 11, cx + 11, cy + 11), fill=brass)
+    for text, y, size in (
+        ("The Clockmaker's", 650, 50),
+        ("Daughter", 712, 50),
+        ("Imogen Vale", 800, 30),
+    ):
+        d.text((cx, y), text, fill=cream, font=_font(size), anchor="mm")
+    return im
+
+
+def draw_rivers_cover() -> Any:
+    """4:3 article image: a river looping across a green floodplain towards low teal hills."""
+    import math
+
+    from PIL import ImageDraw
+
+    w, h = 800, 600
+    im = _vertical_gradient((w, h), (196, 222, 222), (232, 238, 226))
+    d = ImageDraw.Draw(im)
+    horizon = 250
+    d.ellipse((600, 60, 680, 140), fill=(246, 226, 170))
+    for base, amp, colour in ((215, 30, (86, 128, 132)), (240, 22, (52, 96, 100))):
+        pts = [(0, h)] + [
+            (x, base - amp * math.sin(x / 130 + base) - 10 * math.sin(x / 41))
+            for x in range(0, w + 1, 10)
+        ] + [(w, h)]  # fmt: skip
+        d.polygon(pts, fill=colour)
+    d.rectangle((0, horizon, w, h), fill=(104, 142, 84))
+    for y in range(horizon, h, 18):  # faint field bands
+        d.line((0, y, w, y), fill=(96, 134, 78), width=2)
+    left, right = [], []
+    steps = 80
+    for k in range(steps + 1):
+        t = k / steps  # 0 at the horizon, 1 at the bottom edge
+        y = horizon + (h - horizon) * t
+        x = w * 0.5 + (60 + 260 * t) * math.sin(3.2 * math.pi * t + 0.6)
+        half = 4 + 46 * t
+        left.append((x - half, y))
+        right.append((x + half, y))
+    d.polygon(left + right[::-1], fill=(74, 132, 168))
+    d.line(left, fill=(214, 200, 150), width=4)  # sandy point bars
+    d.line(right, fill=(214, 200, 150), width=4)
+    d.text((36, 30), "Why Rivers Meander", fill=(28, 58, 66), font=_font(44))
+    return im
+
+
+def _cover_jpeg(im: Any, name: str) -> tuple[bytes, str]:
+    """(JPEG bytes, colour) the way the worker makes them (ARCHITECTURE.md §2.1)."""
+    import io
+
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    try:
+        from anagnostes import cover
+    except ImportError:  # run without the worker installed: plain JPEG, fixed palette tone
+        im.thumbnail((1000, 1000))
+        out = io.BytesIO()
+        im.convert("RGB").save(out, "JPEG", quality=82, optimize=True)
+        return out.getvalue(), _FALLBACK_TONES.get(name, "#2a2d34")
+    jpeg = cover.normalize_cover(buf.getvalue())
+    if jpeg is None:
+        raise SystemExit(f"[{name}] the drawn cover was rejected by the worker's cover rules")
+    return jpeg, cover.cover_color(jpeg)
+
+
+def apply_cover(inp: Input, item_id: str) -> bool:
+    """Write cover.jpg and the manifest's `cover`/`color` for `inp`. True if anything changed;
+    unchanged files are not rewritten, so index.json's `updated` stays put."""
+    if inp.cover is None:
+        return False
+    folder = OUT / item_id
+    mf = folder / "manifest.json"
+    m = json.loads(mf.read_text(encoding="utf-8"))
+    jpeg, colour = _cover_jpeg(inp.cover(), inp.name)
+    changed = False
+    path = folder / "cover.jpg"
+    if not path.is_file() or path.read_bytes() != jpeg:
+        path.write_bytes(jpeg)
+        changed = True
+    if m.get("cover") != "cover.jpg" or m.get("color") != colour:
+        m.pop("color", None)  # keep the worker's key order: ..., cover, color
+        m["cover"] = "cover.jpg"
+        m["color"] = colour
+        text = json.dumps(m, ensure_ascii=False, indent=1) + "\n"
+        mf.write_text(text, encoding="utf-8", newline="\n")
+        changed = True
+    if changed:
+        print(f"[{inp.name}] cover.jpg written, color {colour}")
+    return changed
+
+
 INPUTS = [
-    Input("clockmaker", build_clockmaker, ["--engine", "expressive"]),
+    Input("clockmaker", build_clockmaker, ["--engine", "expressive"], cover=draw_clockmaker_cover),
     Input("short-parts", build_short_parts, ["--engine", "simple"]),
-    Input("article-headings", _copy("why-rivers-meander.html"), ["--engine", "simple"]),
+    Input(
+        "article-headings",
+        _copy("why-rivers-meander.html"),
+        ["--engine", "simple"],
+        cover=draw_rivers_cover,
+    ),
     Input(
         "article-plain",
         _copy("On Keeping Bees in the City.txt"),
@@ -286,12 +451,14 @@ def make(inp: Input, made: dict[str, dict[str, str]], force: bool) -> list[str]:
         fresh = prev is not None and prev.get("key") == key
         if fresh and not force and (OUT / prev["id"] / "manifest.json").is_file():
             print(f"[{inp.name}] up to date: {prev['id']}")
+            apply_cover(inp, prev["id"])
             return []
         if prev and isinstance(prev.get("id"), str):
             # The worker resumes finished parts from the output folder: clear it to rebuild.
             _remove_item(prev["id"])
         print(f"[{inp.name}] converting {source.name}")
         item_id, notable = _convert(source, inp.args)
+    apply_cover(inp, item_id)
     made[inp.name] = {"id": item_id, "key": key}
     MADE.write_text(json.dumps(made, indent=1), encoding="utf-8")
     return [f"[{inp.name}] {n}" for n in notable]

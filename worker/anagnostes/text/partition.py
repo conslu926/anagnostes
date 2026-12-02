@@ -25,6 +25,7 @@ from anagnostes.models import (
     TocEntry,
     Unit,
 )
+from anagnostes.scheduler import PDF_BOOK_PAGES
 from anagnostes.text import clean
 from anagnostes.text.dialogue import split_dialogue
 from anagnostes.text.language import detect_language
@@ -300,7 +301,10 @@ def plan_item(
     source_name: str,
     source_sha256: str,
     pron: Any = None,
+    page_count: int | None = None,
 ) -> ItemPlan:
+    """`page_count` is the source PDF's page count when known (Document carries none): a PDF of
+    PDF_BOOK_PAGES pages or more is a book even when it fits in one part."""
     lang = _choose_language(doc, hints)
     all_chapters = _without_reference_sections(doc)
     chapters = [c for c in all_chapters if _has_text(c.blocks)]
@@ -351,8 +355,9 @@ def plan_item(
     if not built:
         raise PlanError("No readable text found")
 
-    # An item that splits into several parts is a book, whatever its source.
-    is_book = doc.source_type == "epub" or len(built) >= 2
+    # An item that splits into several parts is a book, whatever its source; so is a long PDF.
+    long_pdf = doc.source_type == "pdf" and page_count is not None and page_count >= PDF_BOOK_PAGES
+    is_book = doc.source_type == "epub" or len(built) >= 2 or long_pdf
     engine = hints.engine or (cfg.book_engine if is_book else cfg.article_engine)
     if engine == "expressive" and lang not in cfg.expressive.languages:
         log.info("Expressive engine does not support language %r; using the simple engine", lang)

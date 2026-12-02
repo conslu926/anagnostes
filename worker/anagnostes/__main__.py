@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import logging.handlers
+import os
 import sys
 from pathlib import Path
 
@@ -33,6 +34,16 @@ def _setup_logging(cfg: Config) -> None:
         root.addHandler(fh)
     except OSError as e:
         log.warning("cannot write the log file in %s: %s", cfg.log_dir, e)
+    _fill_missing_streams()
+
+
+def _fill_missing_streams() -> None:
+    """Under pythonw (autostart) sys.stdout/sys.stderr are None. print() tolerates that, but
+    third-party code (progress bars, model downloads) may write to them and crash; give them a
+    sink. Called after the log handlers exist, so no console handler points at the sink."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -75,13 +86,35 @@ def _status(cfg: Config) -> int:
     from anagnostes.status import STATUS_FILE, format_status, read_status
 
     print(format_status(read_status(cfg.log_dir / STATUS_FILE)))
+    if not _worker_running(cfg):
+        # status.json is only rewritten by a live worker; after a hard stop it can be stale.
+        print("Worker:   not running (start it with `python -m anagnostes run` or at logon)")
     return 0
 
 
+def _worker_running(cfg: Config) -> bool:
+    """True when a worker holds the single-instance lock (a free lock means none is running)."""
+    from anagnostes.instance import LOCK_FILE, AlreadyRunning, InstanceLock
+
+    try:
+        with InstanceLock(cfg.log_dir / LOCK_FILE):
+            return False
+    except AlreadyRunning:
+        return True
+
+
 def _serve(cfg: Config) -> int:
+    from anagnostes.instance import LOCK_FILE, AlreadyRunning, InstanceLock
     from anagnostes.service import Service
 
-    return Service(cfg).run_forever()
+    try:
+        with InstanceLock(cfg.log_dir / LOCK_FILE):
+            return Service(cfg).run_forever()
+    except AlreadyRunning:
+        # Not an error: autostart and a manual start may race; one worker is enough.
+        log.info("Anagnostes worker is already running; this one exits")
+        print("Anagnostes worker is already running.")
+        return 0
 
 
 def _reconvert(args: argparse.Namespace, cfg: Config) -> int:

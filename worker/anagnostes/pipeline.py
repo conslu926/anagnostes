@@ -27,7 +27,7 @@ import numpy as np
 
 from anagnostes import cover as cover_mod
 from anagnostes import extract as extract_mod
-from anagnostes import formats, ids
+from anagnostes import formats, ids, scheduler
 from anagnostes.audio import assemble
 from anagnostes.audio.encode import encode_mp3
 from anagnostes.config import Config
@@ -141,6 +141,17 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _pdf_pages(doc: Document, source: Path) -> int | None:
+    """Page count of a PDF source (decides book vs article); None for other sources."""
+    if doc.source_type != "pdf":
+        return None
+    try:
+        return scheduler.pdf_page_count(source)
+    except Exception as e:  # noqa: BLE001 - extraction already read it; never fail on a count
+        log.info("cannot count pages of %s (%s)", source.name, e)
+        return None
 
 
 # ---- cover ---------------------------------------------------------------------------------------
@@ -346,7 +357,15 @@ def convert_item(
     sha = ids.sha256_file(source)
     doc = extract_mod.extract(source, title_hint=title_hint)
     pron = Pronouncer.load(cfg.pronunciations)
-    plan = plan_item(doc, hints, cfg, source_name=source.name, source_sha256=sha, pron=pron)
+    plan = plan_item(
+        doc,
+        hints,
+        cfg,
+        source_name=source.name,
+        source_sha256=sha,
+        pron=pron,
+        page_count=_pdf_pages(doc, source),
+    )
 
     work = cfg.work_dir / plan.id
     out = Path(out_root) / plan.id

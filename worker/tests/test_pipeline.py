@@ -609,6 +609,30 @@ def test_resume_without_cover_for_rereadable_source(tmp_path, cfg, fake, monkeyp
     assert "cover" not in check_output(res, 3)
 
 
+def _plain_pdf(tmp_path, n_pages: int, name: str) -> Path:
+    """`n_pages` pages of short body text, no outline: always fits in one part."""
+    import pymupdf
+
+    doc = pymupdf.open()
+    for i in range(n_pages):
+        page = doc.new_page()
+        page.insert_text((72, 140), f"Page {i} speaks of item {i * 7} in the river.", fontsize=11)
+    out = tmp_path / name
+    doc.save(out)
+    doc.close()
+    return out
+
+
+@pytest.mark.parametrize(("pages", "kind"), [(30, "book"), (29, "article")])
+def test_long_pdf_in_one_part_is_a_book_with_cover(tmp_path, cfg, fake, pages, kind):
+    src = _plain_pdf(tmp_path, pages, f"paper{pages}.pdf")
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out")
+    m = check_output(res, 1)
+    assert m["type"] == kind
+    assert ("cover" in m) == (kind == "book")
+    assert (res.out_dir / "cover.jpg").exists() == (kind == "book")
+
+
 def test_pdf_render_only_for_books(tmp_path, cfg, fake, monkeypatch):
     from anagnostes.extract import pdf
 
