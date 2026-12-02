@@ -32,11 +32,14 @@ You will create one project with two "clients": a **Desktop** client for the PC 
 2. In the filter, type `drive.file` and tick **`.../auth/drive.file`** ("See, edit, create, and delete only the specific Google Drive files you use with this app").
 3. **Update** → **Save**.
 
-## 5. Publish the app (important)
-1. Open **Audience** → under Publishing status click **Publish app** → **Confirm**.
-2. The status should now read **In production**.
+## 5. Add yourself as a test user (publish later, in Step 6)
+Google only lets you publish ("In production") once the Branding page has a homepage URL and a privacy policy URL. Those pages go up with the app on GitHub Pages in Step 6, so for now:
+1. Open **Audience** → **Test users** → **Add users**, enter your own Google address → **Save**.
+2. Leave the Publishing status on **Testing**.
 
-Why: while the status is "Testing", Google expires the PC's sign-in every 7 days. `drive.file` is a non-sensitive permission, so publishing needs no review by Google.
+While in Testing, Google expires the PC worker's sign-in after 7 days; if the worker log says to run `anagnostes auth`, do step 8 again.
+
+**In Step 6:** on **Branding**, fill in Application home page `https://<you>.github.io/<repo>/` and Application privacy policy link `https://<you>.github.io/<repo>/privacy.html`, add `<you>.github.io` under Authorized domains, **Save**; then **Audience** → **Publish app** → **Confirm**. The status becomes **In production** and the 7-day expiry stops. `drive.file` is a non-sensitive permission, so publishing needs no review by Google.
 
 ## 6. Create the Desktop client (for the PC worker)
 1. Open **Clients** → **Create client**.

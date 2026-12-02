@@ -22,7 +22,7 @@ Anagnostes/
       ...
   Failed/         <- items that could not be converted, with an error.txt
   state/
-    progress.json <- listening position per item, synced between devices
+    progress-<device>.json <- listening position per item, one file per device, merged by readers
 ```
 
 ### 2. Google Drive access (important gotchas)
@@ -128,7 +128,7 @@ Anagnostes/
   - **Table of contents** (like ElevenReader): a button opens a slide-up panel listing every chapter/section with its length, a marker on the one playing, and finished chapters dimmed. Tapping an entry jumps audio and text to that point. Nested sections are indented. Articles without headings hide the button.
   - Highlights the current sentence and auto-scrolls the text; tap any sentence to jump there.
   - Speed control from 0.5x to 2x in 0.1x steps, with quick presets (0.75x, 1x, 1.25x, 1.5x, 2x). Pitch stays natural at every speed (keep `preservesPitch` on), sentence highlighting stays in sync, and the chosen speed is remembered per item. Plus skip back/forward 15s, previous/next sentence, sleep timer.
-  - Remembers position per item and syncs it to `state/progress.json` so PC and phone stay in step.
+  - Remembers position per item and syncs it to `state/progress-<device>.json` (one file per device, merged on read) so devices stay in step.
   - Lock-screen and background playback via the Media Session API (title, chapter, play/pause, skip). Test this early on a real iPhone.
 - Clean, readable typography; light and dark mode.
 
