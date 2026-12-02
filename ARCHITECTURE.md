@@ -256,9 +256,10 @@ class Pronouncer:
     def apply(self, text: str, lang: Lang) -> str        # whole-word, case-aware; returns spoken text
 
 # text/partition.py
-def plan_item(doc: Document, hints: ItemHints, cfg: Config,
-              source: Path, pron: Pronouncer) -> ItemPlan
-# splits chapters > ~45 min (estimated from char count × engine chars/sec) at section breaks
+def plan_item(doc: Document, hints: ItemHints, cfg: Config, *,
+              source_name: str, source_sha256: str, pron: Pronouncer | None = None) -> ItemPlan
+# splits chapters > ~45 min (estimated from char count × engine chars/sec) at section breaks;
+# type is decided after splitting (TXT/MD/HTML/URL become a book when they produce >= 2 parts)
 
 # audio/assemble.py
 def assemble_part(sentences: list[np.ndarray], sample_rate: int,

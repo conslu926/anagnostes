@@ -1,0 +1,324 @@
+"""Convert one item end to end, resumably (ARCHITECTURE.md §3.4).
+
+Layout
+  work/<id>/plan.json, meta.json, source/<original>, part-NNN.chunks/NNNN.npz (checkpoints)
+  <out_root>/<id>/part-NNN.mp3, part-NNN.json, manifest.json (manifest strictly last)
+
+A part is finished iff its MP3 and timing JSON both exist in the output dir; both are written
+atomically (MP3 first). A part in progress checkpoints every ~BLOCK_SENTENCES sentences, so a
+restart repeats at most one block.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+
+from anagnostes import extract as extract_mod
+from anagnostes import formats, ids
+from anagnostes.audio import assemble
+from anagnostes.audio.encode import encode_mp3
+from anagnostes.config import Config
+from anagnostes.models import ItemHints, ItemPlan, PartPlan, PartResult, SentenceUnit
+from anagnostes.text.chunking import chunk_for_synthesis
+from anagnostes.text.partition import plan_item
+from anagnostes.tts import registry
+
+log = logging.getLogger(__name__)
+
+BLOCK_SENTENCES = 50
+
+
+class PipelineError(Exception):
+    """The converted output failed validation or could not be assembled."""
+
+
+@dataclass
+class ConvertResult:
+    status: Literal["done", "yielded"]
+    item_id: str
+    out_dir: Path
+    manifest: Path | None
+    seconds_audio: float  # audio produced by the parts finished in this call
+    seconds_compute: float  # wall time spent converting in this call
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---- work dir ------------------------------------------------------------------------------------
+def _read_json(path: Path) -> dict | None:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _wipe(work: Path, keep: tuple[str, ...] = ("source",)) -> None:
+    for child in work.iterdir():
+        if child.name in keep:
+            continue
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def _prepare_work(plan: ItemPlan, source: Path, work: Path, out: Path) -> dict:
+    """Reuse a matching work dir (resume) or start fresh. Returns the meta dict.
+
+    Nothing in the output dir is touched here: a re-conversion keeps the old item intact until
+    the new one is complete (see _publish)."""
+    plan_path, meta_path = work / "plan.json", work / "meta.json"
+    old = _read_json(plan_path)
+    meta = _read_json(meta_path)
+    if old is not None and meta is not None and old == formats.plan_to_dict(plan):
+        log.info("Resuming %s", plan.id)
+        return meta
+
+    _wipe(work)  # keep source/: it may hold the file we are converting from
+    meta = {"created": _now(), "converted": None, "durations": {}}
+    old_manifest = _read_json(out / "manifest.json")
+    if old_manifest is not None:  # re-conversion: keep the original creation time
+        created = old_manifest.get("created")
+        if isinstance(created, str) and created:
+            meta["created"] = created
+        meta["converted"] = _now()
+    src_dir = work / "source"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    target = src_dir / source.name
+    if not (target.exists() and os.path.samefile(target, source)):
+        shutil.copy2(source, target)
+    formats.atomic_write_json(meta_path, meta)
+    formats.write_plan(plan_path, plan)  # last: its presence marks a usable work dir
+    return meta
+
+
+def _publish(staging: Path, out: Path, total: int) -> None:
+    """Move the finished staged parts into the output dir, replacing any older ones, and drop
+    stale part files that the new plan does not have. The manifest is written after this.
+
+    The old manifest goes first: while parts are being swapped the folder is not an item, so
+    nothing ever reads an old manifest against new parts. A crash here leaves work/<id> intact
+    and the next run re-publishes without synthesizing anything."""
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "manifest.json").unlink(missing_ok=True)
+    for f in out.glob(".part-*.tmp"):  # leftovers from a crash in an earlier publish
+        f.unlink(missing_ok=True)
+    keep: set[str] = set()
+    for i in range(1, total + 1):
+        for name in formats.part_filenames(i, total):
+            keep.add(name)
+            tmp = out / f".{name}.tmp"
+            shutil.copy2(staging / name, tmp)
+            os.replace(tmp, out / name)
+    for f in list(out.glob("part-*.mp3")) + list(out.glob("part-*.json")):
+        if f.name not in keep:
+            f.unlink(missing_ok=True)
+
+
+def _save_meta(work: Path, meta: dict) -> None:
+    formats.atomic_write_json(work / "meta.json", meta)
+
+
+# ---- checkpoints ---------------------------------------------------------------------------------
+def _save_block(path: Path, sentences: list[np.ndarray]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.savez(f, **{f"s{i}": a for i, a in enumerate(sentences)})
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _load_block(path: Path, expected: int) -> list[np.ndarray] | None:
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path) as z:
+            if len(z.files) != expected:
+                return None
+            return [z[f"s{i}"] for i in range(expected)]
+    except Exception:  # noqa: BLE001 - a corrupt checkpoint just means "redo this block"
+        log.warning("Discarding unreadable checkpoint %s", path.name)
+        return None
+
+
+# ---- synthesis -----------------------------------------------------------------------------------
+def _synthesize_block(
+    engine, plan: ItemPlan, cfg: Config, sentences: list[SentenceUnit]
+) -> list[np.ndarray]:
+    """Audio for each sentence, with pieces grouped by voice for batching."""
+    pieces: list[tuple[int, str, str, str]] = []  # (sentence, role, voice, text)
+    for si, s in enumerate(sentences):
+        n_before = len(pieces)
+        for seg in s.segments:
+            for chunk in chunk_for_synthesis(seg, cfg.expressive.max_chunk_chars):
+                if not chunk.text.strip():
+                    continue
+                voice = (
+                    plan.dialogue_voice
+                    if chunk.role == "dialogue" and plan.dialogue_voice
+                    else plan.voice
+                )
+                pieces.append((si, chunk.role, voice, chunk.text))
+        if len(pieces) == n_before:
+            raise PipelineError(f"sentence has no speakable text: {s.display[:60]!r}")
+    speed = cfg.simple.speed if plan.engine == "simple" else cfg.expressive.speed
+    audio: list[np.ndarray | None] = [None] * len(pieces)
+    for voice in dict.fromkeys(p[2] for p in pieces):
+        idx = [k for k, p in enumerate(pieces) if p[2] == voice]
+        out = engine.synthesize_batch([pieces[k][3] for k in idx], voice, plan.language, speed)
+        if len(out) != len(idx):
+            raise PipelineError("engine returned the wrong number of clips")
+        for k, a in zip(idx, out):
+            audio[k] = a
+    result: list[np.ndarray] = []
+    for si in range(len(sentences)):
+        ks = [k for k, p in enumerate(pieces) if p[0] == si]
+        result.append(
+            assemble.join_pieces(
+                [audio[k] for k in ks], [pieces[k][1] for k in ks],  # type: ignore[misc]
+                engine.sample_rate, cfg.audio,
+            )
+        )  # fmt: skip
+    return result
+
+
+def _convert_part(
+    engine, plan: ItemPlan, part: PartPlan, total_parts: int, cfg: Config, work: Path,
+    out: Path, progress: Callable[[str], None] | None,
+) -> float:  # fmt: skip
+    """Synthesize, assemble and write one part. Returns its duration in seconds."""
+    mp3_name, json_name = formats.part_filenames(part.index, total_parts)
+    chunk_dir = work / f"part-{part.index:03d}.chunks"
+    sentences = part.sentences
+    n = len(sentences)
+    audio: list[np.ndarray] = []
+    started = time.perf_counter()
+    synth_seconds = 0.0
+    for b, lo in enumerate(range(0, n, BLOCK_SENTENCES)):
+        block = sentences[lo : lo + BLOCK_SENTENCES]
+        ckpt = chunk_dir / f"{b:04d}.npz"
+        got = _load_block(ckpt, len(block))
+        if got is None:
+            got = _synthesize_block(engine, plan, cfg, block)
+            _save_block(ckpt, got)
+            synth_seconds += sum(a.size for a in got) / engine.sample_rate
+        audio.extend(got)
+        if progress:
+            elapsed = max(time.perf_counter() - started, 1e-9)
+            rt = f", {synth_seconds / elapsed:.1f}x real time" if synth_seconds else ""
+            progress(f"part {part.index}/{total_parts}: {len(audio)}/{n} sentences{rt}")
+    pauses = assemble.pause_after(part.units, cfg.audio)
+    pcm, times = assemble.assemble_part(audio, pauses, engine.sample_rate)
+    duration = encode_mp3(
+        pcm, engine.sample_rate, out / mp3_name, cfg.audio.bitrate,
+        title=part.title, artist=plan.author,
+    )  # fmt: skip
+    formats.write_timing(out / json_name, part.units, times)
+    shutil.rmtree(chunk_dir, ignore_errors=True)
+    return duration
+
+
+def _is_finished(out: Path, index: int, total: int) -> bool:
+    mp3, js = formats.part_filenames(index, total)
+    return (out / mp3).is_file() and (out / js).is_file()
+
+
+def _recorded_duration(out: Path, meta: dict, index: int, total: int) -> float:
+    d = meta.get("durations", {}).get(str(index))
+    if isinstance(d, (int, float)) and d > 0:
+        return float(d)
+    # Meta missing (crash between the part files and the meta write): last sentence end.
+    timing = _read_json(out / formats.part_filenames(index, total)[1]) or {}
+    ends = [b["end"] for b in timing.get("blocks", []) if b.get("type") == "sentence"]
+    if not ends:
+        raise PipelineError(f"cannot determine the duration of part {index}")
+    return float(ends[-1])
+
+
+# ---- public entry point --------------------------------------------------------------------------
+def convert_item(
+    source: Path,
+    hints: ItemHints,
+    cfg: Config,
+    out_root: Path,
+    *,
+    should_yield: Callable[[], bool] = lambda: False,
+    progress: Callable[[str], None] | None = None,
+    title_hint: str | None = None,
+) -> ConvertResult:
+    t0 = time.perf_counter()
+    source = Path(source)
+    sha = ids.sha256_file(source)
+    doc = extract_mod.extract(source, title_hint=title_hint)
+    pron = None  # pronunciation dictionary arrives in Step 3
+    plan = plan_item(doc, hints, cfg, source_name=source.name, source_sha256=sha, pron=pron)
+
+    work = cfg.work_dir / plan.id
+    out = Path(out_root) / plan.id
+    work.mkdir(parents=True, exist_ok=True)
+    meta = _prepare_work(plan, source, work, out)
+    staging = work / "staging"  # new parts live here until the whole item is complete
+
+    total = len(plan.parts)
+    seconds_audio = 0.0
+    done_this_call = 0
+    engine = None
+    for part in plan.parts:
+        if _is_finished(staging, part.index, total):
+            continue
+        if done_this_call and should_yield():
+            log.info("Yielding %s after %d part(s)", plan.id, done_this_call)
+            return ConvertResult(
+                "yielded", plan.id, out, None, seconds_audio, time.perf_counter() - t0
+            )
+        if engine is None:
+            registry.unload_others(plan.engine)
+            engine = registry.get_engine(plan.engine, cfg)
+            engine.load()
+        duration = _convert_part(engine, plan, part, total, cfg, work, staging, progress)
+        meta.setdefault("durations", {})[str(part.index)] = round(duration, 3)
+        _save_meta(work, meta)
+        seconds_audio += duration
+        done_this_call += 1
+
+    results = [
+        PartResult(
+            index=p.index,
+            title=p.title,
+            mp3=out / formats.part_filenames(p.index, total)[0],
+            timing=out / formats.part_filenames(p.index, total)[1],
+            duration=_recorded_duration(staging, meta, p.index, total),
+        )
+        for p in plan.parts
+    ]
+    created, converted = meta["created"], meta.get("converted")
+    obj = formats.manifest_dict(plan, results, created, converted)
+    counts = {p.index: len(p.sentences) for p in plan.parts}
+    errors = formats.validate_manifest(obj, counts)
+    if errors:
+        raise PipelineError("invalid manifest: " + "; ".join(errors[:5]))
+    _publish(staging, out, total)
+    manifest = out / "manifest.json"
+    formats.write_manifest(manifest, plan, results, created, converted)  # always last
+
+    _wipe(work)  # keep source/ for re-conversion
+    return ConvertResult("done", plan.id, out, manifest, seconds_audio, time.perf_counter() - t0)
