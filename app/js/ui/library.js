@@ -1,23 +1,31 @@
-// Library view (SPEC §5, ARCHITECTURE §4.6): "Waiting for PC", then two shelves, Books and
-// Articles, one card per item whatever its number of parts. The helpers at the top are pure
-// (tested with node --test); the DOM is only touched inside createLibrary.
+// Library view (SPEC §5, ARCHITECTURE §4.6, docs/design.md "Screens"): the Continue card, then
+// two shelves, Books (a cover grid) and Articles (rows with thumbnails), then "Waiting for PC".
+// One card per item whatever its number of parts. The helpers at the top are pure (tested with
+// node --test); the DOM is only touched inside createLibrary.
 
 import { fractionDone } from '../progress.js';
+import { parseInboxTags } from '../source.js';
+import { itemTone } from '../tone.js';
+import { renderCover, disposeCover } from './cover.js';
 
 /** @typedef {import('../store.js').StoredItem} StoredItem */
 /** @typedef {import('../formats.js').ProgressFile} ProgressFile */
 /**
  * @typedef {{id:string, title:string, author:string|null, type:'book'|'article', language:string,
  *   duration:string, fraction:number, state:'progress'|'new'|'finished', status:string,
- *   download:'complete'|'downloading'|'partial'|'waiting'|'removed', downloadLabel:string}} Card
+ *   download:'complete'|'downloading'|'partial'|'waiting'|'removed', downloadLabel:string,
+ *   tone:string, cover:string|null, version:string}} Card
+ *   `cover` is manifest.cover (null: Endpaper), `version` the stored manifestUpdated.
  */
 
 // ---------------------------------------------------------------- pure helpers
 
-/** "[fr][expressive] Le Phare.epub" -> "Le Phare.epub" (Inbox tag prefixes, ARCHITECTURE §2.3). */
+/**
+ * "[fr][expressive] Le Phare.epub" -> "Le Phare.epub" (Inbox tag prefixes, ARCHITECTURE §2.3).
+ * Like the worker, it stops at the first tag it does not know: "[draft] Notes.txt" stays.
+ */
 export function stripTags(name) {
-  const s = String(name ?? '').replace(/^\s*(\[[^\]]*\]\s*)+/, '').trim();
-  return s || String(name ?? '').trim();
+  return parseInboxTags(name).rest || String(name ?? '').trim();
 }
 
 /** 11520 -> "3 h 12 min"; 2700 -> "45 min"; 3600 -> "1 h"; under a minute -> "< 1 min". */
@@ -77,12 +85,6 @@ export function downloadState(item, { playable = false, finished = false, downlo
   return { download: 'waiting', downloadLabel: 'Waiting to download' };
 }
 
-/** The cover's letter: the title's first letter or digit (skips quotes, emoji, punctuation). */
-export function coverGlyph(title) {
-  const m = String(title ?? '').match(/[\p{L}\p{N}]/u);
-  return m ? m[0].toLocaleUpperCase() : '¶';
-}
-
 const time = (iso) => {
   const t = Date.parse(iso ?? '');
   return Number.isNaN(t) ? 0 : t;
@@ -123,6 +125,9 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
           finished: state === 'finished',
           downloading: !it.complete && Boolean(isDownloading(it.id)),
         }),
+        tone: itemTone(m),
+        cover: m.cover ?? null,
+        version: it.manifestUpdated ?? '',
         sortTime,
       };
     })
@@ -134,6 +139,70 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
   };
 }
 
+/**
+ * The title of the chapter a position is in: the last TOC entry at or before (part, sentence)
+ * (the deepest one when several start together), else the part's title.
+ * @param {import('../formats.js').Manifest} manifest
+ * @param {{part:number, sentence:number}|undefined} entry
+ */
+export function chapterAt(manifest, entry) {
+  const part = entry?.part ?? 1;
+  const sentence = entry?.sentence ?? 0;
+  let title = null;
+  for (const e of manifest?.toc ?? []) {
+    if (e.part < part || (e.part === part && e.sentence <= sentence)) title = e.title;
+    else break;
+  }
+  return title ?? manifest?.parts?.[part - 1]?.title ?? '';
+}
+
+/** Listening time left at the saved speed: "1 h 12 min left". */
+export function timeLeftLabel(manifest, entry) {
+  const total = manifest?.totalDuration > 0 ? manifest.totalDuration : 0;
+  const speed = entry?.speed > 0 ? entry.speed : 1;
+  return `${formatDuration((total * (1 - fractionDone(entry, manifest))) / speed)} left`;
+}
+
+/**
+ * The Continue card: the unfinished, started item played most recently (newest progress
+ * `updated`), or null.
+ * @param {StoredItem[]} items
+ * @param {ProgressFile} progress
+ * @returns {{id:string, title:string, author:string|null, type:'book'|'article', tone:string,
+ *   cover:string|null, version:string, fraction:number, status:string, chapter:string,
+ *   left:string}|null}
+ */
+export function continueCard(items, progress) {
+  let best = null;
+  let bestTime = -Infinity;
+  for (const it of items ?? []) {
+    const m = it?.manifest;
+    const entry = progress?.items?.[it?.id];
+    if (!m || itemState(entry, m) !== 'progress') continue;
+    const t = time(entry.updated);
+    if (t > bestTime) {
+      best = { it, m, entry };
+      bestTime = t;
+    }
+  }
+  if (!best) return null;
+  const { it, m, entry } = best;
+  const fraction = fractionDone(entry, m);
+  return {
+    id: it.id,
+    title: m.title,
+    author: m.author ?? null,
+    type: m.type === 'book' ? 'book' : 'article',
+    tone: itemTone(m),
+    cover: m.cover ?? null,
+    version: it.manifestUpdated ?? '',
+    fraction,
+    status: progressLabel(fraction),
+    chapter: chapterAt(m, entry),
+    left: timeLeftLabel(m, entry),
+  };
+}
+
 /** Inbox entries for "Waiting for PC", newest first. */
 export function inboxRows(entries, now = new Date()) {
   return [...(entries ?? [])]
@@ -142,13 +211,20 @@ export function inboxRows(entries, now = new Date()) {
     .map((e) => ({ name: stripTags(e.name), when: formatRelative(e.created, now) }));
 }
 
+
 // ---------------------------------------------------------------- view
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+/** Widths covers are drawn at (CSS px); they decide what text an Endpaper carries. */
+const COVER_WIDTH = { continue: 88, book: 104, article: 88 };
 
 /**
  * @param {HTMLElement} root
  * @param {{store: import('../store.js').Store, progress: import('../progress.js').LocalProgress,
- *   onOpen: (id:string) => void, getInbox?: () => Promise<{name:string, created:string}[]>,
+ *   onOpen: (id:string, opts?:{play?:boolean}) => void,
+ *   getInbox?: () => Promise<{name:string, created:string}[]>,
  *   isDownloading?: (id:string) => boolean}} deps
+ *   `onOpen(id, {play: true})` comes from the Continue card's play button (open and start).
  *   `isDownloading(id)` (optional, default always false) says whether a download of that item
  *   is running right now; only then does its card read "Downloading…". Call refresh() when
  *   it changes.
@@ -165,65 +241,197 @@ export function createLibrary(
     if (text != null) n.textContent = text;
     return n;
   };
+  const icon = (paths, cls) => {
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    if (cls) svg.setAttribute('class', cls);
+    for (const [tag, attrs] of paths) {
+      const p = doc.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) p.setAttribute(k, v);
+      svg.append(p);
+    }
+    return svg;
+  };
 
   const container = el('div', 'lib');
   root.append(container);
   let destroyed = false;
   let generation = 0;
 
+  // Cover images by item id, read from the store once per (manifest version, cover name).
+  /** @type {Map<string, {key:string, blob:Blob}>} */
+  const coverBlobs = new Map();
+  // Cover elements by slot and id, reused across refreshes so images do not reload (flicker)
+  // each time sync reports progress.
+  /** @type {Map<string, {key:string, el:HTMLElement}>} */
+  const coverEls = new Map();
+  let usedCovers = new Set();
+
   const onClick = (ev) => {
+    const play = ev.target.closest?.('button.lib-play');
+    if (play && container.contains(play)) {
+      onOpen(play.dataset.id, { play: true });
+      return;
+    }
     const card = ev.target.closest?.('button.lib-card');
     if (card && container.contains(card)) onOpen(card.dataset.id);
   };
   container.addEventListener('click', onClick);
 
-  function renderCard(c) {
-    const b = el('button', `lib-card lib-${c.type} is-${c.state}`);
+  const blobKey = (c) => `${c.version}\u0000${c.cover}`;
+
+  async function loadCovers(items) {
+    if (typeof store.getCover !== 'function') return;
+    await Promise.all(
+      items.map(async (it) => {
+        const name = it.manifest?.cover;
+        if (!name) {
+          coverBlobs.delete(it.id);
+          return;
+        }
+        const key = `${it.manifestUpdated ?? ''}\u0000${name}`;
+        if (coverBlobs.get(it.id)?.key === key) return;
+        try {
+          const blob = await store.getCover(it.id);
+          // Not stored yet (sync fetches it next): Endpaper for now, read again next refresh.
+          if (blob) coverBlobs.set(it.id, { key, blob });
+          else coverBlobs.delete(it.id);
+        } catch (e) {
+          console.warn('library: could not read a cover', e);
+        }
+      }),
+    );
+  }
+
+  /** A cover for one slot, reused from the last render when nothing about it changed. */
+  function cover(slot, c, kind, width) {
+    const stored = c.cover ? coverBlobs.get(c.id) : null;
+    const blob = stored && stored.key === blobKey(c) ? stored.blob : null;
+    const key = [blob ? blobKey(c) : 'endpaper', c.tone, c.title, c.author ?? '', kind, width].join('\u0000');
+    const slotId = `${slot}\u0000${c.id}`;
+    usedCovers.add(slotId);
+    const known = coverEls.get(slotId);
+    if (known?.key === key) return known.el;
+    if (known) disposeCover(known.el);
+    const node = renderCover(doc, { title: c.title, author: c.author, tone: c.tone, kind, blob, width });
+    coverEls.set(slotId, { key, el: node });
+    return node;
+  }
+
+  function dropUnusedCovers() {
+    for (const [slotId, { el: node }] of coverEls) {
+      if (usedCovers.has(slotId)) continue;
+      disposeCover(node);
+      coverEls.delete(slotId);
+    }
+  }
+
+  const frBadge = () => {
+    const badge = el('span', 'lib-badge', 'FR');
+    badge.title = 'French';
+    badge.setAttribute('aria-label', 'French');
+    return badge;
+  };
+
+  const bar = (fraction) => {
+    const b = el('span', 'lib-bar');
+    b.setAttribute('aria-hidden', 'true');
+    const fill = el('span', 'lib-bar-fill');
+    fill.style.width = `${Math.round(fraction * 1000) / 10}%`;
+    b.append(fill);
+    return b;
+  };
+
+  const CHECK = [['path', { d: 'M5 12.5l4.2 4.2L19 7' }]];
+  const PLAY = [['path', { d: 'M8 5.6v12.8a1 1 0 0 0 1.5.86l10.3-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z' }]];
+
+  function renderContinue(c) {
+    const section = el('section', 'lib-continue');
+    const h = el('h2', 'visually-hidden', 'Continue listening');
+    h.id = 'lib-h-continue';
+    section.setAttribute('aria-labelledby', h.id);
+
+    const card = el('div', 'lib-continue-card tone-scope');
+    card.style.setProperty('--tone', c.tone);
+
+    const open = el('button', `lib-card lib-continue-open is-${c.type}`);
+    open.type = 'button';
+    open.dataset.id = c.id;
+    const art = el('span', 'lib-continue-cover');
+    art.append(cover('continue', c, c.type, COVER_WIDTH.continue));
+    const body = el('span', 'lib-continue-body');
+    body.append(el('span', 'lib-continue-kicker', 'Continue'), el('span', 'lib-title', c.title));
+    if (c.chapter && c.chapter !== c.title) body.append(el('span', 'lib-chapter', c.chapter));
+    const prog = el('span', 'lib-continue-progress');
+    prog.append(bar(c.fraction));
+    const meta = el('span', 'lib-continue-meta');
+    meta.append(el('span', 'lib-status', c.status), el('span', 'lib-left', c.left));
+    body.append(prog, meta);
+    open.append(art, body);
+
+    const play = el('button', 'lib-play');
+    play.type = 'button';
+    play.dataset.id = c.id;
+    play.setAttribute('aria-label', `Play ${c.title}`);
+    play.append(icon(PLAY, 'lib-play-icon'));
+
+    card.append(open, play);
+    section.append(h, card);
+    return section;
+  }
+
+  function renderBook(c) {
+    const b = el('button', `lib-card lib-book is-${c.state}`);
     b.type = 'button';
     b.dataset.id = c.id;
-
-    // A plain "cover": the title's first letter, like a cloth binding.
-    const cover = el('span', 'lib-cover', coverGlyph(c.title));
-    cover.setAttribute('aria-hidden', 'true');
-
-    const body = el('span', 'lib-body');
-    body.append(el('span', 'lib-title', c.title));
-    if (c.author) body.append(el('span', 'lib-author', c.author));
-
+    const art = el('span', 'lib-cover-wrap');
+    art.append(cover('shelf', c, 'book', COVER_WIDTH.book));
+    if (c.language === 'fr') art.append(frBadge());
+    if (c.state === 'finished') art.append(icon(CHECK, 'lib-check'));
+    b.append(art, el('span', 'lib-title', c.title));
+    // Read out, not shown: the grid keeps to cover, title and a progress line.
+    b.append(el('span', 'visually-hidden', [c.author, c.duration].filter(Boolean).join(', ')));
+    if (c.state === 'progress') b.append(bar(c.fraction));
     const meta = el('span', 'lib-meta');
-    if (c.language === 'fr') {
-      const badge = el('span', 'lib-badge', 'FR');
-      badge.title = 'French';
-      badge.setAttribute('aria-label', 'French');
-      meta.append(badge);
-    }
-    meta.append(el('span', 'lib-duration', c.duration));
+    if (c.state === 'new') meta.append(el('span', 'lib-status lib-new', 'New'));
+    else meta.append(el('span', 'lib-status visually-hidden', c.status));
     if (c.downloadLabel) meta.append(el('span', `lib-dl lib-dl-${c.download}`, c.downloadLabel));
-    body.append(meta);
-
-    const prog = el('span', 'lib-progress');
-    const bar = el('span', 'lib-bar');
-    bar.setAttribute('aria-hidden', 'true');
-    const fill = el('span', 'lib-bar-fill');
-    fill.style.width = `${Math.round(c.fraction * 1000) / 10}%`;
-    bar.append(fill);
-    prog.append(bar, el('span', 'lib-status', c.status));
-    body.append(prog);
-
-    b.append(cover, body);
+    b.append(meta);
     return b;
   }
 
-  function renderShelf(title, cards) {
-    const section = el('section', 'lib-shelf');
+  function renderArticle(c) {
+    const b = el('button', `lib-card lib-article is-${c.state}`);
+    b.type = 'button';
+    b.dataset.id = c.id;
+    const body = el('span', 'lib-body');
+    body.append(el('span', 'lib-title', c.title));
+    const meta = el('span', 'lib-meta');
+    if (c.language === 'fr') meta.append(frBadge());
+    const bits = [c.author, c.duration, c.state === 'new' ? 'New' : c.status].filter(Boolean);
+    meta.append(el('span', 'lib-meta-text', bits.join(' · ')));
+    if (c.downloadLabel) meta.append(el('span', `lib-dl lib-dl-${c.download}`, c.downloadLabel));
+    body.append(meta);
+    if (c.state === 'progress') body.append(bar(c.fraction));
+    const art = el('span', 'lib-thumb');
+    art.append(cover('shelf', c, 'article', COVER_WIDTH.article));
+    if (c.state === 'finished') art.append(icon(CHECK, 'lib-check'));
+    b.append(body, art);
+    return b;
+  }
+
+  function renderShelf(title, cards, kind) {
+    const section = el('section', `lib-shelf lib-shelf-${kind}`);
     const id = `lib-h-${title.toLowerCase()}`;
     const h = el('h2', 'lib-heading', title);
     h.id = id;
     section.setAttribute('aria-labelledby', id);
-    const list = el('ul', 'lib-list');
+    const list = el('ul', kind === 'book' ? 'lib-grid' : 'lib-rows');
     for (const c of cards) {
       const li = el('li', 'lib-li');
-      li.append(renderCard(c));
+      li.append(kind === 'book' ? renderBook(c) : renderArticle(c));
       list.append(li);
     }
     section.append(h, list);
@@ -238,7 +446,8 @@ export function createLibrary(
     const list = el('ul', 'lib-inbox-list');
     for (const r of rows) {
       const li = el('li', 'lib-inbox-row');
-      li.append(el('span', 'lib-inbox-name', r.name), el('span', 'lib-inbox-when', r.when));
+      const when = el('span', 'lib-inbox-when', r.when ? `Waiting for PC · ${r.when}` : 'Waiting for PC');
+      li.append(el('span', 'lib-inbox-name', r.name), when);
       list.append(li);
     }
     section.append(h, list);
@@ -257,13 +466,14 @@ export function createLibrary(
           .then(() => getInbox())
           .catch(() => []),
       ]);
-      await Promise.all(
-        items
+      await Promise.all([
+        ...items
           .filter((it) => !it.complete)
           .map(async (it) => {
             if (await store.hasAudio(it.id, 1)) playable.add(it.id);
           }),
-      );
+        loadCovers(items),
+      ]);
     } catch (error) {
       // Storage hiccup: keep showing the last good render rather than an empty shelf.
       console.warn('library: could not read the store', error);
@@ -272,27 +482,35 @@ export function createLibrary(
     // A newer refresh started meanwhile (sync finished again): let it win.
     if (destroyed || mine !== generation) return;
 
-    const { books, articles } = buildShelves(items, progress.read(), playable, isDownloading);
+    const file = progress.read();
+    const { books, articles } = buildShelves(items, file, playable, isDownloading);
+    const current = continueCard(items, file);
     const rows = inboxRows(inbox);
+    usedCovers = new Set();
     const parts = [];
+    if (current) parts.push(renderContinue(current));
+    if (books.length) parts.push(renderShelf('Books', books, 'book'));
+    if (articles.length) parts.push(renderShelf('Articles', articles, 'article'));
     if (rows.length) parts.push(renderInbox(rows));
-    if (books.length) parts.push(renderShelf('Books', books));
-    if (articles.length) parts.push(renderShelf('Articles', articles));
     if (!books.length && !articles.length) {
       const empty = el('div', 'lib-empty');
       empty.append(
         el('p', 'lib-empty-title', 'No items yet.'),
         el('p', 'lib-empty-text', 'Converted items appear here automatically.'),
       );
-      parts.push(empty);
+      parts.splice(rows.length ? parts.length - 1 : parts.length, 0, empty);
     }
     container.replaceChildren(...parts);
+    dropUnusedCovers();
   }
 
   function destroy() {
     destroyed = true;
     container.removeEventListener('click', onClick);
     container.remove();
+    usedCovers = new Set();
+    dropUnusedCovers();
+    coverBlobs.clear();
   }
 
   return { refresh, destroy };

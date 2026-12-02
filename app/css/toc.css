@@ -1,4 +1,5 @@
-/* Table of contents sheet (js/ui/toc.js). Uses only the app.css tokens (with fallbacks). */
+/* Table of contents sheet (js/ui/toc.js, docs/design.md). Uses only the app.css tokens (with
+   fallbacks). Neutral: the item tone stays on the player screen. */
 
 .toc-list {
   margin: 0;
@@ -17,8 +18,9 @@
   gap: var(--space, 8px);
   width: 100%;
   min-height: var(--tap, 44px);
-  padding: calc(var(--space, 8px) * 1.25) 0;
+  padding: calc(var(--space, 8px) * 1.25) var(--space, 8px) calc(var(--space, 8px) * 1.25) 0;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--fg, #222);
   font: inherit;
@@ -32,20 +34,20 @@
 }
 
 .toc-entry:focus-visible {
-  outline: 2px solid var(--accent, #7b2d26);
+  outline: 2px solid var(--fg, #222);
   outline-offset: -2px;
-  border-radius: 6px;
 }
 
 .toc-title {
   min-width: 0;
   font-family: var(--font-text, Georgia, serif);
-  line-height: 1.3;
+  font-size: 15px;
+  line-height: 1.35;
 }
 
 .toc-length {
   color: var(--muted, #666);
-  font-size: 0.85rem;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -63,10 +65,10 @@
 .toc-indent-2 .toc-title,
 .toc-indent-3 .toc-title,
 .toc-indent-4 .toc-title {
-  font-size: 0.95rem;
+  font-size: 14px;
 }
 
-/* The entry playing now: an accent dot and accent title. */
+/* The entry playing now: a dot and a semibold title. */
 .toc-marker {
   justify-self: center;
   width: 8px;
@@ -75,11 +77,10 @@
 }
 
 .toc-item.is-current .toc-marker {
-  background: var(--accent, #7b2d26);
+  background: var(--fg, #222);
 }
 
 .toc-item.is-current .toc-title {
-  color: var(--accent, #7b2d26);
   font-weight: 700;
 }
 
@@ -87,5 +88,4 @@
 .toc-item.is-finished .toc-title,
 .toc-item.is-finished .toc-length {
   color: var(--muted, #888);
-  opacity: 0.7;
 }

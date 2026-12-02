@@ -3,6 +3,7 @@
 //   items    keyPath "id"   StoredItem = { id, manifest, manifestUpdated, addedAt, complete }
 //   timings  key [id, part] parseTiming output (plain objects + a Float64Array)
 //   audio    key [id, part] Blob
+//   covers   key id         Blob (the item's cover image; added in version 2)
 //   meta     key string     any structured-clonable value
 //
 // Timings and audio use out-of-line array keys so the values are stored as-is, and one key
@@ -12,7 +13,8 @@
 // The IndexedDB factory, IDBKeyRange and navigator.storage are injectable so node tests can
 // run this exact code against an in-memory fake.
 
-const DB_VERSION = 1;
+// Version 2 adds `covers`. Upgrades only create what is missing, so existing data stays.
+const DB_VERSION = 2;
 // Errors after which a fresh connection usually works: a closed connection, or iOS Safari's
 // "Connection to Indexed Database server lost" after the app was suspended.
 const RETRYABLE = new Set(['InvalidStateError', 'UnknownError']);
@@ -32,7 +34,7 @@ function openDb(idb, name, onLost) {
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', { keyPath: 'id' });
-      for (const s of ['timings', 'audio', 'meta']) {
+      for (const s of ['timings', 'audio', 'meta', 'covers']) {
         if (!db.objectStoreNames.contains(s)) db.createObjectStore(s);
       }
     };
@@ -55,11 +57,13 @@ function openDb(idb, name, onLost) {
 
 export class Store {
   /** Use openStore(). */
-  constructor(name, idb, keyRange, storage) {
+  constructor(name, idb, keyRange, storage, onOutdated) {
     this.name = name;
     this._idb = idb;
     this._range = keyRange;
     this._storage = storage;
+    this._onOutdated = onOutdated;
+    this._outdated = false;
     this._dbPromise = null;
   }
 
@@ -72,8 +76,19 @@ export class Store {
         });
       });
       this._dbPromise = p;
-      p.catch(() => {
+      p.catch((e) => {
         if (this._dbPromise === p) this._dbPromise = null;
+        // A newer app version (another tab, or a fresh service worker) upgraded the database:
+        // this code cannot use it. Say so once; every call keeps failing with VersionError
+        // until the page is reloaded.
+        if (e?.name === 'VersionError' && !this._outdated) {
+          this._outdated = true;
+          try {
+            this._onOutdated?.();
+          } catch (err) {
+            console.warn(err);
+          }
+        }
       });
     }
     return this._dbPromise;
@@ -158,7 +173,29 @@ export class Store {
     return n > 0;
   }
 
-  /** Drop an item's timings and audio; the item stays with `complete = false`. Atomic. */
+  /** @returns {Promise<Blob|undefined>} the item's cover image */
+  getCover(id) {
+    return this._tx('covers', 'readonly', (tx) => tx.objectStore('covers').get(id));
+  }
+
+  async putCover(id, blob) {
+    await this._tx('covers', 'readwrite', (tx) => tx.objectStore('covers').put(blob, id));
+  }
+
+  /** Counts instead of reading, so the Blob is never loaded. @returns {Promise<boolean>} */
+  async hasCover(id) {
+    const n = await this._tx('covers', 'readonly', (tx) => tx.objectStore('covers').count(id));
+    return n > 0;
+  }
+
+  async deleteCover(id) {
+    await this._tx('covers', 'readwrite', (tx) => tx.objectStore('covers').delete(id));
+  }
+
+  /**
+   * Drop an item's timings and audio; the item stays with `complete = false`. Atomic. The cover
+   * stays too, so a cleaned item still looks the same on the shelf.
+   */
   async deleteMedia(id) {
     const range = this._itemRange(id);
     await this._tx(['items', 'timings', 'audio'], 'readwrite', (tx) => {
@@ -172,12 +209,13 @@ export class Store {
     });
   }
 
-  /** Remove an item with its media. */
+  /** Remove an item with its media and cover. */
   async deleteItem(id) {
     const range = this._itemRange(id);
-    await this._tx(['items', 'timings', 'audio'], 'readwrite', (tx) => {
+    await this._tx(['items', 'timings', 'audio', 'covers'], 'readwrite', (tx) => {
       tx.objectStore('timings').delete(range);
       tx.objectStore('audio').delete(range);
+      tx.objectStore('covers').delete(id);
       tx.objectStore('items').delete(id);
     });
   }
@@ -228,8 +266,11 @@ function abortError() {
 /**
  * Open (creating or upgrading if needed) the on-device store.
  * @param {string} [name]
- * @param {{indexedDB?: IDBFactory, IDBKeyRange?: typeof IDBKeyRange, storage?: StorageManager}} [env]
- *   injectable for tests; defaults to the browser globals
+ * @param {{indexedDB?: IDBFactory, IDBKeyRange?: typeof IDBKeyRange, storage?: StorageManager,
+ *   onOutdated?: () => void}} [env]
+ *   indexedDB, IDBKeyRange and storage are injectable for tests (default: the browser globals);
+ *   `onOutdated` is called once when the database turns out to be newer than this code (a newer
+ *   app version upgraded it), so the page can ask for a reload.
  * @returns {Promise<Store>}
  */
 export async function openStore(name = 'anagnostes', env = {}) {
@@ -237,7 +278,7 @@ export async function openStore(name = 'anagnostes', env = {}) {
   const keyRange = env.IDBKeyRange ?? globalThis.IDBKeyRange;
   const storage = 'storage' in env ? env.storage : globalThis.navigator?.storage;
   if (!idb || !keyRange) throw new Error('IndexedDB is not available in this browser');
-  const store = new Store(name, idb, keyRange, storage);
+  const store = new Store(name, idb, keyRange, storage, env.onOutdated);
   await store._db(); // fail early (private mode, blocked storage) rather than on first use
   return store;
 }

@@ -1,5 +1,5 @@
-/* Settings sheet (js/ui/settings.js) and the library header's "Sign in to sync" chip.
-   Tokens from css/app.css only; deliberately plain until the app-wide redesign. */
+/* Settings sheet (js/ui/settings.js) and the library header's "Sign in to sync" chip,
+   docs/design.md. Tokens from css/app.css only. */
 
 .settings {
   display: flex;
@@ -15,10 +15,8 @@
 
 .settings-heading {
   color: var(--muted);
-  font-size: 0.85rem;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .settings-text {
@@ -28,7 +26,7 @@
 
 .settings-note {
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 13px;
 }
 
 .settings-note:empty {
@@ -42,16 +40,34 @@
   gap: var(--space);
 }
 
-/* Library header: the chip wraps onto its own row on a narrow phone rather than squeezing
-   the title. */
+/* Library header: the chip sits on its own row under the header. */
 #view-library .app-header {
   flex-wrap: wrap;
+  row-gap: 0;
 }
 
 .sync-chip {
   order: 10;
-  margin-left: auto;
-  border-color: var(--accent);
-  color: var(--accent);
-  font-weight: 500;
+  margin: 2px auto 2px 0;
+  min-height: 36px;
+  /* still a full tap target */
+  position: relative;
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sync-chip::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+/* Force the chip onto the next line. */
+#view-library .app-header::after {
+  content: "";
+  order: 9;
+  flex-basis: 100%;
+  height: 0;
 }

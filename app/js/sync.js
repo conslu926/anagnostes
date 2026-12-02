@@ -1,5 +1,6 @@
 // Library and progress sync (ARCHITECTURE §5). Lead-owned. Works with any LibrarySource
-// (LocalFolderSource now, DriveSource in Step 5) and the Store from store.js.
+// (LocalFolderSource now, DriveSource in Step 5) and the Store from store.js. Covers
+// (manifest.cover) are fetched right after their manifest, before any media.
 
 import { newerIn } from './progress.js';
 
@@ -124,7 +125,11 @@ async function doSync(
     try {
       const stored = await store.getItem(id);
       // No timestamp from the source: fetch the manifest every time rather than never.
-      if (stored && manifestUpdated && stored.manifestUpdated === manifestUpdated) continue;
+      if (stored && manifestUpdated && stored.manifestUpdated === manifestUpdated) {
+        // A cover that failed last time (offline, say) is tried again.
+        if (await retryCover(source, store, stored)) onChange?.(id);
+        continue;
+      }
       const manifest = await source.getManifest(id);
       if (stored && !sameConversion(stored.manifest, manifest)) {
         await store.deleteMedia(id);
@@ -139,6 +144,8 @@ async function doSync(
       });
       (stored ? result.updated : result.added).push(id);
       onChange?.(id);
+      // The cover next, before any media, so the shelves fill in fast.
+      if (await syncCover(source, store, id, manifest, manifestUpdated, stored)) onChange?.(id);
     } catch (error) {
       result.failed.push({ id, error });
     }
@@ -161,6 +168,53 @@ async function doSync(
     }
   }
   return result;
+}
+
+// Covers the source does not have (404) for a given manifest version, so they are not asked
+// for again on every sync of this session.
+const coverMissing = new Set();
+const coverKey = (id, updated) => `${id}\u0000${updated ?? ''}`;
+
+/**
+ * Bring the stored cover in line with a new or changed manifest: fetch it whenever the
+ * manifest names one (the worker always calls it "cover.jpg", so a reconversion can replace
+ * the image under the same name), drop it when the manifest no longer names one. A cover
+ * never fails an item: errors are logged and the shelf shows the Endpaper fallback.
+ * @returns {Promise<boolean>} true when the stored cover changed
+ */
+async function syncCover(source, store, id, manifest, manifestUpdated, previous) {
+  if (typeof source.getCover !== 'function' || typeof store.putCover !== 'function') return false;
+  const before = previous?.manifest?.cover ?? null;
+  try {
+    if (!manifest.cover) {
+      if (!before) return false;
+      await store.deleteCover(id);
+      return true;
+    }
+    // A source without timestamps re-reads every manifest: same version, same name, stored.
+    const sameVersion = previous && previous.manifestUpdated === manifestUpdated;
+    if (sameVersion && before === manifest.cover && (await store.hasCover(id))) return false;
+    if (coverMissing.has(coverKey(id, manifestUpdated))) return false;
+    const blob = await source.getCover(id);
+    if (!blob) return false;
+    await store.putCover(id, blob);
+    return true;
+  } catch (e) {
+    if (e?.status === 404) coverMissing.add(coverKey(id, manifestUpdated));
+    console.warn(`cover of ${id} not stored`, e);
+    return false;
+  }
+}
+
+/** An unchanged item whose manifest names a cover that is not stored: fetch it now. */
+async function retryCover(source, store, item) {
+  if (!item.manifest?.cover || typeof store.hasCover !== 'function') return false;
+  try {
+    if (await store.hasCover(item.id)) return false;
+  } catch {
+    return false;
+  }
+  return syncCover(source, store, item.id, item.manifest, item.manifestUpdated, null);
 }
 
 function isStale(entry, now, days = 7) {

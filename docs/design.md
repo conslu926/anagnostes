@@ -24,7 +24,7 @@ Keep the existing token **names** (modules already use them); change the values.
 | `--tone` | set per item | set per item | the item's muted tone (see below) |
 | `--highlight` | `color-mix(in srgb, var(--tone) 70%, transparent)` | `color-mix(in srgb, var(--tone) 18%, transparent)` | band behind the sentence being read |
 | `--highlight-fg` | `--fg` | `--fg` | text of the sentence being read |
-| `--footnote` | `#6f6e76` | `#7a7980` | footnotes |
+| `--footnote` | `#8b8a92` | `#66656b` | footnotes (AA on `--bg` and on the tinted player top; set apart by size and a rule) |
 | `--backdrop` | `rgba(0,0,0,.55)` | `rgba(18,18,20,.35)` | behind sheets |
 | `--font-text` | `Literata, Georgia, serif` | | titles and reading |
 | `--font-ui` | `"Instrument Sans", system-ui, sans-serif` | | everything else |
@@ -42,6 +42,7 @@ Night is the default when the system has no preference (`prefers-color-scheme` l
 Eight muted tones (HSL saturation 22–42 %, lightness 18–26 %): burgundy `#5b1e2d`, mahogany `#5a2c1f`, navy `#1c2b4a`, bottle green `#1f3a2e`, plum `#3f2443`, deep teal `#1d3a42`, umber `#4a3a22`, graphite `#2a2d34`.
 - The worker writes `manifest.color` (from the cover, muted into that range; or one of the eight by id hash).
 - If an older manifest has no `color`, the app picks one of the eight by a stable hash of the id (same rule as the worker: first 8 hex of SHA-256 of the id mod 8; the app may use a simpler stable string hash as long as it is deterministic).
+- The app keeps any other `color` inside the muted range (saturation 22–42 %, lightness 18–26 %, a little darker for the brightest hues) so the text on the player top and the Continue card stays at AA; the eight tones are used as they are.
 - Where it appears: the Continue card gradient, the top 300 px of the player screen, the highlight band, the fallback cover. Nowhere else.
 
 ## Covers
@@ -59,7 +60,7 @@ Eight muted tones (HSL saturation 22–42 %, lightness 18–26 %): burgundy `#5b
 - **Books:** a grid of covers (3 columns on phones, more on wider screens: `repeat(auto-fill, minmax(96px, 1fr))`), title (13 px, one line, ellipsis) and a 2 px progress line under each; "New" for unstarted, a check for finished.
 - **Articles:** rows with title (Literata 15), metadata (13, muted), and a 4:3 thumbnail on the right; hairline between rows.
 - **Waiting for PC:** muted rows with a small spinner-free status ("Waiting for PC"), no covers.
-- **Player:** header with back, small cover, title and author, contents button. Text: not-yet-read and already-read text muted, the current sentence in `--fg` on the tone band (padding 1 px 3 px, radius 5 px, `box-decoration-break: clone`). Dock: frosted surface, radius 28, inset 10 px from the screen edges (plus safe area); scrubber 4 px with a 14 px thumb; times row (elapsed, chapter title, remaining); transport row: sleep, −15, play (62 px, the only filled button), +15, speed ("1.25×").
+- **Player:** header with back, small cover, title and author, contents button. Text: not-yet-read and already-read text muted, the current sentence in `--fg` on the tone band (padding 1 px 3 px, radius 5 px, `box-decoration-break: clone`). Dock: frosted surface, radius 28, inset 10 px from the screen edges (plus safe area); scrubber 4 px with a 14 px thumb; times row (elapsed, chapter title, remaining); transport row: previous sentence, −15, play (62 px, the only filled button), +15, next sentence; below it a quiet utility row in `--muted`: speed ("1.25×") at the left, sleep timer (moon) at the right, 44 px tap targets.
 - **Sheets** (contents, speed, sleep, add, settings): frosted surface, radius 20 top corners, grabber, title in Instrument Sans 17 semibold.
 
 ## Motion

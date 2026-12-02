@@ -336,13 +336,69 @@ const item = (id, over = {}) => ({
 
 // ---------------------------------------------------------------- tests
 
-test('creates the four object stores at version 1', async () => {
+test('creates the five object stores at version 2', async () => {
   const e = env();
   await openStore('anagnostes', e);
   const info = e.indexedDB.dbs.get('anagnostes');
-  assert.equal(info.version, 1);
-  assert.deepEqual([...info.stores.keys()].sort(), ['audio', 'items', 'meta', 'timings']);
+  assert.equal(info.version, 2);
+  assert.deepEqual([...info.stores.keys()].sort(), ['audio', 'covers', 'items', 'meta', 'timings']);
   assert.equal(info.stores.get('items').keyPath, 'id');
+});
+
+test('upgrading a version 1 database adds covers and keeps every record', async () => {
+  const e = env();
+  // A version 1 database as the previous app version made it.
+  await new Promise((resolve, reject) => {
+    const req = e.indexedDB.open('anagnostes', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore('items', { keyPath: 'id' });
+      for (const n of ['timings', 'audio', 'meta']) db.createObjectStore(n);
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(['items', 'audio', 'meta'], 'readwrite');
+      tx.objectStore('items').put(item('a'));
+      tx.objectStore('audio').put(new Blob(['x']), ['a', 1]);
+      tx.objectStore('meta').put('kept', 'k');
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+  const store = await openStore('anagnostes', e);
+  const info = e.indexedDB.dbs.get('anagnostes');
+  assert.equal(info.version, 2);
+  assert.ok(info.stores.has('covers'));
+  assert.equal((await store.getItem('a')).id, 'a');
+  assert.equal(await store.hasAudio('a', 1), true);
+  assert.equal(await store.getMeta('k'), 'kept');
+  assert.equal(await store.getCover('a'), undefined);
+  await store.putCover('a', new Blob(['jpeg']));
+  assert.equal(await (await store.getCover('a')).text(), 'jpeg');
+});
+
+test('covers: put, get, has, delete; kept by deleteMedia, removed by deleteItem', async () => {
+  const store = await openStore('t', env());
+  await store.putItem(item('a'));
+  await store.putItem(item('b'));
+  assert.equal(await store.hasCover('a'), false);
+  await store.putCover('a', new Blob(['cover-a']));
+  await store.putCover('b', new Blob(['cover-b']));
+  assert.equal(await store.hasCover('a'), true);
+  assert.equal(await (await store.getCover('a')).text(), 'cover-a');
+  await store.putAudio('a', 1, new Blob(['x']));
+  await store.deleteMedia('a');
+  assert.equal(await store.hasAudio('a', 1), false);
+  assert.equal(await (await store.getCover('a')).text(), 'cover-a', 'a cleaned item keeps its cover');
+  await store.deleteItem('a');
+  assert.equal(await store.getCover('a'), undefined);
+  assert.equal(await store.hasCover('b'), true, 'other items untouched');
+  await store.deleteCover('b');
+  assert.equal(await store.hasCover('b'), false);
 });
 
 test('items: put, get, list; records are copies; put replaces', async () => {
@@ -512,17 +568,35 @@ test('an UnknownError request failure (iOS "connection lost") is retried once on
 });
 
 test('a newer version in another tab is not blocked: the store closes on versionchange', async () => {
-  const e = env();
+  let outdated = 0;
+  const e = env({ onOutdated: () => outdated++ });
   const store = await openStore('t', e);
   await store.putItem(item('a'));
-  const req = e.indexedDB.open('t', 2);
+  const req = e.indexedDB.open('t', 3);
   await new Promise((resolve, reject) => {
     req.onsuccess = resolve;
     req.onerror = () => reject(req.error);
   });
   assert.equal(e.indexedDB.blockedCount, 0);
-  // This (old) code cannot open a newer database: it fails instead of hanging.
+  // This (old) code cannot open a newer database: it fails instead of hanging, and says once
+  // that the page needs a reload.
   await assert.rejects(store.getItem('a'), { name: 'VersionError' });
+  await assert.rejects(store.getItem('a'), { name: 'VersionError' });
+  assert.equal(outdated, 1);
+});
+
+test('opening a database a newer app version made reports onOutdated', async () => {
+  const e = env();
+  await new Promise((resolve) => {
+    const req = e.indexedDB.open('t', 9);
+    req.onsuccess = () => {
+      req.result.close();
+      resolve();
+    };
+  });
+  let outdated = 0;
+  await assert.rejects(openStore('t', { ...e, onOutdated: () => outdated++ }), { name: 'VersionError' });
+  assert.equal(outdated, 1);
 });
 
 test('a lost or closed connection is reopened transparently', async () => {

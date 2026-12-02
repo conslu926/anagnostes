@@ -92,6 +92,18 @@ export class LocalFolderSource {
     return res.blob();
   }
 
+  /**
+   * The item's cover image (`manifest.cover`, a file in the item folder), or null when the
+   * manifest names none.
+   * @returns {Promise<Blob|null>}
+   */
+  async getCover(id) {
+    const m = await this._manifest(id);
+    if (!m.cover) return null;
+    const res = await this._get(this._url(id, m.cover));
+    return res.blob();
+  }
+
   // Progress for a local Library lives on this device only (there is no PC copy to share).
   /** @returns {Promise<{file: import('./formats.js').ProgressFile, etag: string|null}>} */
   async readProgress() {
@@ -572,6 +584,17 @@ export class DriveSource {
     const p = (await this._manifest(id)).parts[part - 1];
     if (!p) throw new SourceError(`${id}: no part ${part}`);
     return this._download(id, p.audio, 'blob');
+  }
+
+  /**
+   * The item's cover image (the file `manifest.cover` names in the item folder), or null when
+   * the manifest names none.
+   * @returns {Promise<Blob|null>}
+   */
+  async getCover(id) {
+    const m = await this._manifest(id);
+    if (!m.cover) return null;
+    return this._download(id, m.cover, 'blob');
   }
 
   // ---- progress (§2.4: one file per device) -------------------------------------------------

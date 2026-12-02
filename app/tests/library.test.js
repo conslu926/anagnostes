@@ -7,13 +7,17 @@ import {
   progressLabel,
   itemState,
   downloadState,
-  coverGlyph,
   buildShelves,
   inboxRows,
+  chapterAt,
+  timeLeftLabel,
+  continueCard,
   createLibrary,
 } from '../js/ui/library.js';
 import { parseManifest } from '../js/formats.js';
+import { TONES } from '../js/tone.js';
 import { rawManifest } from './helpers.js';
+import { FakeDocument } from './fakedom.js';
 
 test('stripTags removes Inbox tag prefixes only', () => {
   assert.equal(stripTags('[fr] Le Phare.epub'), 'Le Phare.epub');
@@ -21,6 +25,10 @@ test('stripTags removes Inbox tag prefixes only', () => {
   assert.equal(stripTags('Notes [draft].txt'), 'Notes [draft].txt');
   assert.equal(stripTags('Plain.pdf'), 'Plain.pdf');
   assert.equal(stripTags('[fr]'), '[fr]', 'never empty');
+  // Like the worker: stop at the first tag it does not know.
+  assert.equal(stripTags('[draft] Notes.txt'), '[draft] Notes.txt');
+  assert.equal(stripTags('[fr][draft] Notes.txt'), '[draft] Notes.txt');
+  assert.equal(stripTags('[EN][Simple] Notes.txt'), 'Notes.txt');
 });
 
 test('formatDuration', () => {
@@ -72,16 +80,6 @@ test('itemState and downloadState', () => {
   assert.deepEqual(downloadState({ complete: false }, { playable: false }), { download: 'waiting', downloadLabel: 'Waiting to download' });
   assert.equal(downloadState({ complete: false }, { playable: false, finished: true }).download, 'removed');
   assert.equal(downloadState({ complete: true }, { downloading: true }).download, 'complete');
-});
-
-test('coverGlyph skips quotes, emoji and punctuation', () => {
-  assert.equal(coverGlyph('The Ferry'), 'T');
-  assert.equal(coverGlyph('“Quoted” title'), 'Q');
-  assert.equal(coverGlyph('📚 Émile'), 'É');
-  assert.equal(coverGlyph('« œuvres »'), 'Œ');
-  assert.equal(coverGlyph('1984'), '1');
-  assert.equal(coverGlyph('— … —'), '¶');
-  assert.equal(coverGlyph(''), '¶');
 });
 
 function stored(id, { type = 'book', addedAt = '2026-12-01T00:00:00Z', complete = true, title = id, ...m } = {}) {
@@ -148,81 +146,6 @@ test('inboxRows: newest first, tags stripped', () => {
 
 // ---------------------------------------------------------------- minimal DOM for createLibrary
 
-class Node_ {
-  constructor(doc, tag) {
-    this.ownerDocument = doc;
-    this.tagName = tag.toUpperCase();
-    this.children = [];
-    this.parent = null;
-    this.className = '';
-    this.dataset = {};
-    this.style = {};
-    this.attrs = {};
-    this._text = '';
-    this.listeners = {};
-  }
-  append(...nodes) {
-    for (const n of nodes) {
-      n.parent?.children.splice(n.parent.children.indexOf(n), 1);
-      n.parent = this;
-      this.children.push(n);
-    }
-  }
-  replaceChildren(...nodes) {
-    for (const c of this.children) c.parent = null;
-    this.children = [];
-    this.append(...nodes);
-  }
-  remove() {
-    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
-    this.parent = null;
-  }
-  set textContent(t) {
-    this._text = String(t);
-    this.children = [];
-  }
-  get textContent() {
-    return this._text + this.children.map((c) => c.textContent).join(' ');
-  }
-  setAttribute(k, v) {
-    this.attrs[k] = String(v);
-  }
-  addEventListener(t, f) {
-    (this.listeners[t] ??= new Set()).add(f);
-  }
-  removeEventListener(t, f) {
-    this.listeners[t]?.delete(f);
-  }
-  contains(n) {
-    for (let p = n; p; p = p.parent) if (p === this) return true;
-    return false;
-  }
-  closest(sel) {
-    const [tag, cls] = sel.split('.');
-    for (let p = this; p; p = p.parent) if (p.tagName === tag.toUpperCase() && p.className.split(' ').includes(cls)) return p;
-    return null;
-  }
-  /** Dispatch a click on this node, bubbling. */
-  click() {
-    for (let p = this; p; p = p.parent) for (const f of p.listeners.click ?? []) f({ target: this });
-  }
-  all(cls) {
-    const out = [];
-    const walk = (n) => {
-      if (n.className.split(' ').includes(cls)) out.push(n);
-      n.children.forEach(walk);
-    };
-    walk(this);
-    return out;
-  }
-}
-
-class FakeDocument {
-  createElement(tag) {
-    return new Node_(this, tag);
-  }
-}
-
 function fakeStore(items, audio = new Set()) {
   return {
     listItems: async () => items,
@@ -245,10 +168,14 @@ test('createLibrary renders shelves, hides empty ones, and opens items', async (
   });
   await lib.refresh();
   const headings = root.all('lib-heading').map((h) => h.textContent);
-  assert.deepEqual(headings, ['Waiting for PC', 'Books', 'Articles']);
+  assert.deepEqual(headings, ['Books', 'Articles', 'Waiting for PC']);
   assert.equal(root.all('lib-inbox-name')[0].textContent, 'Queued.epub');
-  const cards = root.all('lib-card');
+  assert.match(root.all('lib-inbox-when')[0].textContent, /^Waiting for PC · just now$/);
+  const shelfCards = () => root.all('lib-card').filter((c) => !c.classList.contains('lib-continue-open'));
+  const cards = shelfCards();
   assert.equal(cards.length, 2);
+  assert.ok(cards[0].classList.contains('lib-book'));
+  assert.ok(cards[1].classList.contains('lib-article'));
   assert.equal(cards[0].dataset.id, 'b1');
   assert.equal(cards[0].type, 'button');
   assert.match(cards[0].textContent, /The Ferry/);
@@ -256,12 +183,15 @@ test('createLibrary renders shelves, hides empty ones, and opens items', async (
   assert.equal(root.all('lib-bar-fill')[0].style.width, '20%');
   assert.match(cards[1].textContent, /FR/);
   assert.match(cards[1].textContent, /Waiting to download/);
-  root.all('lib-title')[1].click(); // a click anywhere on the card opens it
+  cards[1].all('lib-title')[0].click(); // a click anywhere on the card opens it
   assert.deepEqual(opened, ['a1']);
+  // Covers: no image stored, so the Endpaper (book 2:3, article 4:3).
+  assert.equal(cards[0].all('cover--book').length, 1);
+  assert.equal(cards[1].all('cover--article').length, 1);
 
   items.splice(1, 1); // the article disappears: its shelf goes too
   await lib.refresh();
-  assert.deepEqual(root.all('lib-heading').map((h) => h.textContent), ['Waiting for PC', 'Books']);
+  assert.deepEqual(root.all('lib-heading').map((h) => h.textContent), ['Books', 'Waiting for PC']);
 
   lib.destroy();
   assert.equal(root.children.length, 0);
@@ -339,5 +269,120 @@ test('createLibrary: a store error keeps the last render and does not throw', as
     lib.destroy();
   } finally {
     console.warn = warn;
+  }
+});
+
+test('chapterAt and timeLeftLabel', () => {
+  const m = M(); // toc: Part I + Chapter 1 at 1/0, Section at 1/5, Chapter 2 at 2/0
+  assert.equal(chapterAt(m, entry({ part: 1, sentence: 0 })), 'Chapter 1', 'the deepest entry that starts there');
+  assert.equal(chapterAt(m, entry({ part: 1, sentence: 7 })), 'Section');
+  assert.equal(chapterAt(m, entry({ part: 2, sentence: 3 })), 'Chapter 2');
+  assert.equal(chapterAt(M({ toc: [] }), entry({ part: 2, sentence: 0 })), 'Two', 'no TOC: the part title');
+  const hour = M({ totalDuration: 3600, toc: [], parts: [{ index: 1, title: 'One', audio: 'a.mp3', timing: 'a.json', duration: 3600 }] });
+  assert.equal(timeLeftLabel(hour, entry({ offset: 1800 })), '30 min left');
+  assert.equal(timeLeftLabel(hour, entry({ offset: 1800, speed: 1.5 })), '20 min left', 'at the saved speed');
+});
+
+test('continueCard: the started, unfinished item with the newest progress', () => {
+  const items = [
+    stored('older', { title: 'Older' }),
+    stored('newer', { title: 'Newer', type: 'article', color: '#1f3a2e', cover: 'cover.jpg' }),
+    stored('done', {}),
+    stored('fresh', {}),
+  ];
+  const progress = {
+    version: 1,
+    items: {
+      older: entry({ updated: '2026-12-01T08:00:00Z' }),
+      newer: entry({ part: 1, sentence: 6, offset: 60, updated: '2026-12-01T09:00:00Z' }),
+      done: entry({ finishedAt: '2026-12-01T10:00:00Z', updated: '2026-12-01T10:00:00Z' }),
+      fresh: entry({ offset: 0, updated: '2026-12-01T11:00:00Z' }),
+    },
+  };
+  const c = continueCard(items, progress);
+  assert.equal(c.id, 'newer');
+  assert.equal(c.type, 'article');
+  assert.equal(c.tone, '#1f3a2e');
+  assert.equal(c.cover, 'cover.jpg');
+  assert.equal(c.chapter, 'Section');
+  assert.equal(c.status, '40%');
+  assert.equal(c.left, '2 min left'); // 90 s
+  assert.equal(continueCard(items, { version: 1, items: { done: progress.items.done } }), null);
+  assert.equal(continueCard([], progress), null);
+  assert.ok(TONES.includes(continueCard(items, { version: 1, items: { older: progress.items.older } }).tone));
+});
+
+test('createLibrary: Continue card opens, its play button opens and plays', async () => {
+  const doc = new FakeDocument();
+  const root = doc.createElement('div');
+  const opened = [];
+  const lib = createLibrary(root, {
+    store: fakeStore([stored('b1', { title: 'The Ferry' })]),
+    progress: fakeProgress({ version: 1, items: { b1: entry() } }),
+    onOpen: (id, opts) => opened.push([id, opts ?? null]),
+  });
+  await lib.refresh();
+  const card = root.all('lib-continue-card')[0];
+  assert.ok(card, 'continue card shown');
+  assert.ok(TONES.includes(card.style['--tone']));
+  assert.match(card.textContent, /The Ferry/);
+  assert.match(card.textContent, /Chapter 1/);
+  assert.match(card.textContent, /20%/);
+  assert.match(card.textContent, /2 min left/);
+  root.all('lib-continue-open')[0].all('lib-title')[0].click();
+  const play = root.all('lib-play')[0];
+  assert.equal(play.tagName, 'BUTTON');
+  assert.equal(play.attrs['aria-label'], 'Play The Ferry');
+  play.click();
+  assert.deepEqual(opened, [
+    ['b1', null],
+    ['b1', { play: true }],
+  ]);
+  lib.destroy();
+});
+
+test('createLibrary: stored covers become images, read once, released on destroy', async () => {
+  const doc = new FakeDocument();
+  const root = doc.createElement('div');
+  const items = [stored('b1', { title: 'The Ferry', cover: 'cover.jpg' }), stored('b2', { title: 'No Cover' })];
+  const reads = [];
+  const covers = new Map();
+  const store = {
+    ...fakeStore(items),
+    getCover: async (id) => {
+      reads.push(id);
+      return covers.get(id);
+    },
+  };
+  const made = [];
+  const revoked = [];
+  const URL0 = globalThis.URL;
+  globalThis.URL = class extends URL0 {
+    static createObjectURL(b) {
+      made.push(b);
+      return `blob:${made.length}`;
+    }
+    static revokeObjectURL(u) {
+      revoked.push(u);
+    }
+  };
+  try {
+    const lib = createLibrary(root, { store, progress: fakeProgress({ version: 1, items: {} }), onOpen: () => {} });
+    await lib.refresh();
+    assert.deepEqual(reads, ['b1'], 'only items whose manifest names a cover');
+    assert.equal(root.all('cover-img').length, 0, 'not stored yet: Endpaper');
+    covers.set('b1', new Blob(['jpeg']));
+    await lib.refresh();
+    const img = root.all('cover-img');
+    assert.equal(img.length, 1);
+    assert.equal(img[0].alt, '');
+    await lib.refresh();
+    assert.deepEqual(reads, ['b1', 'b1'], 'kept once read');
+    assert.equal(root.all('cover-img')[0], img[0], 'same element: no reload');
+    assert.equal(made.length, 1);
+    lib.destroy();
+    assert.deepEqual(revoked, ['blob:1']);
+  } finally {
+    globalThis.URL = URL0;
   }
 });

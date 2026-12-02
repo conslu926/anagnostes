@@ -253,3 +253,121 @@ test('a part that cannot be stored is still handed to the player', async () => {
   assert.ok(got.blob);
   assert.equal(got.storeError.name, 'QuotaExceededError');
 });
+
+// ---------------------------------------------------------------- covers
+
+class CoverStore extends MemoryStore {
+  constructor() {
+    super();
+    this.covers = new Map();
+  }
+  async getCover(id) {
+    return this.covers.get(id);
+  }
+  async hasCover(id) {
+    return this.covers.has(id);
+  }
+  async putCover(id, blob) {
+    this.covers.set(id, blob);
+  }
+  async deleteCover(id) {
+    this.covers.delete(id);
+  }
+}
+
+class CoverSource extends FakeSource {
+  constructor() {
+    super();
+    this.manifests['book-12345678'] = rawManifest({ cover: 'cover.jpg', color: '#1f3a2e' });
+    this.coverError = null;
+  }
+  async getCover(id) {
+    this.calls.push(`cover ${id}`);
+    if (this.coverError) throw this.coverError;
+    const m = this.manifests[id];
+    return m.cover ? `image:${m.cover}` : null;
+  }
+}
+
+const quiet = async (fn) => {
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.warn = warn;
+  }
+};
+
+test('the cover is fetched right after its manifest, before any media', async () => {
+  const src = new CoverSource();
+  const store = new CoverStore();
+  const changes = [];
+  await syncLibrary(src, store, { onChange: (id) => changes.push([id, store.covers.has(id)]) });
+  assert.deepEqual(src.calls, ['manifest book-12345678', 'cover book-12345678', 'timing 1', 'timing 2', 'audio 1', 'audio 2']);
+  assert.equal(store.covers.get('book-12345678'), 'image:cover.jpg');
+  assert.deepEqual(changes.slice(0, 2), [['book-12345678', false], ['book-12345678', true]], 'shelf refreshed for the manifest, then the cover');
+});
+
+test('the cover is fetched again with every changed manifest; removed when it goes', async () => {
+  const src = new CoverSource();
+  const store = new CoverStore();
+  await syncLibrary(src, store);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [], 'unchanged manifest: cover not fetched again');
+  // Reconversion: same cover name (the worker always writes cover.jpg), new image.
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'v2' }];
+  src.manifests['book-12345678'] = rawManifest({ title: 'Renamed', cover: 'cover.jpg' });
+  src.getCover = async function (id) {
+    this.calls.push(`cover ${id}`);
+    return 'image:cover.jpg-v2';
+  };
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, ['manifest book-12345678', 'cover book-12345678']);
+  assert.equal(store.covers.get('book-12345678'), 'image:cover.jpg-v2', 'stored blob replaced');
+  delete src.getCover;
+  // Renamed cover: fetched.
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'v3' }];
+  src.manifests['book-12345678'] = rawManifest({ cover: 'cover.png' });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, ['manifest book-12345678', 'cover book-12345678']);
+  assert.equal(store.covers.get('book-12345678'), 'image:cover.png');
+  // No cover any more: the stored one goes.
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'v4' }];
+  src.manifests['book-12345678'] = rawManifest();
+  await syncLibrary(src, store);
+  assert.equal(store.covers.has('book-12345678'), false);
+});
+
+test('a failing cover never fails the item, and is tried again on the next sync', async () => {
+  const src = new CoverSource();
+  const store = new CoverStore();
+  src.coverError = Object.assign(new Error('offline'), { status: undefined });
+  const r = await quiet(() => syncLibrary(src, store));
+  assert.deepEqual(r.failed, []);
+  assert.equal((await store.getItem('book-12345678')).complete, true, 'media still downloaded');
+  assert.equal(store.covers.has('book-12345678'), false);
+  src.coverError = null;
+  src.calls = [];
+  const changes = [];
+  await syncLibrary(src, store, { onChange: (id) => changes.push(id) });
+  assert.deepEqual(src.calls, ['cover book-12345678'], 'manifest unchanged: only the cover');
+  assert.deepEqual(changes, ['book-12345678']);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [], 'stored now: nothing fetched');
+});
+
+test('a cover the source does not have (404) is not asked for again for that manifest', async () => {
+  const src = new CoverSource();
+  src.list = [{ id: 'book-12345678', manifestUpdated: 'missing-cover' }];
+  const store = new CoverStore();
+  src.coverError = Object.assign(new Error('not found'), { status: 404 });
+  await quiet(() => syncLibrary(src, store));
+  src.calls = [];
+  await quiet(() => syncLibrary(src, store));
+  assert.deepEqual(src.calls, []);
+});

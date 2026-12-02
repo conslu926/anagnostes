@@ -1,5 +1,7 @@
-/* Reader view (ui/reader.js). Uses only the shared design tokens (ARCHITECTURE §4.6).
-   The element the reader is mounted in must have a bounded height; the text scrolls inside. */
+/* Reader view (ui/reader.js, docs/design.md "Player"). Uses only the shared design tokens
+   (ARCHITECTURE §4.6). The element the reader is mounted in must have a bounded height; the
+   text scrolls inside. Text that is not being read is muted; the current sentence is --fg on
+   the item's tone band. */
 
 .reader {
   position: relative;
@@ -7,8 +9,8 @@
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg);
-  color: var(--fg);
+  background: transparent; /* the player's tone gradient shows through */
+  color: var(--muted);
 }
 
 .reader__scroll {
@@ -19,7 +21,7 @@
   -webkit-overflow-scrolling: touch;
   /* Room on the sides (and for landscape notches); generous room at the end so the last
      sentences can still reach the reading line. */
-  padding: calc(var(--space) * 3) max(calc(var(--space) * 2.5), env(safe-area-inset-right, 0px))
+  padding: calc(var(--space) * 2) max(calc(var(--space) * 2.5), env(safe-area-inset-right, 0px))
     calc(40vh + var(--safe-bottom, 0px)) max(calc(var(--space) * 2.5), env(safe-area-inset-left, 0px));
 }
 
@@ -27,15 +29,15 @@
   outline: none;
 }
 .reader__scroll:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: -2px;
 }
 
 .reader__text {
-  max-width: 38em;
+  max-width: 68ch;
   margin: 0 auto;
   font-family: var(--font-text);
-  font-size: 1.1875rem; /* 19px */
+  font-size: 18px;
   line-height: 1.62;
   text-align: left;
   hyphens: auto;
@@ -45,9 +47,10 @@
   text-rendering: optimizeLegibility;
 }
 
-@media (min-width: 30em) {
+@media (min-width: 768px) {
   .reader__text {
-    font-size: 1.25rem; /* 20px */
+    font-size: 20px;
+    line-height: 1.6;
   }
 }
 
@@ -56,15 +59,15 @@
    clips painting to the paragraph, so the box is widened (and the text pulled back) by the
    highlight's side padding. */
 .reader__p {
-  margin: 0 -0.25em 0.9em;
-  padding: 0 0.25em;
+  margin: 0 -4px 0.9em;
+  padding: 0 4px;
   content-visibility: auto;
   contain-intrinsic-size: auto 6em;
 }
 
 .reader__h {
   font-family: var(--font-text);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.3;
   hyphens: manual;
   -webkit-hyphens: manual;
@@ -75,19 +78,19 @@
   margin-top: 0.4em;
 }
 h2.reader__h {
-  font-size: 1.45em;
+  font-size: 23px;
 }
 h3.reader__h {
-  font-size: 1.22em;
+  font-size: 1.12em;
 }
 h4.reader__h {
-  font-size: 1.05em;
+  font-size: 1em;
 }
 
 .reader__note {
   margin: -0.4em 0 1em;
   padding-left: 0.9em;
-  border-left: 2px solid var(--border);
+  border-left: 1px solid var(--border);
   color: var(--footnote);
   font-size: 0.82em;
   line-height: 1.5;
@@ -98,17 +101,17 @@ h4.reader__h {
 .reader__s {
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  border-radius: 0.3em;
-  transition: background-color 0.18s ease;
+  border-radius: 5px;
+  transition: background-color 0.25s var(--ease), color 0.25s var(--ease);
 }
 
-/* Padding gives the highlight some air; the equal negative margin keeps every line where it
-   was, so moving the highlight never reflows the text. */
+/* Padding gives the band some air; the equal negative margin keeps every line where it was,
+   so moving the highlight never reflows the text. */
 .reader__s.is-current {
   background: var(--highlight);
   color: var(--highlight-fg);
-  padding: 0.06em 0.18em;
-  margin: 0 -0.18em;
+  padding: 1px 3px;
+  margin: 0 -3px;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
@@ -123,15 +126,17 @@ h4.reader__h {
   gap: var(--space);
   min-height: var(--tap);
   padding: 0 calc(var(--space) * 2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: calc(var(--tap) / 2);
-  background: var(--surface);
+  background: var(--frost);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
   color: var(--fg);
   font-family: var(--font-ui);
-  font-size: 0.9375rem;
+  font-size: 15px;
   font-weight: 600;
   white-space: nowrap;
-  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+  box-shadow: inset 0 0 0 1px var(--hairline), var(--shadow);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   z-index: 1;
@@ -140,14 +145,14 @@ h4.reader__h {
   display: none;
 }
 .reader__back svg {
-  color: var(--accent);
+  color: var(--fg);
   flex: none;
 }
 .reader__back.is-up svg {
   transform: rotate(180deg);
 }
 .reader__back:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: 2px;
 }
 

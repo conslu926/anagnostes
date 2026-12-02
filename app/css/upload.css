@@ -1,10 +1,9 @@
-/* "Add" sheet (js/ui/upload.js). Tokens from css/app.css only; deliberately plain until the
-   app-wide redesign. */
+/* "Add" sheet (js/ui/upload.js), docs/design.md. Tokens from css/app.css only. */
 
 .upload-form {
   display: flex;
   flex-direction: column;
-  gap: calc(var(--space) * 2);
+  gap: calc(var(--space) * 2.5);
 }
 
 .upload-source {
@@ -20,7 +19,7 @@
 
 /* The file input is visually hidden inside its label; show focus on the label instead. */
 .upload-choose:focus-within {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: 2px;
 }
 
@@ -32,7 +31,7 @@
 .upload-hint,
 .upload-label {
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 13px;
 }
 
 .upload-label {
@@ -45,12 +44,17 @@
   padding: 0 calc(var(--space) * 1.5);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
   color: var(--fg);
+  font-size: 16px; /* 16 px or more: iOS does not zoom into the field */
+}
+
+.upload-url::placeholder {
+  color: var(--muted);
 }
 
 .upload-url:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: 0;
 }
 
@@ -65,7 +69,7 @@
   padding: 0;
   margin-bottom: var(--space);
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 13px;
 }
 
 /* Segmented choice: real radio inputs, visually replaced by their labels. */
@@ -94,22 +98,22 @@
   justify-content: center;
   min-width: var(--tap);
   min-height: var(--tap);
-  padding: 0 calc(var(--space) * 1.5);
-  border: 1px solid var(--border);
+  padding: 0 calc(var(--space) * 1.75);
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--fg);
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.2s var(--ease), color 0.2s var(--ease);
 }
 
 .upload-seg-input:checked + .upload-seg-label {
-  border-color: var(--accent);
   background: var(--accent);
   color: var(--accent-fg);
 }
 
 .upload-seg-input:focus-visible + .upload-seg-label {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: 2px;
 }
 
@@ -130,13 +134,20 @@
 }
 
 .upload-error {
-  color: var(--accent);
+  padding: var(--space) calc(var(--space) * 1.5);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--fg);
   font-weight: 500;
+}
+
+.upload-error:empty {
+  display: none;
 }
 
 .upload-progress {
   width: 100%;
-  height: 6px;
+  height: 4px;
   accent-color: var(--accent);
 }
 
@@ -145,6 +156,6 @@
 }
 
 .upload-submit:disabled {
-  opacity: 0.6;
+  opacity: 0.5;
   cursor: default;
 }

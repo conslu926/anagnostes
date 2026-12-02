@@ -6,12 +6,12 @@
   <title>Anagnostes</title>
   <meta name="description" content="Listen to your books and articles, read along.">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5efe3" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#1b1816" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f3f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c0c0e" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <!-- "default": iOS draws an opaque status bar with dark-on-light text, so the page starts
-       below it and --safe-top is 0 there (black-translucent would give white text on paper). -->
+  <!-- "default": iOS draws an opaque status bar in the theme colour, so the page starts below
+       it and --safe-top is 0 there. -->
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Anagnostes">
   <meta name="format-detection" content="telephone=no">
@@ -19,6 +19,8 @@
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="icon" href="icons/favicon-32.png" type="image/png" sizes="32x32">
   <link rel="apple-touch-icon" href="icons/icon-180.png" sizes="180x180">
+  <link rel="preload" href="fonts/literata-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/instrument-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/app.css">
   <link rel="stylesheet" href="css/library.css">
   <link rel="stylesheet" href="css/reader.css">
@@ -60,16 +62,18 @@
           <path d="M15 5l-7 7 7 7"/>
         </svg>
       </button>
+      <!-- The item's cover (filled by main.js); the title next to it is the text alternative. -->
+      <div id="player-cover" class="player-cover" aria-hidden="true"></div>
       <div class="player-heading">
         <h1 id="player-title" class="player-title"></h1>
         <p id="player-author" class="player-author"></p>
       </div>
       <button id="btn-toc" class="icon-btn" type="button" aria-label="Contents" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
-          <path d="M8 6h12M8 12h12M8 18h12"/>
-          <circle cx="4" cy="6" r="1" class="fill"/>
-          <circle cx="4" cy="12" r="1" class="fill"/>
-          <circle cx="4" cy="18" r="1" class="fill"/>
+          <path d="M9 6.5h11M9 12h11M9 17.5h11"/>
+          <circle cx="4.5" cy="6.5" r="1.1" class="fill"/>
+          <circle cx="4.5" cy="12" r="1.1" class="fill"/>
+          <circle cx="4.5" cy="17.5" r="1.1" class="fill"/>
         </svg>
       </button>
     </header>

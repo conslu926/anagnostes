@@ -382,7 +382,7 @@ export function mergeProgress(local, remote) -> ProgressFile   // per item, newe
 - Events out: `position(part, offset, sentence)`, `partchange`, `ended`, `error`. The UI never touches the audio elements directly.
 
 ### 4.3 Storage (`store.js`)
-IndexedDB `anagnostes` with stores `items` (manifest + local state), `timings`, `audio` (Blob per part), `meta`. Calls `navigator.storage.persist()` on first sync. Cleanup: delete audio/timings for items whose `finishedAt` is more than 7 days old; keep the manifest so the item still shows and re-downloads on open.
+IndexedDB `anagnostes` (version 2) with stores `items` (manifest + local state), `timings`, `audio` (Blob per part), `covers` (Blob per item, added in v2; the upgrade only creates missing stores, so v1 data stays), `meta`. Calls `navigator.storage.persist()` on first sync. Cleanup: delete audio/timings for items whose `finishedAt` is more than 7 days old; keep the manifest so the item still shows and re-downloads on open.
 
 ### 4.4 Library sources (`source.js`)
 ```js
@@ -391,6 +391,7 @@ interface LibrarySource {
   getManifest(id) -> Manifest
   getTiming(id, part) -> Timing
   getAudio(id, part) -> Blob
+  getCover(id) -> Blob | null                     // null when the manifest names no cover
   readProgress() -> { file: ProgressFile, etag }  // merged over every device's file; etag unused by DriveSource
   writeProgress(ProgressFile, etag?)                // DriveSource: overwrite this device's own file
   listInbox() -> [{ name, created }]               // "Waiting for PC"
@@ -429,15 +430,16 @@ store.listItems() -> StoredItem[]        store.getItem(id) -> StoredItem | undef
 store.putItem(item)                      // replaces the record
 store.getTiming(id, part) / putTiming(id, part, timing)   // timing = parseTiming output (structured-clonable)
 store.getAudio(id, part) -> Blob | undefined;  putAudio(id, part, blob);  hasAudio(id, part) -> bool
-store.deleteMedia(id)                    // timings + audio; item stays, complete = false
-store.deleteItem(id)
+store.getCover(id) -> Blob | undefined;  putCover(id, blob);  hasCover(id) -> bool;  deleteCover(id)
+store.deleteMedia(id)                    // timings + audio; item and cover stay, complete = false
+store.deleteItem(id)                     // everything, cover included
 store.getMeta(key) / setMeta(key, value)
 store.estimate() -> { usage, quota } | null;  store.persist() -> bool   // navigator.storage
 ```
 
 **UI modules.** Each `ui/*.js` exports one `create*` function that builds its own DOM inside the element it is given, subscribes to player events, and returns an object with at least `destroy()` (removes listeners and DOM). No module touches another module's DOM, the `<audio>` elements, or global state; `main.js` wires them.
 ```js
-createLibrary(root, { store, progress /* LocalProgress */, onOpen(id), getInbox() /* -> Promise<{name, created}[]> */, isDownloading(id) }) -> { refresh(), destroy() }
+createLibrary(root, { store, progress /* LocalProgress */, onOpen(id, opts? /* {play: true} from the Continue card */), getInbox() /* -> Promise<{name, created}[]> */, isDownloading(id) }) -> { refresh(), destroy() }
 createReader(root, { manifest, timeline, player }) -> { destroy() }        // timings are already in the timeline
 createToc(button, host, { manifest, timeline, player }) -> { open(), close(), destroy() }
 createControls(root, host, { manifest, timeline, player }) -> { destroy() } // transport, progress bar, speed sheet, sleep timer
@@ -445,10 +447,10 @@ createControls(root, host, { manifest, timeline, player }) -> { destroy() } // t
 `host` is the shared overlay container for slide-up sheets (TOC panel, speed sheet, sleep sheet); one sheet open at a time, closed by a backdrop tap, Escape, or a swipe down. Built by `openSheet` in `ui/controls.js` with the classes `.sheet-backdrop .sheet .sheet-handle .sheet-header .sheet-title .sheet-body`, `.is-open`, and `body.sheet-open` (styled in `css/app.css`). Sheet openers carry `aria-haspopup` and `aria-expanded`.
 
 **Page skeleton (`index.html`)**, ids that `main.js` uses:
-`#view-library` (contains `#library`), `#view-player` (contains `#btn-back`, `#player-title`, `#player-author`, `#btn-toc`, `#reader`, `#controls`), `#sheet-host`, `#toast`. Views are switched with the `hidden` attribute. Routes: `#/` library, `#/item/<id>` player.
+`#view-library` (contains `#library`), `#view-player` (contains `#btn-back`, `#player-cover`, `#player-title`, `#player-author`, `#btn-toc`, `#reader`, `#controls`), `#sheet-host`, `#toast`. Views are switched with the `hidden` attribute. Routes: `#/` library, `#/item/<id>` player.
 
 **CSS.** `css/app.css` (shell) defines the design tokens below, base typography, the page layout and the light/dark themes; every UI module has its own stylesheet `css/<module>.css` that uses only these tokens:
-`--bg --surface --surface-2 --fg --muted --border --accent --accent-fg --highlight --highlight-fg --footnote --font-text --font-ui --radius --space --tap --safe-top --safe-bottom`.
+`--bg --surface --surface-2 --fg --muted --border --accent --accent-fg --highlight --highlight-fg --footnote --font-text --font-ui --radius --space --tap --safe-top --safe-bottom`, plus (Nocturne, Step 5) `--tone` (the item's muted colour, set by `main.js` on `#view-player` and on `.tone-scope` elements; `--highlight` is re-declared there so the band follows it), `--frost` and `--hairline`. The visual rules are in `docs/design.md`. `tone.js` `itemTone(manifest)` gives the tone (`manifest.color`, else a palette tone by id hash); `ui/cover.js` `renderCover`/`disposeCover` shows the stored cover or the Endpaper fallback and owns the object URLs.
 Themes: `prefers-color-scheme`, overridden by `data-theme="light|dark"` on `<html>`. `--space` = 8px base unit; `--tap` = 44px minimum touch target; `--safe-*` = `env(safe-area-inset-*)`.
 
 **Accessibility and phone rules.** Real `<button>`s with labels; visible focus; works one-handed at 375 px wide; no hover-only affordances; respect `prefers-reduced-motion`.

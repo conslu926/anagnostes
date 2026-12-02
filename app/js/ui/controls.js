@@ -317,14 +317,14 @@ export const ICONS = {
   back: svg(
     '<path d="M12 4.5a7.5 7.5 0 1 1-7.3 9.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
       '<path d="M12 1.8v5.4L8.4 4.5z" fill="currentColor"/>' +
-      `<text x="12.4" y="15.6" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" font-family="system-ui, sans-serif">${SKIP_SECONDS}</text>`,
+      `<text x="12.4" y="15.6" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" font-family="'Instrument Sans', system-ui, sans-serif">${SKIP_SECONDS}</text>`,
   ),
   fwd: svg(
     '<path d="M12 4.5a7.5 7.5 0 1 0 7.3 9.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
       '<path d="M12 1.8v5.4l3.6-2.7z" fill="currentColor"/>' +
-      `<text x="11.6" y="15.6" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" font-family="system-ui, sans-serif">${SKIP_SECONDS}</text>`,
+      `<text x="11.6" y="15.6" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" font-family="'Instrument Sans', system-ui, sans-serif">${SKIP_SECONDS}</text>`,
   ),
-  moon: svg('<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>'),
+  moon: svg('<path d="M19.5 14.6A7.6 7.6 0 0 1 9.4 4.5a7.6 7.6 0 1 0 10.1 10.1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>'),
   close: svg('<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'),
 };
 
@@ -541,7 +541,8 @@ export function createControls(root, host, { manifest, timeline, player, sleepOp
     }
   }
 
-  // -- transport
+  // -- transport (design.md): previous sentence, -15, play, +15, next sentence; below it a quiet
+  // utility row with speed (left) and the sleep timer (right).
   const btn = (cls, label, icon, fn) =>
     h(doc, 'button', { type: 'button', class: `ctl-btn ${cls}`, 'aria-label': label, html: icon, onclick: fn });
   const playBtn = btn('ctl-play', 'Play', ICONS.play, () => player.toggle());
@@ -553,7 +554,6 @@ export function createControls(root, host, { manifest, timeline, player, sleepOp
     btn('ctl-next', 'Next sentence', ICONS.next, () => player.nextSentence()),
   ]);
 
-  // -- secondary row: speed and sleep
   const speedBtn = h(doc, 'button', {
     type: 'button',
     class: 'ctl-pill ctl-speed',

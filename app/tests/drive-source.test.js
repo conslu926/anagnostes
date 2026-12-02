@@ -423,3 +423,16 @@ test('a layout lookup that finishes after clearCache is not cached', async () =>
   await p;
   assert.equal(storage.getItem('anagnostes.drive.layout'), null);
 });
+
+test('getCover: the file manifest.cover names in the item folder, null without one', async () => {
+  const { d, ids } = world();
+  const s = source(d);
+  await s.listItems();
+  assert.equal(await s.getCover('book-12345678'), null, 'no cover in the manifest');
+  d.files.get(ids.bookManifest).content = JSON.stringify(rawManifest({ cover: 'cover.jpg', color: '#1C2B4A' }));
+  d.add({ name: 'cover.jpg', parent: ids.book, content: 'JPEG' });
+  const m = await s.getManifest('book-12345678');
+  assert.equal(m.cover, 'cover.jpg');
+  assert.equal(m.color, '#1c2b4a');
+  assert.equal(await (await s.getCover('book-12345678')).text(), 'JPEG');
+});

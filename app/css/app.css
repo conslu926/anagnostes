@@ -1,27 +1,34 @@
-/* Anagnostes: app shell stylesheet (ARCHITECTURE.md §4.6).
+/* Anagnostes: app shell stylesheet (ARCHITECTURE.md §4.6, docs/design.md "Nocturne").
  *
- * Owns the design tokens, the light/dark themes, base typography, the page layout and a few
- * generic pieces that the UI modules reuse. Module stylesheets (library.css, reader.css,
- * toc.css, controls.css) style only their own DOM and use only the tokens below.
+ * Owns the fonts, the design tokens, the night/day themes, base typography, the page layout
+ * and a few generic pieces that the UI modules reuse. Module stylesheets (library.css,
+ * reader.css, toc.css, controls.css, upload.css, settings.css) style only their own DOM and
+ * use only the tokens below.
  *
  * TOKENS (contract; every theme defines all of them)
- *   --bg --surface --surface-2      page, raised panels (sheets, cards), inset/pressed fills
- *   --fg --muted --border           body text, secondary text, hairlines
- *   --accent --accent-fg            oxblood ink; text/icons placed on an --accent fill
- *   --highlight --highlight-fg      current-sentence fill and the text on it
- *   --footnote                      dimmed footnote text (still >= 4.5:1 on --bg and --surface)
- *   --font-text --font-ui           serif reading face; system sans for chrome
- *   --radius --space --tap          corner radius; 8px base unit; 44px minimum touch target
+ *   --bg --surface --surface-2      page ground, raised panels (dock, sheets), pressed/rails
+ *   --fg --muted --border           text and icons, secondary + not-yet-read text, hairlines
+ *   --accent --accent-fg            the play button, progress fill, scrubber; text on them
+ *   --tone                          the open item's muted tone (set on #view-player by main.js,
+ *                                   on the Continue card by library.js); graphite elsewhere
+ *   --highlight --highlight-fg      band behind the sentence being read (from --tone) and its text
+ *   --footnote                      footnote text (AA like --muted; set apart by size and a rule)
+ *   --backdrop                      behind sheets
+ *   --frost                         translucent --surface for the dock and sheets (88 %)
+ *   --hairline                      the 1 px edge around covers (instead of a shadow)
+ *   --font-text --font-ui           Literata (titles, reading); Instrument Sans (interface)
+ *   --radius --space --tap          12 px corners; 8 px base unit; 44 px minimum touch target
  *   --safe-top --safe-bottom        env(safe-area-inset-*) (also --safe-left, --safe-right)
  *
  * CLASSES DEFINED HERE (free for any module to use)
  *   Layout (used by index.html): .view, .app-header, .app-title, .header-actions,
- *     .player-header, .player-heading, .player-title, .player-author, .view-body,
- *     .reader-scroll (#reader), .controls-bar (#controls)
+ *     .player-header, .player-cover, .player-heading, .player-title, .player-author,
+ *     .view-body, .reader-scroll (#reader), .controls-bar (#controls)
  *   Buttons: .icon-btn (44px round icon button; inline <svg> strokes use currentColor,
  *     add class "fill" to an SVG shape that should be filled), .btn (text button),
  *     .btn-primary (accent fill), .chip (small pill toggle; [aria-pressed="true"] or
  *     .is-selected shows it as chosen)
+ *   Covers: .cover (.cover--book 2:3, .cover--article 4:3) from js/ui/cover.js
  *   Utility: .visually-hidden (screen-reader-only text)
  *   Toast: #toast / .toast; add .is-visible to show it, remove to hide. Text goes in
  *     textContent; it is a polite live region.
@@ -41,29 +48,57 @@
  *     body.sheet-open (optional, set by whoever opens a sheet) stops the page behind scrolling.
  */
 
-/* ------------------------------------------------------------------ tokens: light (default) */
+/* ---------------------------------------------------------------------------------- fonts */
+/* Bundled (SIL OFL, licences in app/fonts/), latin subset; Google Fonts' latin range. */
+@font-face {
+  font-family: "Literata";
+  src: url("../fonts/literata-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304,
+    U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("../fonts/instrument-sans-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304,
+    U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ------------------------------------------------------------------ tokens: night (default) */
 :root,
-:root[data-theme="light"] {
-  color-scheme: light;
-  --bg: #f5efe3;          /* warm paper */
-  --surface: #fbf7ef;
-  --surface-2: #ebe3d3;
-  --fg: #2a221d;          /* iron-gall ink */
-  --muted: #675a4f;
-  --border: #d6cab5;
-  --accent: #7b2d26;      /* oxblood */
-  --accent-fg: #fbf7ef;
-  --highlight: #7b2d26;   /* rubricated current sentence */
-  --highlight-fg: #fbf7ef;
-  --footnote: #6f6358;
-  --backdrop: rgba(42, 34, 29, 0.42);
-  --shadow: 0 -6px 24px rgba(42, 34, 29, 0.16);
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0c0c0e;
+  --surface: #16161a;
+  --surface-2: #1e1e23;
+  --fg: #f1f0ee;
+  --muted: #8d8c94;
+  --border: #24242a;
+  --accent: #f1f0ee;
+  --accent-fg: #0c0c0e;
+  --highlight-fg: var(--fg);
+  --footnote: #8b8a92;
+  --backdrop: rgba(0, 0, 0, 0.55);
+  --hairline: rgba(255, 255, 255, 0.06);
+  --shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+  /* How much of the item tone the highlight band and the top of the player carry. With these
+     mixes, --muted and --footnote stay at AA (4.5:1) on the top of the player for every tone
+     itemTone() returns (js/tone.js clamps colours to the muted range and checks exactly this;
+     keep its constants in step). On --bg itself both reach at least 5.1:1. */
+  --highlight-mix: 70%;
+  --tint-mix: 50%;
 }
 
 :root {
-  --font-text: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
-  --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
-    Arial, sans-serif;
+  --tone: #2a2d34; /* graphite until an item brings its own */
+  --font-text: Literata, Georgia, serif;
+  --font-ui: "Instrument Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --radius: 12px;
   --space: 8px;
   --tap: 44px;
@@ -74,41 +109,53 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-/* ------------------------------------------------------------------------- tokens: dark */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #1b1816;        /* warm lamp-black, not #000 */
-    --surface: #24201d;
-    --surface-2: #2e2925;
-    --fg: #ebe3d6;
-    --muted: #a99d8f;
-    --border: #3b3430;
-    --accent: #d9917f;    /* oxblood lifted for dark ground */
-    --accent-fg: #1b1816;
-    --highlight: #e3c27a; /* gilt */
-    --highlight-fg: #1b1816;
-    --footnote: #9a8f83;
-    --backdrop: rgba(0, 0, 0, 0.55);
-    --shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+/* ---------------------------------------------------------------------------- tokens: day */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f4f3f1;
+    --surface: #ffffff;
+    --surface-2: #e9e8e5;
+    --fg: #121214;
+    --muted: #66656c;
+    --border: #dcdbdf;
+    --accent: #121214;
+    --accent-fg: #ffffff;
+    --footnote: #66656b;
+    --backdrop: rgba(18, 18, 20, 0.35);
+    --hairline: rgba(0, 0, 0, 0.06);
+    --shadow: 0 10px 40px rgba(18, 18, 20, 0.14);
+    --highlight-mix: 18%;
+    --tint-mix: 7%;
   }
 }
 
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #1b1816;
-  --surface: #24201d;
-  --surface-2: #2e2925;
-  --fg: #ebe3d6;
-  --muted: #a99d8f;
-  --border: #3b3430;
-  --accent: #d9917f;
-  --accent-fg: #1b1816;
-  --highlight: #e3c27a;
-  --highlight-fg: #1b1816;
-  --footnote: #9a8f83;
-  --backdrop: rgba(0, 0, 0, 0.55);
-  --shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f3f1;
+  --surface: #ffffff;
+  --surface-2: #e9e8e5;
+  --fg: #121214;
+  --muted: #66656c;
+  --border: #dcdbdf;
+  --accent: #121214;
+  --accent-fg: #ffffff;
+  --footnote: #66656b;
+  --backdrop: rgba(18, 18, 20, 0.35);
+  --hairline: rgba(0, 0, 0, 0.06);
+  --shadow: 0 10px 40px rgba(18, 18, 20, 0.14);
+  --highlight-mix: 18%;
+  --tint-mix: 7%;
+}
+
+/* Tokens built from --tone are recomputed wherever a tone is set, since a custom property
+   resolves var() where it is declared, not where it is used. */
+:root,
+#view-player,
+.tone-scope {
+  --highlight: color-mix(in srgb, var(--tone) var(--highlight-mix), transparent);
+  --frost: color-mix(in srgb, var(--surface) 88%, transparent);
+  --highlight-fg: var(--fg);
 }
 
 /* --------------------------------------------------------------------------------- reset */
@@ -166,8 +213,10 @@ body {
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-ui);
-  font-size: 17px; /* iOS body size; also stops input-focus zoom */
+  font-size: 15px;
   line-height: 1.45;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
   overflow-x: clip;
   overflow-wrap: break-word;
 }
@@ -177,7 +226,7 @@ body.sheet-open {
 }
 
 a {
-  color: var(--accent);
+  color: var(--fg);
 }
 
 :focus {
@@ -185,14 +234,25 @@ a {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fg);
   outline-offset: 2px;
   border-radius: 4px;
 }
 
+/* Tone grounds are dark in both themes: by day the ink-coloured ring would vanish on them. */
+:root[data-theme="light"] .tone-scope :focus-visible {
+  outline-color: #f1f0ee;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .tone-scope :focus-visible {
+    outline-color: #f1f0ee;
+  }
+}
+
 ::selection {
-  background: var(--highlight);
-  color: var(--highlight-fg);
+  background: color-mix(in srgb, var(--tone) 70%, var(--muted));
+  color: var(--fg);
 }
 
 .visually-hidden {
@@ -207,6 +267,42 @@ a {
   border: 0;
 }
 
+/* -------------------------------------------------------------------------------- covers */
+.cover {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 6px;
+  background: var(--tone);
+  /* A hairline instead of a shadow; drawn above the image so dark covers keep an edge. */
+  isolation: isolate;
+}
+
+.cover--article {
+  aspect-ratio: 4 / 3;
+  border-radius: 8px;
+}
+
+.cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  pointer-events: none;
+}
+
+.cover-img,
+.cover .endpaper {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  object-fit: cover;
+}
+
 /* -------------------------------------------------------------------------------- layout */
 .app-header {
   position: sticky;
@@ -216,66 +312,94 @@ a {
   align-items: center;
   gap: var(--space);
   min-height: calc(var(--tap) + var(--space) * 2 + var(--safe-top));
-  padding: calc(var(--safe-top) + var(--space)) calc(var(--safe-right) + var(--space) * 2)
+  padding: calc(var(--safe-top) + var(--space)) calc(var(--safe-right) + var(--space))
     var(--space) calc(var(--safe-left) + var(--space) * 2);
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
 }
 
 .app-title {
   flex: 1;
+  min-width: 0;
   font-family: var(--font-text);
-  font-size: 1.6rem;
+  font-size: 21px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  font-variant: small-caps;
-  color: var(--accent);
+  line-height: 1.2;
+  color: var(--fg);
 }
 
 .header-actions {
   display: flex;
-  gap: var(--space);
+  gap: 0;
 }
 
 .view-body {
-  padding: calc(var(--space) * 2) calc(var(--safe-right) + var(--space) * 2)
+  padding: var(--space) calc(var(--safe-right) + var(--space) * 2)
     calc(var(--safe-bottom) + var(--space) * 4) calc(var(--safe-left) + var(--space) * 2);
 }
 
-/* Player: header / scrolling text / transport, filling the screen; only #reader scrolls. */
+/* Player: header / scrolling text / dock, filling the screen; only #reader scrolls. The top
+   300 px carry the item's tone. */
 #view-player {
   position: fixed;
   inset: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--tone) var(--tint-mix), var(--bg)) 0,
+    color-mix(in srgb, var(--tone) calc(var(--tint-mix) * 0.45), var(--bg)) 150px,
+    var(--bg) 300px
+  );
+  background-repeat: no-repeat;
 }
 
 .player-header {
   position: static;
   flex: none;
-  padding-left: calc(var(--safe-left) + var(--space));
-  padding-right: calc(var(--safe-right) + var(--space));
+  gap: calc(var(--space) * 1.5);
+  padding-left: calc(var(--safe-left) + var(--space) * 0.5);
+  padding-right: calc(var(--safe-right) + var(--space) * 0.5);
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.player-cover {
+  flex: none;
+  width: 34px;
+}
+
+.player-cover:empty {
+  display: none;
+}
+
+.player-cover .cover--article {
+  width: 44px;
+  margin: 0 -5px;
 }
 
 .player-heading {
   flex: 1;
   min-width: 0;
-  text-align: center;
+  text-align: left;
 }
 
 .player-title {
   font-family: var(--font-text);
-  font-size: 1.05rem;
+  font-size: 15px;
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .player-author {
-  font-size: 0.85rem;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -297,12 +421,19 @@ a {
   padding-right: var(--safe-right);
 }
 
+/* The dock: a frosted panel inset 10 px from the screen edges, below the text (never over it). */
 .controls-bar {
   flex: none;
-  padding: var(--space) calc(var(--safe-right) + var(--space) * 2)
-    calc(var(--safe-bottom) + var(--space)) calc(var(--safe-left) + var(--space) * 2);
-  background: var(--surface);
-  border-top: 1px solid var(--border);
+  margin: 0 calc(var(--safe-right) + 10px) calc(var(--safe-bottom) + 10px) calc(var(--safe-left) + 10px);
+  padding: calc(var(--space) * 0.5) calc(var(--space) * 2) calc(var(--space) * 1.25);
+  border-radius: 28px;
+  /* The scrubber's thumb rail is moved with a transform; keep that box from widening the dock. */
+  overflow: hidden;
+  overflow: clip;
+  background: var(--frost);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5);
+  backdrop-filter: blur(24px) saturate(1.5);
+  box-shadow: inset 0 0 0 1px var(--hairline), var(--shadow);
 }
 
 /* ------------------------------------------------------------------------------- buttons */
@@ -318,6 +449,7 @@ a {
   border-radius: 50%;
   background: transparent;
   color: var(--fg);
+  transition: background-color 0.2s var(--ease);
 }
 
 .icon-btn:active {
@@ -331,11 +463,11 @@ a {
 
 .icon-btn svg,
 .btn svg {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -353,26 +485,26 @@ a {
   gap: var(--space);
   min-height: var(--tap);
   padding: 0 calc(var(--space) * 2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius);
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--fg);
-  font-weight: 500;
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .btn:active {
-  background: var(--surface-2);
+  filter: brightness(1.15);
 }
 
 .btn-primary {
-  border-color: var(--accent);
   background: var(--accent);
   color: var(--accent-fg);
 }
 
 .btn-primary:active {
   background: var(--accent);
-  filter: brightness(0.92);
+  filter: brightness(0.9);
 }
 
 .chip {
@@ -381,17 +513,19 @@ a {
   justify-content: center;
   min-width: var(--tap);
   min-height: var(--tap);
-  padding: 0 calc(var(--space) * 1.5);
-  border: 1px solid var(--border);
+  padding: 0 calc(var(--space) * 1.75);
+  border: 0;
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--fg);
+  font-size: 15px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+  transition: background-color 0.2s var(--ease), color 0.2s var(--ease);
 }
 
 .chip[aria-pressed="true"],
 .chip.is-selected {
-  border-color: var(--accent);
   background: var(--accent);
   color: var(--accent-fg);
 }
@@ -403,11 +537,11 @@ a {
   top: calc(var(--safe-top) + var(--tap) + var(--space) * 3);
   left: 50%;
   max-width: min(90vw, 480px);
-  padding: var(--space) calc(var(--space) * 2);
+  padding: calc(var(--space) * 1.25) calc(var(--space) * 2);
   border-radius: var(--radius);
   background: var(--fg);
   color: var(--bg);
-  font-size: 0.95rem;
+  font-size: 15px;
   text-align: center;
   box-shadow: var(--shadow);
   pointer-events: none;
@@ -455,10 +589,13 @@ a {
   max-height: 80dvh;
   margin: 0 auto;
   padding-bottom: var(--safe-bottom);
-  border-radius: calc(var(--radius) * 1.5) calc(var(--radius) * 1.5) 0 0;
-  background: var(--surface);
+  border-radius: 20px 20px 0 0;
+  background: var(--frost);
+  -webkit-backdrop-filter: blur(28px) saturate(1.5);
+  backdrop-filter: blur(28px) saturate(1.5);
+  box-shadow: inset 0 1px 0 var(--hairline), var(--shadow);
   color: var(--fg);
-  box-shadow: var(--shadow);
+  font-family: var(--font-ui);
   visibility: hidden;
   transform: translateY(100%);
   transition: transform 0.28s var(--ease), visibility 0s linear 0.28s;
@@ -472,11 +609,11 @@ a {
 
 .sheet-handle {
   flex: none;
-  width: 40px;
+  width: 36px;
   height: 5px;
   margin: var(--space) auto 0;
   border-radius: 3px;
-  background: var(--border);
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
 }
 
 .sheet-header {
@@ -485,16 +622,16 @@ a {
   align-items: center;
   gap: var(--space);
   min-height: calc(var(--tap) + var(--space));
-  padding: 0 calc(var(--safe-right) + var(--space)) 0 calc(var(--safe-left) + var(--space) * 2);
-  border-bottom: 1px solid var(--border);
+  padding: 0 calc(var(--safe-right) + var(--space)) 0 calc(var(--safe-left) + var(--space) * 2.5);
 }
 
 .sheet-title {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-text);
-  font-size: 1.2rem;
+  font-family: var(--font-ui);
+  font-size: 17px;
   font-weight: 600;
+  line-height: 1.3;
 }
 
 .sheet-body {
@@ -503,8 +640,16 @@ a {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  padding: var(--space) calc(var(--safe-right) + var(--space) * 2) calc(var(--space) * 2)
-    calc(var(--safe-left) + var(--space) * 2);
+  padding: var(--space) calc(var(--safe-right) + var(--space) * 2.5) calc(var(--space) * 3)
+    calc(var(--safe-left) + var(--space) * 2.5);
+}
+
+/* Browsers without backdrop-filter get an opaque panel rather than see-through text. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .sheet,
+  .controls-bar {
+    background: var(--surface);
+  }
 }
 
 /* ------------------------------------------------------------------------- reduced motion */

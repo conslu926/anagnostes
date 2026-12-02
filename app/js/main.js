@@ -32,6 +32,8 @@ import {
 } from './auth.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
 import { openStore } from './store.js';
+import { itemTone } from './tone.js';
+import { renderCover, disposeCover } from './ui/cover.js';
 import { createLibrary } from './ui/library.js';
 import { createReader } from './ui/reader.js';
 import { createToc } from './ui/toc.js';
@@ -57,6 +59,7 @@ const app = {
   opening: null, // token of the item being opened; a newer open or leaving cancels it
   syncing: null,
   lastOpened: null, // id whose library card gets focus back
+  playOnOpen: null, // id the Continue card's play button opened: start it once loaded
 };
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -96,6 +99,7 @@ function chooseSource() {
 
 const isDrive = () => app.source?.kind === 'drive';
 const NO_LAYOUT = 'Start the PC worker once to create the Drive folders.';
+const OUTDATED = 'Anagnostes was updated, reload to continue.';
 
 // ---- Google sign-in chip ----------------------------------------------------------------------
 function showSignIn(show, label = 'Sign in to sync') {
@@ -138,7 +142,7 @@ function handleDriveError(e) {
 }
 
 // Browser-bar colours; keep in step with --bg in css/app.css.
-const THEME_COLOR = { light: '#f5efe3', dark: '#1b1816' };
+const THEME_COLOR = { light: '#f4f3f1', dark: '#0c0c0e' };
 
 function applyTheme() {
   let theme = null;
@@ -334,6 +338,10 @@ async function openItem(id) {
   if (!current()) return;
   if (!item) return giveUp('That item is not on this device yet.');
   const manifest = item.manifest.parts ? item.manifest : parseManifest(item.manifest);
+  const autoplay = app.playOnOpen === id;
+  app.playOnOpen = null;
+  // Read alongside the timings; a missing or unreadable cover shows the Endpaper.
+  const coverBlob = manifest.cover ? app.store.getCover(id).catch(() => null) : Promise.resolve(null);
   // Items cleaned after 7 days (or still downloading) fetch their media in the background.
   if (!item.complete) {
     ensureMedia(app.source, app.store, id).then(
@@ -352,6 +360,8 @@ async function openItem(id) {
     console.warn(e);
     return giveUp('Could not load this item. Check the connection and try again.');
   }
+  if (!current()) return;
+  const coverImage = await coverBlob; // settled already: read while the timings loaded
   if (!current()) return;
   app.opening = null;
 
@@ -381,6 +391,18 @@ async function openItem(id) {
     releaseUrl: (url) => URL.revokeObjectURL(url),
   });
 
+  // The item's tone tints the top of the player and the highlight band (design.md).
+  const tone = itemTone(manifest);
+  $('#view-player').style.setProperty('--tone', tone);
+  const cover = renderCover(document, {
+    title: manifest.title,
+    author: manifest.author,
+    tone,
+    kind: manifest.type === 'book' ? 'book' : 'article',
+    blob: coverImage,
+    width: 34,
+  });
+  $('#player-cover').replaceChildren(cover);
   $('#player-title').textContent = manifest.title;
   $('#player-author').textContent = manifest.author ?? '';
   document.title = `${manifest.title} — Anagnostes`;
@@ -402,6 +424,7 @@ async function openItem(id) {
     ui,
     finishedAt: entry?.finishedAt ?? null,
     known: entry?.updated ?? null, // `updated` of the entry this session last loaded or saved
+    cover,
     ready: false, // the start position is loaded; events before that are not the user's
     touched: false, // the user played, seeked or changed speed: only then is a save news
     adopting: false, // moving to another device's position (not the user's doing)
@@ -459,6 +482,8 @@ async function openItem(id) {
   });
   player.addEventListener('error', (e) => {
     console.warn('player error', e.detail);
+    // Starting from the Continue card outside a tap may be refused: then it just stays paused.
+    if (autoplay && e.detail.error?.name === 'NotAllowedError') return;
     toast(`Could not play part ${e.detail.part}.`);
   });
 
@@ -469,6 +494,7 @@ async function openItem(id) {
     if (app.session === session) toast('Could not open the audio.');
   }
   session.ready = true;
+  if (autoplay && app.session === session) player.play().catch(() => {});
 }
 
 function scheduleProgressSync(session, delay) {
@@ -495,6 +521,8 @@ function closeItem() {
     }
   }
   s.player.destroy();
+  disposeCover(s.cover);
+  $('#player-cover')?.replaceChildren();
   app.session = null;
 }
 
@@ -581,10 +609,13 @@ async function boot() {
   }
   app.source = chooseSource();
   try {
-    app.store = await openStore();
+    app.store = await openStore('anagnostes', {
+      // Another tab (a newer version of the app) upgraded the on-device database.
+      onOutdated: () => toast(OUTDATED, 60000),
+    });
   } catch (e) {
     console.error(e);
-    toast('This browser blocks on-device storage, so nothing can be downloaded.', 10000);
+    if (e?.name !== 'VersionError') toast('This browser blocks on-device storage, so nothing can be downloaded.', 10000);
     return;
   }
   if (isDrive()) {
@@ -598,7 +629,8 @@ async function boot() {
   app.library = createLibrary($('#library'), {
     store: app.store,
     progress: app.progress,
-    onOpen: (id) => {
+    onOpen: (id, { play = false } = {}) => {
+      app.playOnOpen = play ? id : null;
       location.hash = `#/item/${encodeURIComponent(id)}`;
     },
     getInbox: async () => app.inbox,
