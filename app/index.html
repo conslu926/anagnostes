@@ -24,6 +24,8 @@
   <link rel="stylesheet" href="css/reader.css">
   <link rel="stylesheet" href="css/toc.css">
   <link rel="stylesheet" href="css/controls.css">
+  <link rel="stylesheet" href="css/upload.css">
+  <link rel="stylesheet" href="css/settings.css">
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
@@ -32,6 +34,11 @@
     <header class="app-header">
       <h1 id="app-title" class="app-title">Anagnostes</h1>
       <div class="header-actions">
+        <button id="btn-add" class="icon-btn" type="button" aria-label="Add to library" hidden>
+          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+        </button>
         <button id="btn-settings" class="icon-btn" type="button" aria-label="Settings" hidden>
           <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
             <circle cx="12" cy="12" r="3"/>
@@ -39,6 +46,8 @@
           </svg>
         </button>
       </div>
+      <!-- Shown by main.js when Drive sync needs a Google sign-in (one tap). -->
+      <button id="btn-signin" class="chip sync-chip" type="button" hidden>Sign in to sync</button>
     </header>
     <main id="library" class="view-body"></main>
   </section>

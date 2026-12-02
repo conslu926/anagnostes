@@ -1,0 +1,425 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DriveSource, makeDeviceId, SourceError } from '../js/source.js';
+import { DriveError, FOLDER_MIME } from '../js/drive.js';
+import { MemoryStorage, rawManifest, rawTiming } from './helpers.js';
+
+// ---------------------------------------------------------------- an in-memory Drive
+
+/** Split a Drive query on top-level " and " and evaluate the clauses DriveSource uses. */
+function parseQuery(q) {
+  const clauses = [];
+  let cur = '';
+  let inStr = false;
+  for (let i = 0; i < q.length; i++) {
+    const ch = q[i];
+    if (inStr && ch === '\\') {
+      cur += ch + q[++i];
+      continue;
+    }
+    if (ch === "'") inStr = !inStr;
+    if (!inStr && q.startsWith(' and ', i)) {
+      clauses.push(cur.trim());
+      cur = '';
+      i += 4;
+      continue;
+    }
+    cur += ch;
+  }
+  clauses.push(cur.trim());
+  const lit = (s) => s.trim().slice(1, -1).replace(/\\(.)/g, '$1');
+  return clauses.map((c) => {
+    let m;
+    if ((m = /^'(.*)' in parents$/.exec(c))) {
+      const id = lit(`'${m[1]}'`);
+      return (f) => f.parents.includes(id);
+    }
+    if ((m = /^(name|mimeType)\s*(=|!=)\s*('.*')$/.exec(c))) {
+      const [, key, op, v] = m;
+      const val = lit(v);
+      return op === '=' ? (f) => f[key] === val : (f) => f[key] !== val;
+    }
+    if (c === 'trashed=false') return (f) => !f.trashed;
+    throw new Error(`fake drive: unsupported clause ${c}`);
+  });
+}
+
+class FakeDrive {
+  constructor() {
+    this.files = new Map();
+    this.seq = 0;
+    this.calls = [];
+    this.fail = null; // (method, args) => Error | undefined
+  }
+  add({ name, parent = 'root', folder = false, content = '', modifiedTime = '2026-12-01T10:00:00.000Z', createdTime = modifiedTime }) {
+    const id = `f${++this.seq}`;
+    this.files.set(id, {
+      id,
+      name,
+      parents: [parent],
+      mimeType: folder ? FOLDER_MIME : 'application/octet-stream',
+      content,
+      modifiedTime,
+      createdTime,
+      trashed: false,
+    });
+    return id;
+  }
+  _check(method, args) {
+    this.calls.push({ method, args });
+    const e = this.fail?.(method, args);
+    if (e) throw e;
+  }
+  async list(q) {
+    this._check('list', [q]);
+    const tests = parseQuery(q);
+    return [...this.files.values()].filter((f) => tests.every((t) => t(f))).map(({ content, trashed, ...meta }) => ({ ...meta }));
+  }
+  async getMedia(id, as) {
+    this._check('getMedia', [id, as]);
+    const f = this.files.get(id);
+    if (!f) throw new DriveError('File not found', { status: 404 });
+    if (as === 'blob') return new Blob([f.content]);
+    return f.content;
+  }
+  async uploadMultipart(parent, name, body, mime) {
+    this._check('uploadMultipart', [parent, name, body, mime]);
+    if (!this.files.has(parent) || this.files.get(parent).mimeType !== FOLDER_MIME) throw new DriveError('parent not found', { status: 404 });
+    const id = this.add({ name, parent, content: typeof body === 'string' ? body : await body.text() });
+    this.files.get(id).mimeType = mime;
+    return { id, name };
+  }
+  async upload(parent, name, body, mime, o) {
+    return this.uploadMultipart(parent, name, body, mime, o);
+  }
+  async updateMedia(id, body) {
+    this._check('updateMedia', [id, body]);
+    const f = this.files.get(id);
+    if (!f) throw new DriveError('File not found', { status: 404 });
+    f.content = body;
+    return { id };
+  }
+  /** Calls of one method. */
+  count(method) {
+    return this.calls.filter((c) => c.method === method).length;
+  }
+}
+
+/** The worker's tree with two items (one without a manifest yet). */
+function world() {
+  const d = new FakeDrive();
+  const root = d.add({ name: 'Anagnostes', folder: true });
+  const ids = {
+    root,
+    inbox: d.add({ name: 'Inbox', parent: root, folder: true }),
+    library: d.add({ name: 'Library', parent: root, folder: true }),
+    state: d.add({ name: 'state', parent: root, folder: true }),
+    failed: d.add({ name: 'Failed', parent: root, folder: true }),
+  };
+  const book = d.add({ name: 'book-12345678', parent: ids.library, folder: true });
+  ids.book = book;
+  ids.bookManifest = d.add({
+    name: 'manifest.json',
+    parent: book,
+    content: JSON.stringify(rawManifest()),
+    modifiedTime: '2026-12-01T11:00:00.000Z',
+  });
+  d.add({ name: 'part-001.json', parent: book, content: JSON.stringify(rawTiming(10)) });
+  d.add({ name: 'part-002.json', parent: book, content: JSON.stringify(rawTiming(5)) });
+  ids.audio1 = d.add({ name: 'part-001.mp3', parent: book, content: 'AUDIO-1' });
+  d.add({ name: 'part-002.mp3', parent: book, content: 'AUDIO-2' });
+  // Still uploading: no manifest, so not an item yet.
+  const partial = d.add({ name: 'half-00000000', parent: ids.library, folder: true });
+  d.add({ name: 'part-001.mp3', parent: partial, content: 'x' });
+  // A manifest outside Library is ignored.
+  d.add({ name: 'manifest.json', parent: ids.failed, content: '{}' });
+  return { d, ids };
+}
+
+function source(d, over = {}) {
+  return new DriveSource({ drive: d, storage: new MemoryStorage(), deviceId: 'iphone-0a1b2c3d', deviceKind: 'iphone', ...over });
+}
+
+const entry = (part, updated, device = 'x') => ({ part, sentence: 0, offset: 1, speed: 1, finishedAt: null, updated, device });
+
+// ---------------------------------------------------------------- tests
+
+test('makeDeviceId: <kind>-<8 hex>, made once and kept', () => {
+  const storage = new MemoryStorage();
+  const id = makeDeviceId('iPhone', storage);
+  assert.match(id, /^iphone-[0-9a-f]{8}$/);
+  assert.equal(storage.getItem('anagnostes.device'), id);
+  assert.equal(makeDeviceId('desktop', storage), id, 'the first id stays');
+  assert.match(makeDeviceId('', new MemoryStorage()), /^device-[0-9a-f]{8}$/);
+});
+
+test('layout: found by name, cached in storage; missing tree -> code no-layout', async () => {
+  const { d, ids } = world();
+  const storage = new MemoryStorage();
+  const s = source(d, { storage });
+  await s.listInbox();
+  const cached = JSON.parse(storage.getItem('anagnostes.drive.layout'));
+  assert.deepEqual(cached, { root: ids.root, inbox: ids.inbox, library: ids.library, state: ids.state, failed: ids.failed });
+  const q = d.calls.find((c) => c.method === 'list').args[0];
+  assert.equal(q, `name='Anagnostes' and mimeType='${FOLDER_MIME}' and 'root' in parents and trashed=false`);
+
+  // A second source on the same storage does not look the tree up again.
+  const before = d.count('list');
+  await source(d, { storage }).listInbox();
+  assert.equal(d.count('list'), before + 1);
+
+  const empty = source(new FakeDrive());
+  await assert.rejects(empty.listItems(), (e) => e instanceof SourceError && e.code === 'no-layout');
+});
+
+test('layout: a stale cached id (404) is looked up again', async () => {
+  const { d, ids } = world();
+  const storage = new MemoryStorage();
+  storage.setItem('anagnostes.drive.layout', JSON.stringify({ root: 'gone', inbox: 'gone-inbox', library: 'gone', state: 'gone' }));
+  const s = source(d, { storage });
+  d.fail = (method, [q]) => (method === 'list' && q.includes("'gone-inbox'") ? new DriveError('File not found', { status: 404 }) : undefined);
+  d.add({ name: 'Notes.txt', parent: ids.inbox, createdTime: '2026-12-02T09:00:00.000Z' });
+  const inbox = await s.listInbox();
+  assert.deepEqual(inbox.map((x) => x.name), ['Notes.txt']);
+  assert.equal(JSON.parse(storage.getItem('anagnostes.drive.layout')).inbox, ids.inbox);
+});
+
+test('listItems: Library folders with a manifest, id = folder name, manifestUpdated = modifiedTime', async () => {
+  const { d } = world();
+  const s = source(d);
+  const items = await s.listItems();
+  assert.deepEqual(items, [{ id: 'book-12345678', manifestUpdated: '2026-12-01T11:00:00.000Z' }]);
+  const manifestQueries = d.calls.filter((c) => c.method === 'list' && c.args[0].startsWith("name='manifest.json'"));
+  assert.equal(manifestQueries.length, 1, 'one query for every manifest');
+});
+
+test('getManifest / getTiming / getAudio list the item folder once', async () => {
+  const { d } = world();
+  const s = source(d);
+  await s.listItems();
+  const m = await s.getManifest('book-12345678');
+  assert.equal(m.title, 'A Book');
+  const listsAfterManifest = d.count('list');
+  const t1 = await s.getTiming('book-12345678', 1);
+  const t2 = await s.getTiming('book-12345678', 2);
+  const audio = await s.getAudio('book-12345678', 1);
+  assert.equal(t1.sentences.length, 10);
+  assert.equal(t2.sentences.length, 5);
+  assert.equal(await audio.text(), 'AUDIO-1');
+  assert.equal(d.count('list'), listsAfterManifest, 'no more folder listings');
+  await assert.rejects(s.getAudio('book-12345678', 3), /no part 3/);
+});
+
+test('a changed manifest drops the item cache (reconversion replaced the parts)', async () => {
+  const { d, ids } = world();
+  const s = source(d);
+  await s.listItems();
+  await s.getManifest('book-12345678');
+  await s.getAudio('book-12345678', 1);
+  // Reconversion: new part-001.mp3 file id, new manifest time.
+  d.files.delete(ids.audio1);
+  d.add({ name: 'part-001.mp3', parent: ids.book, content: 'AUDIO-1-NEW' });
+  d.files.get(ids.bookManifest).modifiedTime = '2026-12-02T08:00:00.000Z';
+  const items = await s.listItems();
+  assert.equal(items[0].manifestUpdated, '2026-12-02T08:00:00.000Z');
+  assert.equal(await (await s.getAudio('book-12345678', 1)).text(), 'AUDIO-1-NEW');
+});
+
+test('a part file replaced since the listing (404) is found again', async () => {
+  const { d, ids } = world();
+  const s = source(d);
+  await s.listItems();
+  await s.getManifest('book-12345678');
+  d.files.delete(ids.audio1);
+  d.add({ name: 'part-001.mp3', parent: ids.book, content: 'AUDIO-1-B' });
+  assert.equal(await (await s.getAudio('book-12345678', 1)).text(), 'AUDIO-1-B');
+});
+
+test('getManifest works before listItems (item opened after a reload)', async () => {
+  const { d } = world();
+  const s = source(d);
+  assert.equal((await s.getManifest('book-12345678')).id, 'book-12345678');
+  await assert.rejects(s.getManifest('nope-00000000'), (e) => e.status === 404);
+});
+
+test('readProgress merges every device file and skips a bad one', async () => {
+  const { d, ids } = world();
+  d.add({
+    name: 'progress-iphone-0a1b2c3d.json',
+    parent: ids.state,
+    content: JSON.stringify({ version: 1, items: { a: entry(1, '2026-12-01T10:00:00Z', 'iphone'), b: entry(2, '2026-12-01T12:00:00Z', 'iphone') } }),
+  });
+  d.add({
+    name: 'progress-desktop-11112222.json',
+    parent: ids.state,
+    content: JSON.stringify({ version: 1, items: { a: entry(3, '2026-12-01T11:00:00Z', 'desktop'), c: entry(1, '2026-12-01T09:00:00Z', 'desktop') } }),
+  });
+  d.add({ name: 'progress-broken-33334444.json', parent: ids.state, content: '{not json' });
+  d.add({ name: 'notes.txt', parent: ids.state, content: 'ignored' });
+  const s = source(d);
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (m) => warned.push(m);
+  let result;
+  try {
+    result = await s.readProgress();
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(result.etag, null);
+  assert.deepEqual(Object.keys(result.file.items).sort(), ['a', 'b', 'c']);
+  assert.equal(result.file.items.a.part, 3, 'newest updated wins');
+  assert.equal(result.file.items.b.part, 2);
+  assert.equal(warned.length, 1);
+  assert.ok(!d.calls.some((c) => c.method === 'getMedia' && d.files.get(c.args[0])?.name === 'notes.txt'));
+});
+
+test('readProgress with no files is empty', async () => {
+  const { d } = world();
+  assert.deepEqual((await source(d).readProgress()).file, { version: 1, items: {} });
+});
+
+test('writeProgress creates this device file once, then overwrites only it', async () => {
+  const { d, ids } = world();
+  const otherId = d.add({ name: 'progress-desktop-11112222.json', parent: ids.state, content: '{"version":1,"items":{}}' });
+  const s = source(d);
+  const f1 = { version: 1, items: { a: entry(1, '2026-12-01T10:00:00Z') } };
+  await s.writeProgress(f1);
+  const mine = [...d.files.values()].filter((f) => f.name === 'progress-iphone-0a1b2c3d.json');
+  assert.equal(mine.length, 1);
+  assert.deepEqual(mine[0].parents, [ids.state]);
+  assert.deepEqual(JSON.parse(mine[0].content), f1);
+  assert.equal(d.count('uploadMultipart'), 1);
+
+  const f2 = { version: 1, items: { a: entry(2, '2026-12-01T11:00:00Z') } };
+  await s.writeProgress(f2);
+  assert.equal(d.count('uploadMultipart'), 1, 'no second file');
+  const updates = d.calls.filter((c) => c.method === 'updateMedia');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].args[0], mine[0].id);
+  assert.deepEqual(JSON.parse(mine[0].content), f2);
+  assert.equal(d.files.get(otherId).content, '{"version":1,"items":{}}', 'other devices untouched');
+
+  // A fresh page finds the existing file by name instead of creating another.
+  await source(d).writeProgress(f1);
+  assert.equal(d.count('uploadMultipart'), 1);
+});
+
+test('writeProgress recreates its file if it was deleted', async () => {
+  const { d } = world();
+  const s = source(d);
+  await s.writeProgress({ version: 1, items: {} });
+  const id = [...d.files.values()].find((f) => f.name.startsWith('progress-')).id;
+  d.files.delete(id);
+  await s.writeProgress({ version: 1, items: {} });
+  assert.equal(d.count('uploadMultipart'), 2);
+});
+
+test('listInbox strips tags and names reconvert requests', async () => {
+  const { d, ids } = world();
+  d.add({ name: '[fr][expressive:me] Le Phare.epub', parent: ids.inbox, createdTime: '2026-12-02T08:00:00.000Z' });
+  d.add({ name: 'book-12345678.reconvert.json', parent: ids.inbox, createdTime: '2026-12-02T09:00:00.000Z' });
+  d.add({ name: 'sub', parent: ids.inbox, folder: true });
+  const rows = await source(d).listInbox();
+  assert.deepEqual(rows, [
+    { name: 'Le Phare.epub', created: '2026-12-02T08:00:00.000Z' },
+    { name: 'book-12345678 (new voice)', created: '2026-12-02T09:00:00.000Z' },
+  ]);
+});
+
+test('upload: a file goes into Inbox with the prefixes', async () => {
+  const { d, ids } = world();
+  const file = new File(['epub bytes'], 'Le Phare.epub', { type: 'application/epub+zip' });
+  const r = await source(d).upload(file, { engine: 'expressive', voice: 'me', language: 'fr', dialogue: false });
+  assert.equal(r.name, '[fr][expressive:me][nodialogue] Le Phare.epub');
+  assert.equal(r.displayName, 'Le Phare.epub');
+  const f = d.files.get(r.id);
+  assert.deepEqual(f.parents, [ids.inbox]);
+  assert.equal(f.content, 'epub bytes');
+  assert.equal(f.mimeType, 'application/epub+zip');
+});
+
+test('upload: a link becomes a .url shortcut', async () => {
+  const { d } = world();
+  const r = await source(d).upload('https://www.example.com/blog/a-post.html?x=1', { engine: 'simple' });
+  assert.equal(r.name, '[simple] example.com-blog-a-post.url');
+  assert.equal(d.files.get(r.id).content, '[InternetShortcut]\r\nURL=https://www.example.com/blog/a-post.html?x=1\r\n');
+  await assert.rejects(source(d).upload('not a link'), /web link/);
+});
+
+test('requestReconvert writes <id>.reconvert.json into Inbox, once', async () => {
+  const { d, ids } = world();
+  const s = source(d);
+  await s.requestReconvert('book-12345678', 'expressive', 'me');
+  await s.requestReconvert('book-12345678', 'simple');
+  const reqs = [...d.files.values()].filter((f) => f.name === 'book-12345678.reconvert.json');
+  assert.equal(reqs.length, 1);
+  assert.deepEqual(reqs[0].parents, [ids.inbox]);
+  assert.deepEqual(JSON.parse(reqs[0].content), { action: 'reconvert', id: 'book-12345678', engine: 'simple' });
+  await assert.rejects(s.requestReconvert('x', 'loud'), /unknown engine/);
+});
+
+test('auth errors pass through untouched', async () => {
+  const { d } = world();
+  d.fail = () => new DriveError('Not signed in', { auth: true, status: 401 });
+  await assert.rejects(source(d).listItems(), (e) => e.auth === true);
+});
+
+test('overlapping first writes create one file, then PATCH it', async () => {
+  const { d } = world();
+  const s = source(d);
+  const a = { version: 1, items: { a: entry(1, '2026-12-01T10:00:00Z') } };
+  const b = { version: 1, items: { a: entry(2, '2026-12-01T11:00:00Z') } };
+  await Promise.all([s.writeProgress(a), s.writeProgress(b)]);
+  const mine = [...d.files.values()].filter((f) => f.name === 'progress-iphone-0a1b2c3d.json');
+  assert.equal(mine.length, 1);
+  assert.equal(d.count('uploadMultipart'), 1);
+  assert.equal(d.count('updateMedia'), 1);
+  assert.deepEqual(JSON.parse(mine[0].content), b, 'the later write lands last');
+});
+
+test('a failed progress write does not block the next one', async () => {
+  const { d } = world();
+  const s = source(d);
+  let failOnce = true;
+  d.fail = (method) => {
+    if (method === 'uploadMultipart' && failOnce) {
+      failOnce = false;
+      return new DriveError('busy', { status: 503 });
+    }
+  };
+  const first = s.writeProgress({ version: 1, items: {} });
+  const second = s.writeProgress({ version: 1, items: { a: entry(1, '2026-12-01T10:00:00Z') } });
+  await assert.rejects(first, (e) => e.status === 503);
+  await second;
+  assert.equal([...d.files.values()].filter((f) => f.name.startsWith('progress-')).length, 1);
+});
+
+test('clearCache forgets layout ids, item caches and the own progress file', async () => {
+  const { d } = world();
+  const storage = new MemoryStorage();
+  const s = source(d, { storage });
+  await s.listItems();
+  await s.getManifest('book-12345678');
+  await s.writeProgress({ version: 1, items: {} });
+  assert.ok(storage.getItem('anagnostes.drive.layout'));
+  s.clearCache();
+  assert.equal(storage.getItem('anagnostes.drive.layout'), null);
+  const before = d.count('list');
+  await s.getAudio('book-12345678', 1); // manifest, folder and layout all looked up again
+  assert.ok(d.count('list') >= before + 3);
+  const lists = d.count('list');
+  await s.writeProgress({ version: 1, items: {} });
+  assert.equal(d.count('list'), lists + 1, 'own progress file looked up by name again');
+  assert.equal(d.count('uploadMultipart'), 1, 'found, not created again');
+});
+
+test('a layout lookup that finishes after clearCache is not cached', async () => {
+  const { d } = world();
+  const storage = new MemoryStorage();
+  const s = source(d, { storage });
+  const p = s.listInbox();
+  s.clearCache(); // e.g. signed out while the lookup ran
+  await p;
+  assert.equal(storage.getItem('anagnostes.drive.layout'), null);
+});

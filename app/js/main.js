@@ -1,8 +1,9 @@
 // Boot, routing and wiring (ARCHITECTURE §4, §5). Lead-owned. The only module with globals.
 //
 // Routes: #/ = library, #/item/<id> = player.
-// Library source: `?lib=<folder URL>` selects a LocalFolderSource (Step 4 test library);
-// without it the app also uses the local test library until Drive arrives in Step 5.
+// Library source: `?lib=<folder URL>` selects a LocalFolderSource (Step 4 test library, the dev
+// path); otherwise Google Drive (DriveSource) when config.js has a client id, else the local
+// test library.
 
 import { parseManifest } from './formats.js';
 import { Timeline } from './timeline.js';
@@ -17,12 +18,26 @@ import {
   isDownloading,
   isQuotaError,
 } from './sync.js';
-import { LocalFolderSource } from './source.js';
+import { LocalFolderSource, DriveSource, makeDeviceId } from './source.js';
+import { Drive } from './drive.js';
+import {
+  initAuth,
+  getAccessToken,
+  signOut,
+  onAuthChange,
+  account,
+  invalidateToken,
+  authStatus,
+  preloadAuth,
+} from './auth.js';
+import { GOOGLE_CLIENT_ID } from './config.js';
 import { openStore } from './store.js';
 import { createLibrary } from './ui/library.js';
 import { createReader } from './ui/reader.js';
 import { createToc } from './ui/toc.js';
 import { createControls } from './ui/controls.js';
+import { createUpload } from './ui/upload.js';
+import { createSettings } from './ui/settings.js';
 
 const $ = (sel) => document.querySelector(sel);
 const DEVICE = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'iphone' : 'desktop';
@@ -35,6 +50,8 @@ const app = {
   store: null,
   source: null,
   progress: new LocalProgress(),
+  auth: null, // the auth API when the source is Drive, else null
+  inbox: [], // last known "Waiting for PC" list; shown offline and while signed out
   library: null,
   session: null, // the open item, see openItem()
   opening: null, // token of the item being opened; a newer open or leaving cancels it
@@ -56,9 +73,68 @@ function toast(message, ms = 4000) {
   }, ms);
 }
 
-function libraryUrl() {
+function safeStorage() {
+  try {
+    return localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function chooseSource() {
   const lib = new URLSearchParams(location.search).get('lib');
-  return lib || '../testdata/library/';
+  if (lib) return new LocalFolderSource(new URL(lib, location.href).href);
+  if (GOOGLE_CLIENT_ID) {
+    initAuth({ clientId: GOOGLE_CLIENT_ID });
+    app.auth = { account, getAccessToken, signOut, onAuthChange, status: authStatus, preload: preloadAuth };
+    const drive = new Drive({ getToken: () => getAccessToken({ interactive: false }), invalidateToken });
+    const storage = safeStorage();
+    return new DriveSource({ drive, storage, deviceId: makeDeviceId(DEVICE, storage), deviceKind: DEVICE });
+  }
+  return new LocalFolderSource(new URL('../testdata/library/', location.href).href);
+}
+
+const isDrive = () => app.source?.kind === 'drive';
+const NO_LAYOUT = 'Start the PC worker once to create the Drive folders.';
+
+// ---- Google sign-in chip ----------------------------------------------------------------------
+function showSignIn(show, label = 'Sign in to sync') {
+  const chip = $('#btn-signin');
+  if (!chip || !isDrive()) return;
+  chip.hidden = !show;
+  if (show) {
+    chip.textContent = label;
+    preloadAuth(); // so the tap can open Google's popup at once
+  }
+}
+
+function onSignInTap() {
+  // Nothing may be awaited before this call: iOS opens the Google popup only inside the tap.
+  getAccessToken({ interactive: true }).then((token) => {
+    if (token) {
+      showSignIn(false);
+      runSync();
+      return;
+    }
+    const reason = authStatus().reason;
+    if (reason === 'not-ready') showSignIn(true, 'Tap again to sign in');
+    else if (reason === 'load-failed') toast('Could not reach Google. Check the connection.');
+    else if (reason === 'popup-blocked') toast('The sign-in window could not open. Allow pop-ups for this site.');
+    else if (reason === 'scope-denied') toast('Anagnostes needs access to its own Drive files to sync.');
+  });
+}
+
+/** Sign-in and missing-folder errors get their own UI; returns true when handled. */
+function handleDriveError(e) {
+  if (e?.auth) {
+    showSignIn(true);
+    return true;
+  }
+  if (e?.code === 'no-layout') {
+    toast(NO_LAYOUT, 8000);
+    return true;
+  }
+  return false;
 }
 
 // Browser-bar colours; keep in step with --bg in css/app.css.
@@ -82,10 +158,36 @@ function applyTheme() {
 }
 
 // ---- sync ---------------------------------------------------------------------------------------
+/**
+ * Re-read Drive Inbox into app.inbox (and keep a copy for the next launch). The library shows
+ * app.inbox, so its frequent refreshes never call Drive. Failures keep the last list.
+ */
+async function refreshInbox() {
+  try {
+    app.inbox = await app.source.listInbox();
+  } catch (e) {
+    if (!e?.auth) console.warn('inbox not refreshed', e);
+    return;
+  }
+  saveInbox();
+}
+
+function saveInbox() {
+  app.store?.setMeta('inbox', app.inbox).catch(() => {});
+}
+
 async function runSync() {
   if (app.syncing) return app.syncing;
   app.syncing = (async () => {
     try {
+      if (isDrive()) {
+        // Playback never needs a token; without one, show the chip and use what is stored.
+        if (!(await getAccessToken({ interactive: false }))) {
+          showSignIn(true);
+          return;
+        }
+        showSignIn(false);
+      }
       if (!(await app.store.getMeta('persisted'))) {
         await app.store.setMeta('persisted', await app.store.persist());
       }
@@ -95,14 +197,20 @@ async function runSync() {
         await syncProgress(app.source, app.progress);
         adoptRemotePosition();
       } catch (e) {
+        if (e?.auth || e?.code === 'no-layout') throw e; // the library sync would fail the same way
         console.warn('progress sync failed', e);
       }
+      // "Waiting for PC" before media downloads, which can take minutes.
+      await refreshInbox();
+      app.library?.refresh();
       const result = await syncLibrary(app.source, app.store, {
         progress: app.progress.read(),
         onChange: () => app.library?.refresh(),
       });
       if (result.quotaExceeded) {
         toast('This device is out of storage. Finished items are removed after 7 days; free space to download more.', 8000);
+      } else if (result.failed.some((f) => f.error?.auth)) {
+        showSignIn(true);
       } else if (result.failed.length) {
         console.warn('sync failures', result.failed);
         toast(`Could not download ${result.failed.length} item(s); will retry.`);
@@ -112,6 +220,7 @@ async function runSync() {
       });
     } catch (e) {
       console.warn('sync failed', e);
+      if (handleDriveError(e)) return;
       if (navigator.onLine !== false) toast('Library not reachable; showing what is on this device.');
     } finally {
       app.library?.refresh();
@@ -232,6 +341,7 @@ async function openItem(id) {
       (e) => {
         console.warn('download failed', id, e);
         if (isQuotaError(e)) toast('This device is out of storage.', 6000);
+        else handleDriveError(e);
       },
     );
   }
@@ -364,7 +474,10 @@ async function openItem(id) {
 function scheduleProgressSync(session, delay) {
   clearTimeout(session.syncTimer);
   session.syncTimer = setTimeout(() => {
-    syncProgress(app.source, app.progress).catch((e) => console.warn('progress sync failed', e));
+    syncProgress(app.source, app.progress).catch((e) => {
+      console.warn('progress sync failed', e);
+      if (e?.auth) showSignIn(true);
+    });
   }, delay);
 }
 
@@ -412,13 +525,61 @@ function onKey(e) {
   }
 }
 
+// ---- library header: Add, Settings, sign-in chip ------------------------------------------------
+function mountLibraryHeader() {
+  const host = $('#sheet-host');
+  const add = $('#btn-add');
+  if (add && isDrive()) {
+    add.hidden = false;
+    createUpload(add, host, {
+      source: app.source,
+      // Called inside the Upload tap: a cached token answers at once, else Google's popup opens.
+      authorize: () => getAccessToken({ interactive: true }),
+      onUploaded: ({ message, name }) => {
+        toast(message, 6000);
+        // Show it under "Waiting for PC" at once, then take Drive's list.
+        if (name) app.inbox = [...app.inbox, { name, created: new Date().toISOString() }];
+        saveInbox();
+        app.library?.refresh();
+        refreshInbox().then(() => app.library?.refresh());
+      },
+    });
+  }
+  const settings = $('#btn-settings');
+  if (settings) {
+    settings.hidden = false;
+    createSettings(settings, host, { store: app.store, auth: app.auth, applyTheme });
+  }
+  if (isDrive()) {
+    $('#btn-signin')?.addEventListener('click', onSignInTap);
+    let email = authStatus().email;
+    onAuthChange((s) => {
+      // Signed out, or another Google account: cached Drive ids and the Inbox list are not
+      // this account's.
+      if (email && s.email !== email) {
+        app.source.clearCache();
+        app.inbox = [];
+        saveInbox();
+        app.library?.refresh();
+      }
+      email = s.email;
+      if (s.signedIn) {
+        showSignIn(false);
+        runSync(); // single-flight; covers a sign-in from Settings after the token expired
+      } else {
+        showSignIn(true);
+      }
+    });
+  }
+}
+
 // ---- boot ---------------------------------------------------------------------------------------
 async function boot() {
   applyTheme();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('service worker', e));
   }
-  app.source = new LocalFolderSource(new URL(libraryUrl(), location.href).href);
+  app.source = chooseSource();
   try {
     app.store = await openStore();
   } catch (e) {
@@ -426,15 +587,24 @@ async function boot() {
     toast('This browser blocks on-device storage, so nothing can be downloaded.', 10000);
     return;
   }
+  if (isDrive()) {
+    try {
+      const saved = await app.store.getMeta('inbox');
+      if (Array.isArray(saved)) app.inbox = saved;
+    } catch {
+      /* no saved list: it comes with the first sync */
+    }
+  }
   app.library = createLibrary($('#library'), {
     store: app.store,
     progress: app.progress,
     onOpen: (id) => {
       location.hash = `#/item/${encodeURIComponent(id)}`;
     },
-    getInbox: () => app.source.listInbox(),
+    getInbox: async () => app.inbox,
     isDownloading,
   });
+  mountLibraryHeader();
   $('#btn-back')?.addEventListener('click', () => {
     location.hash = '#/';
   });

@@ -5,7 +5,7 @@
 // so while online (and during development) the newest code is always used; offline, the last
 // good copy is served. Registered by main.js; bump CACHE_VERSION when the shell list changes.
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE_PREFIX = 'anagnostes-shell-';
 const CACHE = CACHE_PREFIX + CACHE_VERSION;
 
@@ -19,6 +19,8 @@ const SHELL = [
   'css/reader.css',
   'css/toc.css',
   'css/controls.css',
+  'css/upload.css',
+  'css/settings.css',
   'js/main.js',
   'js/formats.js',
   'js/timeline.js',
@@ -27,10 +29,15 @@ const SHELL = [
   'js/sync.js',
   'js/source.js',
   'js/store.js',
+  'js/drive.js',
+  'js/auth.js',
+  'js/config.js',
   'js/ui/library.js',
   'js/ui/reader.js',
   'js/ui/toc.js',
   'js/ui/controls.js',
+  'js/ui/upload.js',
+  'js/ui/settings.js',
   'icons/icon.svg',
   'icons/icon-180.png',
   'icons/icon-192.png',
@@ -67,7 +74,9 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin !== scopeUrl.origin) return; // Google APIs, Drive, etc.
+  // Google sign-in, Drive API and every other origin go straight to the network, never into
+  // the cache: Drive responses carry the user's data and would go stale.
+  if (url.origin !== scopeUrl.origin) return;
   if (url.pathname.includes('/testdata/')) return; // local test library: always live
   if (!url.href.startsWith(scopeUrl.href)) return;
 

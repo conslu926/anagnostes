@@ -1,0 +1,57 @@
+/* Settings sheet (js/ui/settings.js) and the library header's "Sign in to sync" chip.
+   Tokens from css/app.css only; deliberately plain until the app-wide redesign. */
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space) * 3);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.settings-heading {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.settings-text {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.settings-note {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.settings-note:empty {
+  display: none;
+}
+
+.settings-actions,
+.settings-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space);
+}
+
+/* Library header: the chip wraps onto its own row on a narrow phone rather than squeezing
+   the title. */
+#view-library .app-header {
+  flex-wrap: wrap;
+}
+
+.sync-chip {
+  order: 10;
+  margin-left: auto;
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 500;
+}
