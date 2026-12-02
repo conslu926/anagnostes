@@ -1,87 +1,209 @@
-"""Render app/icons/icon.svg to the PNG sizes the PWA needs.
+"""Draw the app icon (green stone marbling) and render the PNG sizes the PWA needs.
 
 Usage (from the repo root):
     .venv\\Scripts\\python scripts\\make-icons.py
 
-Outputs into app/icons/: icon-180.png (apple-touch-icon), icon-192.png, icon-512.png,
-icon-maskable-512.png (artwork shrunk into the maskable safe zone on a full-bleed background)
-and favicon-32.png. Needs PyMuPDF (installed in .venv).
+1. Writes app/icons/icon.svg: Turkish "stone" marbling in deep green with cream veins, laid out
+   from a fixed seed so the result is the same on every run. The organic edges come from an SVG
+   turbulence filter, which PyMuPDF and most SVG libraries cannot draw, so:
+2. Renders the SVG at 1024 px with Microsoft Edge in headless mode (installed with Windows).
+3. Scales that master down with Pillow into app/icons/: icon-180.png (apple-touch-icon),
+   icon-192.png, icon-512.png, icon-maskable-512.png and favicon-32.png. The art is an all-over
+   pattern with nothing that matters near the edges, so the maskable icon is the plain 512 px one.
 """
 
 from __future__ import annotations
 
 import logging
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 
-import pymupdf
+from PIL import Image
 
 ICON_DIR = Path(__file__).resolve().parent.parent / "app" / "icons"
 SOURCE = ICON_DIR / "icon.svg"
-SOURCE_SIZE = 512  # the SVG viewBox is 512 x 512
+MASTER_SIZE = 1024
 
-# Paper colour of the light theme (--bg in app/css/app.css), as 0..1 RGB for PyMuPDF.
-PAPER = (0xF5 / 255, 0xEF / 255, 0xE3 / 255)
+EDGE_PATHS = [
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+]
 
-# Maskable icons may be cropped to a circle of 80 % of the width; keeping the artwork at 76 %
-# leaves ~20 % padding overall, so nothing important is ever clipped.
-MASKABLE_SCALE = 0.76
+# The layout the owner chose (Build Step 5): seed 9, 36 cells of radius 58-118 px on a 512 grid.
+SEED = 9
+CELLS = 36
+R_MIN, R_MAX = 58, 118
 
-SQUARE_SIZES = {
+VEIN = "#efe5cf"  # cream
+BASE = "#1b4a35"  # cell green
+DEEP = "#0f3324"  # darker spot inside a cell
+LINE = "#0b2a1d"  # fine ring inside a cell
+LIGHT = "#2f6a50"  # small light centre
+
+SIZES = {
     "icon-180.png": 180,
     "icon-192.png": 192,
     "icon-512.png": 512,
+    "icon-maskable-512.png": 512,
     "favicon-32.png": 32,
 }
 
 log = logging.getLogger("make-icons")
 
 
-def _svg_as_pdf() -> pymupdf.Document:
-    """Open the SVG and convert it to a one-page PDF so it can be placed onto other pages."""
-    svg = pymupdf.open(SOURCE)
-    try:
-        return pymupdf.open("pdf", svg.convert_to_pdf())
-    finally:
-        svg.close()
+def _i32(x: int) -> int:
+    x &= 0xFFFFFFFF
+    return x - 0x100000000 if x >= 0x80000000 else x
 
 
-def render_square(size: int, out: Path) -> None:
-    """Render the icon edge to edge at `size` x `size` pixels."""
-    svg = pymupdf.open(SOURCE)
-    try:
-        page = svg[0]
-        scale = size / page.rect.width
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        pix.save(out)
-    finally:
-        svg.close()
+def _imul(a: int, b: int) -> int:
+    return _i32((a & 0xFFFFFFFF) * (b & 0xFFFFFFFF))
 
 
-def render_maskable(size: int, out: Path) -> None:
-    """Render the artwork shrunk into the safe zone, on a full-bleed paper background."""
-    art = _svg_as_pdf()
-    canvas = pymupdf.open()
-    try:
-        page = canvas.new_page(width=SOURCE_SIZE, height=SOURCE_SIZE)
-        page.draw_rect(page.rect, color=None, fill=PAPER, width=0)
-        inset = SOURCE_SIZE * (1 - MASKABLE_SCALE) / 2
-        target = pymupdf.Rect(inset, inset, SOURCE_SIZE - inset, SOURCE_SIZE - inset)
-        page.show_pdf_page(target, art, 0)
-        scale = size / SOURCE_SIZE
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        pix.save(out)
-    finally:
-        canvas.close()
-        art.close()
+def mulberry32(seed: int):
+    """The same generator the design preview used (JavaScript mulberry32), bit for bit."""
+    s = _i32(seed)
+
+    def rand() -> float:
+        nonlocal s
+        s = _i32(s + 0x6D2B79F5)
+        t = _imul(s ^ ((s & 0xFFFFFFFF) >> 15), 1 | s)
+        t = _i32(_i32(t + _imul(t ^ ((t & 0xFFFFFFFF) >> 7), 61 | t)) ^ t)
+        return ((t ^ ((t & 0xFFFFFFFF) >> 14)) & 0xFFFFFFFF) / 4294967296
+
+    return rand
+
+
+def _f(v: float) -> str:
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def marbling_svg() -> str:
+    rand = mulberry32(SEED)
+    shapes: list[str] = []
+    for _ in range(CELLS):
+        x, y = rand() * 600 - 44, rand() * 600 - 44
+        r = R_MIN + rand() * (R_MAX - R_MIN)
+        shapes.append(
+            f'<circle cx="{_f(x)}" cy="{_f(y)}" r="{_f(r)}" fill="{BASE}" stroke="{VEIN}" '
+            'stroke-width="3.6"/>'
+        )
+        if rand() < 0.8:
+            cx, cy = x + (rand() - 0.5) * r * 0.35, y + (rand() - 0.5) * r * 0.35
+            rr = r * (0.42 + rand() * 0.22)
+            shapes.append(
+                f'<circle cx="{_f(cx)}" cy="{_f(cy)}" r="{_f(rr)}" fill="{DEEP}" opacity=".75"/>'
+            )
+        if rand() < 0.6:
+            shapes.append(
+                f'<circle cx="{_f(x)}" cy="{_f(y)}" r="{_f(r * 0.74)}" fill="none" '
+                f'stroke="{LINE}" stroke-width="2" opacity=".8"/>'
+            )
+        if rand() < 0.35:
+            cx, cy = x + (rand() - 0.5) * r * 0.3, y + (rand() - 0.5) * r * 0.3
+            rr = r * (0.14 + rand() * 0.1)
+            shapes.append(
+                f'<circle cx="{_f(cx)}" cy="{_f(cy)}" r="{_f(rr)}" fill="{LIGHT}" opacity=".8"/>'
+            )
+    body = "\n    ".join(shapes)
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Anagnostes app icon: stone-marbled endpaper in deep green with cream veins.
+       Generated by scripts/make-icons.py (seed {SEED}); edit the script, not this file.
+       Full-bleed square; iOS and Android apply their own corner masks. -->
+  <defs>
+    <filter id="marble" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.009" numOctaves="2" seed="3" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="30" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect width="512" height="512" fill="{BASE}"/>
+  <g filter="url(#marble)">
+    <rect x="-40" y="-40" width="592" height="592" fill="{BASE}"/>
+    {body}
+  </g>
+</svg>
+"""
+
+
+def find_edge() -> Path:
+    for p in EDGE_PATHS:
+        if p.is_file():
+            return p
+    found = shutil.which("msedge")
+    if found:
+        return Path(found)
+    raise SystemExit(
+        "Microsoft Edge not found; it renders the SVG filter. Install Edge or add it to PATH."
+    )
+
+
+def _wait_for_file(path: Path, timeout: float = 60) -> None:
+    """msedge.exe hands off to a background browser process and returns at once, so the
+    screenshot appears a little later. Wait until it exists and its size has settled."""
+    deadline = time.monotonic() + timeout
+    last = -1
+    while time.monotonic() < deadline:
+        if path.is_file():
+            size = path.stat().st_size
+            if size > 0 and size == last:
+                return
+            last = size
+        time.sleep(0.5)
+    raise SystemExit(f"Edge did not write {path} within {timeout:.0f} s")
+
+
+def render_master(svg: Path, out: Path, size: int = MASTER_SIZE) -> None:
+    """Screenshot the SVG at size x size with headless Edge (it draws SVG filters correctly)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "icon.html"
+        page.write_text(
+            "<!doctype html><html><head><style>html,body{margin:0;padding:0;overflow:hidden;"
+            f"background:{BASE}}}img{{display:block;width:{size}px;height:{size}px}}</style></head>"
+            f'<body><img src="{svg.as_uri()}"></body></html>',
+            encoding="utf-8",
+        )
+        shot = Path(tmp) / "shot.png"
+        subprocess.run(
+            [
+                str(find_edge()),
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--force-device-scale-factor=1",
+                f"--window-size={size},{size}",
+                "--allow-file-access-from-files",
+                f"--user-data-dir={Path(tmp) / 'profile'}",
+                f"--screenshot={shot}",
+                page.as_uri(),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        _wait_for_file(shot)
+        with Image.open(shot) as im:
+            im = im.convert("RGB")
+            if im.size != (size, size):
+                im = im.crop((0, 0, size, size))
+            im.save(out)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    for name, size in SQUARE_SIZES.items():
-        render_square(size, ICON_DIR / name)
-        log.info("wrote %s (%d px)", name, size)
-    render_maskable(512, ICON_DIR / "icon-maskable-512.png")
-    log.info("wrote icon-maskable-512.png (512 px, maskable)")
+    SOURCE.write_text(marbling_svg(), encoding="utf-8")
+    log.info("wrote %s", SOURCE.name)
+    with tempfile.TemporaryDirectory() as tmp:
+        master_path = Path(tmp) / "master.png"
+        render_master(SOURCE, master_path)
+        with Image.open(master_path) as master:
+            for name, size in SIZES.items():
+                master.resize((size, size), Image.Resampling.LANCZOS).save(
+                    ICON_DIR / name, optimize=True
+                )
+                log.info("wrote %s (%d px)", name, size)
 
 
 if __name__ == "__main__":
