@@ -598,8 +598,11 @@ def _denoise(seg: np.ndarray, src: Path, sr: int, an: _Analysis, start_s: float,
 
     lo = max(0.0, start_s - DENOISE_CONTEXT_S)
     region = decode_audio(src, sr, start=lo, seconds=dur_s + 2 * DENOISE_CONTEXT_S)
-    runs = [(a, b) for a, b in _runs(_pause_mask(an.speech))
-            if (b - a) * HOP_S >= 0.3 and lo <= a * HOP_S and b * HOP_S <= lo + len(region) / sr]
+    runs = [
+        (a, b)
+        for a, b in _runs(_pause_mask(an.speech))
+        if (b - a) * HOP_S >= 0.3 and lo <= a * HOP_S and b * HOP_S <= lo + len(region) / sr
+    ]
     noise = [region[int((a * HOP_S - lo) * sr) : int((b * HOP_S - lo) * sr)] for a, b in runs]
     noise_s = sum(len(n) for n in noise) / sr
     if noise_s < DENOISE_MIN_PROFILE_S:
@@ -728,10 +731,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", type=Path, help="default: all of voices/reference/")
     ap.add_argument("--out", type=Path, default=None, help="default: voices/prepared/")
     ap.add_argument("--no-transcribe", action="store_true")
-    ap.add_argument("--denoise", default="auto", metavar="STRENGTH",
-                    help="remove steady background noise: 'auto' (default: strength "
-                         f"{DENOISE_AUTO_STRENGTH} when speech is under {DENOISE_AUTO_BELOW_DB:.0f} "
-                         "dB above the noise), 'off', or 0-1 (0.75 natural, 0.9 strong)")
+    ap.add_argument(
+        "--denoise",
+        default="auto",
+        metavar="STRENGTH",
+        help="remove steady background noise: 'auto' (default: strength "
+        f"{DENOISE_AUTO_STRENGTH} when speech is under {DENOISE_AUTO_BELOW_DB:.0f} "
+        "dB above the noise), 'off', or 0-1 (0.75 natural, 0.9 strong)",
+    )
     args = ap.parse_args(argv)
     if args.denoise == "auto":
         args.denoise = DENOISE_AUTO
@@ -759,7 +766,11 @@ def main(argv: list[str] | None = None) -> int:
     for f in files:
         name, notes = names[f]
         r = prepare_reference(
-            f, out_dir, transcribe=not args.no_transcribe, name=name, extra_findings=notes,
+            f,
+            out_dir,
+            transcribe=not args.no_transcribe,
+            name=name,
+            extra_findings=notes,
             denoise=args.denoise,
         )
         lang = f", language {r.language}" if r.language else ""

@@ -1,6 +1,13 @@
 # Anagnostes worker settings (committed defaults). Override any key in config.local.toml.
 # Voice choices from the Step 1 bake-off (2026-12-01); see bakeoff/RESULTS.md.
 
+[paths]                                 # relative paths resolve against the repo root
+voices = "voices/prepared"
+work = "work"
+logs = "logs"
+local_inbox = ""                        # empty = auto-detect the Drive for Desktop mirror later
+pronunciations = "pronunciations.toml"
+
 [defaults]
 book_engine = "expressive"
 article_engine = "simple"
@@ -27,6 +34,8 @@ bitrate = "64k"
 sentence_pause_s = 0.30
 paragraph_pause_s = 0.60
 heading_pause_s = 0.80
+piece_gap_s = 0.08            # between pieces of one sentence, same voice
+role_switch_gap_s = 0.15      # between pieces of one sentence when narration <-> dialogue
 
 [parts]
 max_minutes = 45

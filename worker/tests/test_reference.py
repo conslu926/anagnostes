@@ -132,10 +132,8 @@ def test_denoise_lowers_noise_floor(tmp_path):
         pw = 10 ** (an.db / 10)
         return 10 * np.log10(pw[ref._pause_mask(an.speech)].mean() / pw[an.speech].mean())
 
-    plain = ref.prepare_reference(src, tmp_path / "a", target_sr=SR, transcribe=False,
-                                  denoise=0.0)
-    clean = ref.prepare_reference(src, tmp_path / "b", target_sr=SR, transcribe=False,
-                                  denoise=0.75)
+    plain = ref.prepare_reference(src, tmp_path / "a", target_sr=SR, transcribe=False, denoise=0.0)
+    clean = ref.prepare_reference(src, tmp_path / "b", target_sr=SR, transcribe=False, denoise=0.75)
     assert "denoised" in codes(clean, "info") and "denoised" not in codes(plain)
     # Default (auto) cleans this noisy clip at the strong setting...
     auto = ref.prepare_reference(src, tmp_path / "c", target_sr=SR, transcribe=False)
