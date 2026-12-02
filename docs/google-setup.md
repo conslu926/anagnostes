@@ -34,14 +34,19 @@ You will create one project with two "clients": a **Desktop** client for the PC 
 2. In the filter, type `drive.file` and tick **`.../auth/drive.file`** ("See, edit, create, and delete only the specific Google Drive files you use with this app").
 3. **Update** → **Save**.
 
-## E. Add yourself as a test user (publish later, in Build Step 6)
-Google only lets you publish ("In production") once the Branding page has a homepage URL and a privacy policy URL. Those pages go up with the app on GitHub Pages in Build Step 6, so for now:
+## E. Add yourself as a test user, then publish
 1. Open **Audience** → **Test users** → **Add users**, enter your own Google address → **Save**.
-2. Leave the Publishing status on **Testing**.
+2. Open **Branding** and fill in exactly these (the pages are live on GitHub Pages):
+   - **Application home page:** `https://conslu926.github.io/anagnostes/`
+   - **Application privacy policy link:** `https://conslu926.github.io/anagnostes/privacy.html`
+   - **Authorized domains** → **Add domain:** `conslu926.github.io`
 
-While in Testing, Google expires the PC worker's sign-in after 7 days; if the worker log says to run `anagnostes auth`, do setup step H again.
+   Leave every other field as it is → **Save**.
+3. Open **Audience** → under Publishing status press **Publish app** → **Confirm**.
 
-**Not now. Later, in Build Step 6:** Claude will put a home page and a privacy page online with the app and give you the two exact links. You then paste them into **Branding** (Application home page, Application privacy policy link, and the Authorized domain), **Save**, and press **Audience** → **Publish app**. Nothing to do about this today.
+Google then shows the app as "In production" but "unverified". That is fine for personal use: at sign-in you see a "Google hasn't verified this app" screen; press **Advanced** → **Go to Anagnostes (unsafe)**. Nothing gets reviewed by Google, because `drive.file` is not a sensitive scope.
+
+Why publish: while the status is **Testing**, Google expires the PC worker's sign-in after 7 days. Published, it lasts until you revoke it. If you skip step 2–3, the worker still works, but when its log says to run `anagnostes auth`, do setup step H again.
 
 ## F. Create the Desktop client (for the PC worker)
 1. Open **Clients** → **Create client**.
