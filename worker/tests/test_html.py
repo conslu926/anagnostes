@@ -275,3 +275,124 @@ def test_trafilatura_called_without_favor_precision(monkeypatch):
         html_mod.html_to_document("<html><body><p>hi</p></body></html>", url=None, title_hint="t")
     assert seen  # the call was captured
     assert not seen.get("favor_precision", False)
+
+
+# ---- cover (local files only, never the network) --------------------------------------------------
+def _img_bytes(size=(400, 600), fmt="PNG") -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, (40, 90, 160)).save(buf, fmt)
+    return buf.getvalue()
+
+
+def _page(head: str = "", body_top: str = "") -> str:
+    return (
+        f"<html><head><title>Cover test</title>{head}</head><body><article><h1>Cover test</h1>"
+        f"{body_top}<p>{_p('Alpha')}</p><p>{_p('Beta')}</p></article></body></html>"
+    )
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    import urllib.request
+
+    def boom(*a, **k):
+        raise AssertionError("a local HTML file must never fetch from the network")
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+
+
+def test_cover_og_image_next_to_file(tmp_path: Path, no_network):
+    img = _img_bytes()
+    (tmp_path / "pics").mkdir()
+    (tmp_path / "pics" / "cover.png").write_bytes(img)
+    f = tmp_path / "a.html"
+    f.write_text(_page('<meta property="og:image" content="pics/cover.png">'), encoding="utf-8")
+    doc = extract_html(f)
+    assert doc.cover == img and doc.title == "Cover test"
+
+
+def test_cover_og_image_data_uri(tmp_path: Path, no_network):
+    import base64
+
+    img = _img_bytes(fmt="JPEG")
+    uri = "data:image/jpeg;base64," + base64.b64encode(img).decode("ascii")
+    f = tmp_path / "a.html"
+    f.write_text(_page(f'<meta property="og:image" content="{uri}">'), encoding="utf-8")
+    assert extract_html(f).cover == img
+
+
+def test_cover_remote_og_image_falls_back_to_article_img(tmp_path: Path, no_network):
+    big = _img_bytes((640, 480))
+    (tmp_path / "small.png").write_bytes(_img_bytes((120, 120)))
+    (tmp_path / "unsized.png").write_bytes(_img_bytes((200, 200)))  # real width < 300
+    (tmp_path / "big.png").write_bytes(big)
+    body = (
+        '<img src="https://example.com/remote.jpg" width="800">'
+        '<img src="small.png" width="120">'
+        '<img src="unsized.png">'
+        '<img src="big.png" width="640">'
+    )
+    head = '<meta property="og:image" content="https://example.com/og.jpg">'
+    f = tmp_path / "a.html"
+    f.write_text(_page(head, body), encoding="utf-8")
+    assert extract_html(f).cover == big
+
+
+def test_cover_none_for_remote_only_or_escaping_paths(tmp_path: Path, no_network):
+    sub = tmp_path / "site"
+    sub.mkdir()
+    (tmp_path / "outside.png").write_bytes(_img_bytes())
+    body = '<img src="https://example.com/a.jpg"><img src="../outside.png"><img src="/etc/x.png">'
+    f = sub / "a.html"
+    f.write_text(_page('<meta property="og:image" content="../outside.png">', body), "utf-8")
+    assert extract_html(f).cover is None
+
+
+def test_html_to_document_has_no_cover():
+    assert html_to_document(_page(), url=None, title_hint=None).cover is None
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "%5C%5Cevil.example%5Cshare%5Cx.png",  # \evil.example\share\x.png once decoded
+        "%2F%2Fevil.example/share/x.png",
+        "%5C..%5Coutside.png",
+        "%2E%2E/outside.png",
+        "..%5Coutside.png",
+        "C%3A/Windows/x.png",
+        "C:x.png",
+        "%2Fetc%2Fx.png",
+        "a/../../outside.png",
+    ],
+)
+def test_cover_rejects_encoded_unc_drive_and_traversal(
+    tmp_path: Path, no_network, monkeypatch, src
+):
+    real_resolve = Path.resolve
+
+    def guarded(self, *a, **k):
+        if str(self).startswith(("\\\\", "//")):
+            raise AssertionError(f"resolved a UNC path: {self}")
+        return real_resolve(self, *a, **k)
+
+    monkeypatch.setattr(Path, "resolve", guarded)
+    sub = tmp_path / "site"
+    sub.mkdir()
+    (tmp_path / "outside.png").write_bytes(_img_bytes())
+    head = f'<meta property="og:image" content="{src}">'
+    f = sub / "a.html"
+    f.write_text(_page(head, f'<img src="{src}" width="600">'), encoding="utf-8")
+    assert extract_html(f).cover is None
+
+
+def test_cover_encoded_but_local_name_still_works(tmp_path: Path, no_network):
+    img = _img_bytes()
+    (tmp_path / "my cover.png").write_bytes(img)
+    f = tmp_path / "a.html"
+    f.write_text(_page('<meta property="og:image" content="./my%20cover.png">'), "utf-8")
+    assert extract_html(f).cover == img

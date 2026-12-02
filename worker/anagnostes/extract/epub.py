@@ -894,6 +894,8 @@ def _extract(z: _Zip, path: Path, title_hint: str | None) -> Document:
             except (ValueError, etree.LxmlError) as e:
                 log.warning("skipping unreadable %s: %s", name, e)
 
+    cover = _find_cover(z, opf, opf_name, manifest, docs)
+
     # --- noteref targets -> note body elements
     id_index: dict[str, dict[str, object]] = {}
     for name, root in docs.items():
@@ -989,7 +991,102 @@ def _extract(z: _Zip, path: Path, title_hint: str | None) -> Document:
     if not any(_has_prose(c.blocks) for c in chapters):
         raise ExtractError(f"{path.name} contains no readable text")
     return Document(title=title, author=author, source_type="epub", chapters=chapters,
-                    language=language)  # fmt: skip
+                    language=language, cover=cover)  # fmt: skip
+
+
+# ---- cover ---------------------------------------------------------------------------------------
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff")
+_COVER_PAGE_MAX_TEXT = 40  # a cover page may carry a short alt-like caption, nothing more
+
+
+def _is_image(name: str, mtype: str) -> bool:
+    if mtype == "image/svg+xml":
+        return False  # not decodable without a renderer
+    return mtype.startswith("image/") or name.lower().endswith(_IMAGE_EXT)
+
+
+def _page_images(root, base: str) -> list[str]:
+    found: list[str] = []
+    for el in root.iter():
+        tag = _local(el)
+        if tag == "img":
+            src = el.get("src")
+        elif tag == "image":  # <svg><image xlink:href=...> cover pages
+            src = el.get(_XLINK_HREF) or el.get("href") or el.get("xlink:href")
+        else:
+            continue
+        if src and not src.strip().lower().startswith("data:"):
+            found.append(_resolve(base, src)[0])
+    return found
+
+
+def _page_body_text(root) -> str:
+    body = next((el for el in root.iter() if _local(el) == "body"), root)
+    return _plain(body)
+
+
+def _cover_from_page(z: _Zip, name: str, docs: dict, single_only: bool) -> bytes | None:
+    root = docs.get(z.find(name) or name)
+    if root is None:
+        return None
+    imgs = _page_images(root, name)
+    if not imgs or (single_only and len(imgs) != 1):
+        return None
+    if single_only and len(_page_body_text(root)) > _COVER_PAGE_MAX_TEXT:
+        return None
+    return z.read(imgs[0])
+
+
+def _find_cover(z: _Zip, opf, opf_name: str, manifest: dict, docs: dict) -> bytes | None:
+    """Raw cover image bytes (ARCHITECTURE.md §2.1), or None. Never raises."""
+    try:
+        return _find_cover_inner(z, opf, opf_name, manifest, docs)
+    except Exception as e:  # noqa: BLE001 - a cover is optional; never fail the book over it
+        log.info("EPUB cover lookup failed: %s", e)
+        return None
+
+
+def _find_cover_inner(z: _Zip, opf, opf_name: str, manifest: dict, docs: dict) -> bytes | None:
+    # 1. EPUB 3: manifest item with properties="cover-image"
+    for name, mtype, props in manifest.values():
+        if "cover-image" in props and _is_image(name, mtype) and (data := z.read(name)):
+            return data
+    # 2. EPUB 2: <meta name="cover" content="<item id>"> (some books put the href there)
+    for m in opf.xpath("//*[local-name()='metadata']/*[local-name()='meta'][@name='cover']"):
+        ref = (m.get("content") or "").strip()
+        entry = manifest.get(ref)
+        name, mtype = (entry[0], entry[1]) if entry else (_resolve(opf_name, ref)[0], "")
+        if ref and _is_image(name, mtype) and (data := z.read(name)):
+            return data
+    # 3. guide <reference type="cover"> / nav landmarks epub:type="cover": a page or an image
+    pages: list[str] = []
+    for r in opf.xpath("//*[local-name()='guide']/*[local-name()='reference']"):
+        if (r.get("type") or "").strip().lower() == "cover" and r.get("href"):
+            pages.append(_resolve(opf_name, r.get("href"))[0])
+    for name, _mtype, props in manifest.values():
+        root = docs.get(name)
+        if "nav" not in props or root is None:
+            continue
+        for nav in (el for el in root.iter() if _local(el) == "nav"):
+            if "landmarks" not in _etype(nav):
+                continue
+            for a in (el for el in nav.iter() if _local(el) == "a"):
+                if "cover" in _etype(a) and a.get("href"):
+                    pages.append(_resolve(name, a.get("href"))[0])
+    for page in pages:
+        if _is_image(page, ""):
+            data = z.read(page)
+        else:
+            data = _cover_from_page(z, page, docs, single_only=False)
+        if data:
+            return data
+    # 4. the first spine document, when its body is just one image
+    for ref in opf.xpath("//*[local-name()='spine']/*[local-name()='itemref']")[:1]:
+        entry = manifest.get(ref.get("idref") or "")
+        if entry:
+            return _cover_from_page(z, entry[0], docs, single_only=True)
+    return None
 
 
 def _read_toc(z: _Zip, opf, manifest, opf_name: str, docs: dict) -> list[_Entry]:

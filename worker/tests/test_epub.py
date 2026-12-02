@@ -700,3 +700,135 @@ def test_binary_spine_file_is_skipped_not_read(tmp_path):
     doc = extract_epub(build(tmp_path, files, ["bad.xhtml", "c1.xhtml"]))
     paras = [b.text for c in doc.chapters for b in c.blocks if isinstance(b, Paragraph)]
     assert paras == [PROSE.strip()]
+
+
+# ---- cover ----------------------------------------------------------------------------------------
+def _image(color=(200, 80, 40), fmt="PNG") -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 450), color).save(buf, fmt)
+    return buf.getvalue()
+
+
+def with_cover(
+    tmp_path, *, manifest="", metadata="", tail="", images: dict[str, bytes], files=None,
+    spine=None, nav=None,
+):  # fmt: skip
+    """two_chapters-style EPUB plus extra OPF markup and image entries (names under OEBPS/)."""
+    files = files or {
+        "c1.xhtml": xhtml(f"<h1>Chapter One</h1><p>{PROSE}</p>"),
+        "c2.xhtml": xhtml(f"<h1>Chapter Two</h1><p>{PROSE}</p>"),
+    }
+    path = build(tmp_path, files, spine or ["c1.xhtml", "c2.xhtml"], nav=nav)
+    with zipfile.ZipFile(path) as zf:
+        entries = {n: zf.read(n) for n in zf.namelist()}
+    opf = entries["OEBPS/content.opf"].decode("utf-8")
+    opf = opf.replace("</manifest>", manifest + "</manifest>")
+    opf = opf.replace("</metadata>", metadata + "</metadata>")
+    opf = opf.replace("</package>", tail + "</package>")
+    entries["OEBPS/content.opf"] = opf.encode("utf-8")
+    entries.update({f"OEBPS/{n}": b for n, b in images.items()})
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", entries.pop("mimetype"), compress_type=zipfile.ZIP_STORED)
+        for n, b in entries.items():
+            zf.writestr(n, b)
+    return path
+
+
+def test_cover_from_cover_image_property(tmp_path):
+    img = _image()
+    path = with_cover(
+        tmp_path,
+        manifest='<item id="ci" href="images/cover.png" media-type="image/png" '
+        'properties="cover-image"/><item id="other" href="images/x.jpg" media-type="image/jpeg"/>',
+        metadata='<meta name="cover" content="other"/>',
+        images={"images/cover.png": img, "images/x.jpg": _image((0, 0, 0), "JPEG")},
+    )
+    doc = extract_epub(path)
+    assert doc.cover == img
+    assert [c.title for c in doc.chapters] == ["Chapter One", "Chapter Two"]
+
+
+def test_cover_from_meta_name_cover(tmp_path):
+    img = _image(fmt="JPEG")
+    path = with_cover(
+        tmp_path,
+        manifest='<item id="cov" href="Cover.JPG" media-type="image/jpeg"/>',
+        metadata='<meta name="cover" content="cov"/>',
+        images={"Cover.JPG": img},
+    )
+    assert extract_epub(path).cover == img
+
+
+def test_cover_from_guide_page(tmp_path):
+    img = _image()
+    files = {
+        "cover.xhtml": xhtml('<div><img src="img/front%20page.png" alt="Cover"/></div>'),
+        "c1.xhtml": xhtml(f"<h1>Chapter One</h1><p>{PROSE}</p>"),
+    }
+    path = with_cover(
+        tmp_path,
+        tail='<guide><reference type="cover" title="Cover" href="cover.xhtml"/></guide>',
+        images={"img/front page.png": img},
+        files=files,
+        spine=["c1.xhtml"],  # the cover page is in the manifest but not in the spine
+    )
+    assert extract_epub(path).cover == img
+
+
+def test_cover_from_nav_landmark(tmp_path):
+    img = _image()
+    nav = xhtml(
+        '<nav epub:type="toc"><ol><li><a href="c1.xhtml">Chapter One</a></li></ol></nav>'
+        '<nav epub:type="landmarks"><ol><li><a epub:type="cover" href="cover.xhtml">Cover</a>'
+        "</li></ol></nav>"
+    )
+    files = {
+        "cover.xhtml": xhtml('<p>Cover of the book</p><img src="pic.png"/>'),
+        "c1.xhtml": xhtml(f"<h1>Chapter One</h1><p>{PROSE}</p>"),
+    }
+    path = with_cover(tmp_path, images={"pic.png": img}, files=files, spine=["c1.xhtml"], nav=nav)
+    assert extract_epub(path).cover == img
+
+
+def test_cover_from_first_spine_svg_page(tmp_path):
+    img = _image(fmt="JPEG")
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        'viewBox="0 0 300 450"><image width="300" height="450" xlink:href="c.jpg"/></svg>'
+    )
+    files = {
+        "titlepage.xhtml": xhtml(svg),
+        "c1.xhtml": xhtml(f"<h1>Chapter One</h1><p>{PROSE}</p>"),
+    }
+    path = with_cover(
+        tmp_path, images={"c.jpg": img}, files=files, spine=["titlepage.xhtml", "c1.xhtml"]
+    )
+    doc = extract_epub(path)
+    assert doc.cover == img
+    assert any(PROSE.strip() in t for t in paras(doc.chapters[-1]))
+
+
+def test_first_spine_page_with_text_is_not_a_cover(tmp_path):
+    files = {
+        "c1.xhtml": xhtml(f'<h1>Chapter One</h1><img src="fig.png"/><p>{PROSE}</p>'),
+        "c2.xhtml": xhtml(f"<h1>Chapter Two</h1><p>{PROSE}</p>"),
+    }
+    path = with_cover(tmp_path, images={"fig.png": _image()}, files=files)
+    assert extract_epub(path).cover is None
+
+
+def test_no_cover_and_broken_cover_reference(tmp_path):
+    assert extract_epub(two_chapters(tmp_path)).cover is None
+    path = with_cover(
+        tmp_path,
+        manifest='<item id="ci" href="missing.png" media-type="image/png" '
+        'properties="cover-image"/>',
+        metadata='<meta name="cover" content="nonexistent-id"/>',
+        images={},
+    )
+    doc = extract_epub(path)
+    assert doc.cover is None and len(doc.chapters) == 2

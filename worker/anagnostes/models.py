@@ -48,6 +48,7 @@ class Document:
     source_type: SourceType
     chapters: list[Chapter]  # an article is one Chapter
     language: Lang | None = None  # extractor may set it; otherwise detected
+    cover: bytes | None = None  # raw image bytes as found; cover.normalize_cover() cleans them
 
 
 # ---- hints from the filename / reconvert request ------------------------------------------------

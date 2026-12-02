@@ -21,6 +21,11 @@ dependencies = [
   "lxml",
   "pymupdf",        # AGPL; fine for personal, non-distributed use
   "trafilatura",
+  "pillow",                     # cover images (cover.py)
+  "google-api-python-client",   # Drive v3 (worker uploads, Inbox listing)
+  "google-auth",
+  "google-auth-oauthlib",       # installed-app OAuth (`anagnostes auth`)
+  "google-auth-httplib2",
 ]
 
 [project.optional-dependencies]

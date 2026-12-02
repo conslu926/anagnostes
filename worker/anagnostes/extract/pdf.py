@@ -855,9 +855,36 @@ def extract_pdf(
             title = path.stem
         author = (meta.get("author") or "").strip() or None
 
+    # No cover here: the pipeline calls render_cover() only once the plan makes this PDF a book.
     return Document(
         title=title,
         author=author,
         source_type="pdf",
         chapters=_chapters(blocks),
     )
+
+
+COVER_HEIGHT = 1000  # px; the cover module downsizes further if needed
+COVER_MAX_PIXELS = 4_000_000
+COVER_MAX_ASPECT = 3.0
+
+
+def render_cover(path: Path) -> bytes | None:
+    """Page 1 rendered ~1000 px tall (at most ~4 Mpx), as PNG bytes; None for a page more than
+    3:1 either way or on any error. Never raises."""
+    import pymupdf
+
+    try:
+        with pymupdf.open(path) as doc:
+            if doc.needs_pass or doc.page_count == 0:
+                return None
+            page = doc[0]
+            w, h = float(page.rect.width), float(page.rect.height)
+            if w <= 0 or h <= 0 or max(w, h) / min(w, h) > COVER_MAX_ASPECT:
+                return None
+            zoom = min(COVER_HEIGHT / h, math.sqrt(COVER_MAX_PIXELS / (w * h)))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            return pix.tobytes("png")
+    except Exception as e:  # noqa: BLE001 - a cover is optional
+        log.info("could not render PDF page 1 as a cover: %s", e)
+        return None

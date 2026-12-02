@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .cover import fallback_color
 from .models import (
     FootnoteUnit,
     ItemPlan,
@@ -30,6 +32,8 @@ from .models import (
 )
 
 TIME_DECIMALS = 2
+_COVER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.jpg$")
+_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def part_filenames(index: int, total_parts: int) -> tuple[str, str]:
@@ -134,8 +138,11 @@ def validate_timing(obj: Any) -> list[str]:
 
 # ---- manifest.json -----------------------------------------------------------------------------
 def manifest_dict(
-    plan: ItemPlan, parts: list[PartResult], created: str, converted: str | None = None
-) -> dict:
+    plan: ItemPlan, parts: list[PartResult], created: str, converted: str | None = None,
+    *, cover: str | None = None, color: str | None = None,
+) -> dict:  # fmt: skip
+    """`cover` is the cover image's file name in the item folder (omitted when None); `color`
+    is always written, defaulting to the id's palette tone."""
     parts = sorted(parts, key=lambda p: p.index)
     total = len(parts)
     out = {
@@ -162,14 +169,17 @@ def manifest_dict(
     }
     if converted:
         out["converted"] = converted
+    if cover:
+        out["cover"] = cover
+    out["color"] = color or fallback_color(plan.id)
     return out
 
 
 def write_manifest(
     path: Path, plan: ItemPlan, parts: list[PartResult], created: str,
-    converted: str | None = None,
+    converted: str | None = None, *, cover: str | None = None, color: str | None = None,
 ) -> None:  # fmt: skip
-    obj = manifest_dict(plan, parts, created, converted)
+    obj = manifest_dict(plan, parts, created, converted, cover=cover, color=color)
     errors = validate_manifest(obj)
     if errors:
         raise ValueError("invalid manifest: " + "; ".join(errors[:5]))
@@ -193,6 +203,10 @@ def validate_manifest(obj: Any, sentence_counts: dict[int, int] | None = None) -
         errs.append("'language' must be 'en' or 'fr'")
     if obj.get("engine") not in ("simple", "expressive"):
         errs.append("'engine' must be 'simple' or 'expressive'")
+    if "cover" in obj and not (isinstance(obj["cover"], str) and _COVER_NAME.match(obj["cover"])):
+        errs.append("'cover' must be a plain .jpg file name")
+    if "color" in obj and not (isinstance(obj["color"], str) and _COLOR.match(obj["color"])):
+        errs.append("'color' must be '#rrggbb'")
     parts = obj.get("parts")
     if not isinstance(parts, list) or not parts:
         errs.append("'parts' must be a non-empty list")

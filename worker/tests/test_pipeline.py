@@ -401,3 +401,223 @@ def test_crash_during_publish_leaves_no_stale_manifest(tmp_path, cfg, fake, monk
     assert fake.calls == []  # everything was staged: it only re-publishes
     assert not list(res.out_dir.glob(".part-*.tmp"))
     assert check_output(res, 3)["language"] == "fr"
+
+
+# ---- covers and colour ----------------------------------------------------------------------------
+def _png(color=(255, 120, 20), size=(400, 600)) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _with_cover(monkeypatch, data, source_type=None):
+    """Make extraction attach `data` (a callable returning bytes or None) as the raw cover, and
+    optionally pretend the document came from another source type (e.g. "url")."""
+    real = pipeline.extract_mod.extract
+
+    def fake(path, title_hint=None):
+        doc = real(path, title_hint=title_hint)
+        doc.cover = data()
+        if source_type:
+            doc.source_type = source_type
+        return doc
+
+    monkeypatch.setattr(pipeline.extract_mod, "extract", fake)
+
+
+def _pdf(tmp_path, pages: list[str], name: str) -> Path:
+    import pymupdf
+
+    doc = pymupdf.open()
+    for i, head in enumerate(pages):
+        page = doc.new_page()
+        page.insert_text((72, 100), head, fontsize=20)
+        y = 140
+        for k in range(3):
+            page.insert_text(
+                (72, y), f"{head} line {k} of the quick brown fox near the river bank.", fontsize=11
+            )
+            y += 14
+    if len(pages) > 1:
+        doc.set_toc([[1, h, i + 1] for i, h in enumerate(pages)])
+    out = tmp_path / name
+    doc.save(out)
+    doc.close()
+    return out
+
+
+def test_no_cover_gets_palette_colour(tmp_path, cfg, fake):
+    from anagnostes import cover
+
+    src = write(tmp_path, "note.txt", "T\n\nHello there.\n")
+    res = pipeline.convert_item(src, ItemHints(), cfg, tmp_path / "out", title_hint="T")
+    m = check_output(res, 1)
+    assert "cover" not in m and not (res.out_dir / "cover.jpg").exists()
+    assert m["color"] == cover.fallback_color(m["id"]) and m["color"] in cover.PALETTE
+
+
+def test_cover_published_with_muted_colour(tmp_path, cfg, fake, monkeypatch):
+    from anagnostes import cover
+
+    _with_cover(monkeypatch, _png)
+    src = write(tmp_path, "book.md", BOOK)
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out")
+    m = check_output(res, 3)
+    assert m["cover"] == "cover.jpg"
+    jpg = (res.out_dir / "cover.jpg").read_bytes()
+    assert jpg[:3] == b"\xff\xd8\xff" and len(jpg) <= cover.MAX_BYTES
+    assert m["color"] == cover.cover_color(jpg) and m["color"] not in cover.PALETTE
+    assert [p.name for p in (cfg.work_dir / m["id"]).iterdir()] == ["source"]
+
+
+def test_bad_cover_never_fails_conversion(tmp_path, cfg, fake, monkeypatch, caplog):
+    from anagnostes import cover
+
+    _with_cover(monkeypatch, lambda: b"definitely not an image")
+    src = write(tmp_path, "note.txt", "T\n\nHello there.\n")
+    with caplog.at_level("INFO"):
+        res = pipeline.convert_item(src, ItemHints(), cfg, tmp_path / "out", title_hint="T")
+    m = check_output(res, 1)
+    assert "cover" not in m and m["color"] == cover.fallback_color(m["id"])
+    assert any("cover" in r.getMessage() for r in caplog.records)
+
+
+def test_cover_problem_while_normalising_is_logged_not_raised(tmp_path, cfg, fake, monkeypatch):
+    from anagnostes import cover
+
+    def boom(data):
+        raise RuntimeError("decoder exploded")
+
+    monkeypatch.setattr(cover, "normalize_cover", boom)
+    _with_cover(monkeypatch, _png)
+    src = write(tmp_path, "note.txt", "T\n\nHello there.\n")
+    m = check_output(pipeline.convert_item(src, ItemHints(), cfg, tmp_path / "o", title_hint="T"))
+    assert "cover" not in m
+
+
+def test_pdf_article_has_no_cover_pdf_book_has_one(tmp_path, cfg, fake):
+    article = _pdf(tmp_path, ["Short Paper"], "paper.pdf")
+    r1 = pipeline.convert_item(article, ItemHints(), cfg, tmp_path / "out")
+    m1 = check_output(r1)
+    assert m1["type"] == "article" and "cover" not in m1
+    assert not (r1.out_dir / "cover.jpg").exists()
+
+    book = _pdf(tmp_path, ["Alpha Chapter", "Bravo Chapter", "Carol Chapter"], "book.pdf")
+    r2 = pipeline.convert_item(book, ItemHints(engine="simple"), cfg, tmp_path / "out")
+    m2 = check_output(r2)
+    assert m2["type"] == "book" and m2["cover"] == "cover.jpg"
+    from PIL import Image
+
+    with Image.open(r2.out_dir / "cover.jpg") as im:
+        assert im.format == "JPEG" and max(im.size) <= 1000 and im.size[1] > im.size[0]
+
+
+def _jpeg_size(path: Path) -> tuple[int, int]:
+    from PIL import Image
+
+    with Image.open(path) as im:
+        assert im.format == "JPEG"
+        return im.size
+
+
+def test_url_resume_keeps_cover_when_page_no_longer_yields_it(tmp_path, cfg, fake, monkeypatch):
+    covers = [_png((30, 60, 230))]  # first run finds a cover; the resumed run does not
+    _with_cover(monkeypatch, lambda: covers[0], source_type="url")
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    fake.fail_on = "Alpha"  # part 2
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    wd = next(cfg.work_dir.iterdir())
+    assert (wd / "cover.jpg").is_file() and (wd / "plan.json").is_file()
+
+    fake.fail_on = None
+    fake.calls.clear()
+    covers[0] = None  # e.g. the page's image host is down now
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    assert not any("First para" in t for t in fake.spoken)  # really resumed
+    m = check_output(res, 3)
+    assert m["cover"] == "cover.jpg" and _jpeg_size(res.out_dir / "cover.jpg") == (400, 600)
+
+
+def test_url_reconversion_keeps_published_cover(tmp_path, cfg, fake, monkeypatch):
+    covers = [_png()]
+    _with_cover(monkeypatch, lambda: covers[0], source_type="url")
+    src = write(tmp_path, "note.txt", "T\n\nHello there. Again.\n")
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(), cfg, out, title_hint="T")
+    m1 = json.loads(r1.manifest.read_text(encoding="utf-8"))
+    cached = cfg.work_dir / r1.item_id / "source" / "note.txt"
+    covers[0] = None
+    r2 = pipeline.convert_item(cached, ItemHints(language="fr"), cfg, out, title_hint="T")
+    m2 = check_output(r2, 1)
+    assert m2["cover"] == "cover.jpg" and m2["color"] == m1["color"] and "converted" in m2
+    assert _jpeg_size(r2.out_dir / "cover.jpg") == (400, 600)
+
+
+def test_url_fallback_cover_is_normalised_again(tmp_path, cfg, fake, monkeypatch):
+    covers = [_png()]
+    _with_cover(monkeypatch, lambda: covers[0], source_type="url")
+    src = write(tmp_path, "note.txt", "T\n\nHello there.\n")
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(), cfg, out, title_hint="T")
+    (r1.out_dir / "cover.jpg").write_bytes(b"tampered, not an image")
+    cached = cfg.work_dir / r1.item_id / "source" / "note.txt"
+    covers[0] = None
+    r2 = pipeline.convert_item(cached, ItemHints(language="fr"), cfg, out, title_hint="T")
+    m2 = check_output(r2, 1)
+    assert "cover" not in m2 and not (r2.out_dir / "cover.jpg").exists()
+
+
+@pytest.mark.parametrize("source_type", [None, "epub", "html"])
+def test_reconversion_without_cover_removes_it_for_rereadable_sources(
+    tmp_path, cfg, fake, monkeypatch, source_type
+):
+    from anagnostes import cover
+
+    covers = [_png()]
+    _with_cover(monkeypatch, lambda: covers[0], source_type=source_type)
+    src = write(tmp_path, "note.txt", "T\n\nHello there. Again.\n")
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out, title_hint="T")
+    assert (r1.out_dir / "cover.jpg").is_file()
+    cached = cfg.work_dir / r1.item_id / "source" / "note.txt"
+    covers[0] = None  # the source now yields no cover
+    r2 = pipeline.convert_item(
+        cached, ItemHints(engine="simple", language="fr"), cfg, out, title_hint="T"
+    )
+    m2 = check_output(r2, 1)
+    assert "cover" not in m2 and not (r2.out_dir / "cover.jpg").exists()
+    assert m2["color"] == cover.fallback_color(m2["id"])
+
+
+def test_resume_without_cover_for_rereadable_source(tmp_path, cfg, fake, monkeypatch):
+    covers = [_png()]
+    _with_cover(monkeypatch, lambda: covers[0])
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    fake.fail_on = "Alpha"
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    fake.fail_on = None
+    covers[0] = None
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    assert "cover" not in check_output(res, 3)
+
+
+def test_pdf_render_only_for_books(tmp_path, cfg, fake, monkeypatch):
+    from anagnostes.extract import pdf
+
+    calls = []
+    real = pdf.render_cover
+    monkeypatch.setattr(pdf, "render_cover", lambda p: calls.append(p) or real(p))
+    article = _pdf(tmp_path, ["Short Paper"], "paper.pdf")
+    pipeline.convert_item(article, ItemHints(), cfg, tmp_path / "out")
+    assert calls == []
+    book = _pdf(tmp_path, ["Alpha Chapter", "Bravo Chapter", "Carol Chapter"], "book.pdf")
+    pipeline.convert_item(book, ItemHints(engine="simple"), cfg, tmp_path / "out")
+    assert len(calls) == 1

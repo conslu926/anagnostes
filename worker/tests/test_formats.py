@@ -84,6 +84,28 @@ def test_manifest_validation_catches_errors():
         assert needle in text
 
 
+def test_manifest_cover_and_color(tmp_path):
+    from anagnostes.cover import PALETTE, fallback_color
+
+    plan = _plan(1)
+    parts = [PartResult(1, "Chapter 1", tmp_path / "a", tmp_path / "a", 10.0)]
+    m = F.manifest_dict(plan, parts, "2026-12-01T20:00:00Z")
+    assert "cover" not in m and m["color"] == fallback_color(plan.id) and m["color"] in PALETTE
+    m = F.manifest_dict(plan, parts, "2026-12-01T20:00:00Z", cover="cover.jpg", color="#4a2e22")
+    assert m["cover"] == "cover.jpg" and m["color"] == "#4a2e22"
+    assert F.validate_manifest(m) == []
+    path = tmp_path / "manifest.json"
+    F.write_manifest(path, plan, parts, "2026-12-01T20:00:00Z", cover="cover.jpg", color="#123456")
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert (written["cover"], written["color"]) == ("cover.jpg", "#123456")
+    for key, bad in [("cover", "../cover.jpg"), ("cover", "cover.png"), ("cover", "a/b.jpg"),
+                     ("cover", 3), ("color", "red"), ("color", "#12345"), ("color", None)]:  # fmt: skip
+        assert any(f"'{key}'" in e for e in F.validate_manifest({**m, key: bad})), (key, bad)
+    # older manifests without the fields stay valid
+    old = {k: v for k, v in m.items() if k not in ("cover", "color")}
+    assert F.validate_manifest(old) == []
+
+
 def test_part_filenames_width():
     assert F.part_filenames(7, 12) == ("part-007.mp3", "part-007.json")
     assert F.part_filenames(7, 1200) == ("part-0007.mp3", "part-0007.json")

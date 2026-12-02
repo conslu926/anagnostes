@@ -1,8 +1,8 @@
 """Convert one item end to end, resumably (ARCHITECTURE.md §3.4).
 
 Layout
-  work/<id>/plan.json, meta.json, source/<original>, part-NNN.chunks/NNNN.npz (checkpoints)
-  <out_root>/<id>/part-NNN.mp3, part-NNN.json, manifest.json (manifest strictly last)
+  work/<id>/plan.json, meta.json, cover.jpg, source/<original>, part-NNN.chunks/NNNN.npz
+  <out_root>/<id>/part-NNN.mp3, part-NNN.json, cover.jpg, manifest.json (manifest strictly last)
 
 A part is finished iff its MP3 and timing JSON both exist in the output dir; both are written
 atomically (MP3 first). A part in progress checkpoints every ~BLOCK_SENTENCES sentences, so a
@@ -25,12 +25,13 @@ from typing import Literal
 
 import numpy as np
 
+from anagnostes import cover as cover_mod
 from anagnostes import extract as extract_mod
 from anagnostes import formats, ids
 from anagnostes.audio import assemble
 from anagnostes.audio.encode import encode_mp3
 from anagnostes.config import Config
-from anagnostes.models import ItemHints, ItemPlan, PartPlan, PartResult, SentenceUnit
+from anagnostes.models import Document, ItemHints, ItemPlan, PartPlan, PartResult, SentenceUnit
 from anagnostes.text.chunking import chunk_for_synthesis
 from anagnostes.text.partition import plan_item
 from anagnostes.text.pronounce import Pronouncer
@@ -129,6 +130,80 @@ def _publish(staging: Path, out: Path, total: int) -> None:
     for f in list(out.glob("part-*.mp3")) + list(out.glob("part-*.json")):
         if f.name not in keep:
             f.unlink(missing_ok=True)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+# ---- cover ---------------------------------------------------------------------------------------
+def _raw_cover(doc: Document, plan: ItemPlan, source: Path) -> bytes | None:
+    if doc.source_type == "pdf":
+        if plan.type != "book":
+            return None  # PDF articles never get a cover
+        from anagnostes.extract.pdf import render_cover  # PyMuPDF: only when needed
+
+        return render_cover(source)
+    return doc.cover
+
+
+def _prepare_cover(
+    doc: Document, plan: ItemPlan, source: Path, work: Path, out: Path
+) -> bytes | None:
+    """The item's normalised cover, also kept as work/<id>/cover.jpg.
+
+    Only URL items fall back to an earlier image (the copy saved in the work dir by an earlier
+    run of this plan, else the one already published for this id), because a page can stop
+    yielding its image when its host is down. Every other source is re-read from the same
+    bytes, so no extracted cover means no cover. Fallback bytes are normalised again. Never
+    raises: a cover problem only means no cover."""
+    try:
+        raw = _raw_cover(doc, plan, source)
+        data = cover_mod.normalize_cover(raw) if raw else None
+        saved = work / cover_mod.COVER_NAME
+        if data is None and doc.source_type == "url":
+            for old in (saved, out / cover_mod.COVER_NAME):
+                if old.is_file() and (data := cover_mod.normalize_cover(old.read_bytes())):
+                    log.info("Reusing the earlier cover of %s", plan.id)
+                    break
+        if data is None:
+            saved.unlink(missing_ok=True)
+        elif not (saved.is_file() and saved.read_bytes() == data):
+            _atomic_write_bytes(saved, data)
+        return data
+    except Exception as e:  # noqa: BLE001 - decoration must never fail a conversion
+        log.info("No cover for %s: %s", plan.id, e)
+        return None
+
+
+def _item_color(plan: ItemPlan, cover: bytes | None) -> str:
+    if cover:
+        try:
+            return cover_mod.cover_color(cover)
+        except Exception as e:  # noqa: BLE001
+            log.info("Cover colour failed for %s: %s", plan.id, e)
+    return cover_mod.fallback_color(plan.id)
+
+
+def _publish_cover(out: Path, cover: bytes | None) -> bool:
+    """Write (or remove) out/cover.jpg before the manifest. True if the item has a cover."""
+    target = out / cover_mod.COVER_NAME
+    try:
+        if cover is None:
+            target.unlink(missing_ok=True)
+            return False
+        _atomic_write_bytes(target, cover)
+        return True
+    except OSError as e:
+        log.info("Could not publish the cover (%s); continuing without one", e)
+        return False
 
 
 def _save_meta(work: Path, meta: dict) -> None:
@@ -277,6 +352,7 @@ def convert_item(
     out = Path(out_root) / plan.id
     work.mkdir(parents=True, exist_ok=True)
     meta = _prepare_work(plan, source, work, out)
+    cover = _prepare_cover(doc, plan, source, work, out)  # after _prepare_work, which wipes
     staging = work / "staging"  # new parts live here until the whole item is complete
 
     total = len(plan.parts)
@@ -312,14 +388,20 @@ def convert_item(
         for p in plan.parts
     ]
     created, converted = meta["created"], meta.get("converted")
-    obj = formats.manifest_dict(plan, results, created, converted)
+    color = _item_color(plan, cover)
+    cover_name = cover_mod.COVER_NAME if cover else None
+    obj = formats.manifest_dict(plan, results, created, converted, cover=cover_name, color=color)
     counts = {p.index: len(p.sentences) for p in plan.parts}
     errors = formats.validate_manifest(obj, counts)
     if errors:
         raise PipelineError("invalid manifest: " + "; ".join(errors[:5]))
     _publish(staging, out, total)
+    if not _publish_cover(out, cover):
+        cover_name = None
     manifest = out / "manifest.json"
-    formats.write_manifest(manifest, plan, results, created, converted)  # always last
+    formats.write_manifest(  # always last
+        manifest, plan, results, created, converted, cover=cover_name, color=color
+    )
 
     _wipe(work)  # keep source/ for re-conversion
     return ConvertResult("done", plan.id, out, manifest, seconds_audio, time.perf_counter() - t0)

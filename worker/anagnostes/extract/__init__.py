@@ -15,6 +15,11 @@ class ExtractError(Exception):
     """A readable reason why an input could not be turned into a Document."""
 
 
+class FetchError(ExtractError):
+    """The source could not be fetched (e.g. a URL during a network outage); probably
+    temporary, so the worker retries before giving up."""
+
+
 def extract(path: Path, title_hint: str | None = None) -> Document:
     path = Path(path)
     try:

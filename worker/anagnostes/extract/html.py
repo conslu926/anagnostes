@@ -3,10 +3,14 @@ for footnote pre-processing and the fallback walk."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import codecs
 import logging
+import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 import lxml.html
 import trafilatura
@@ -529,6 +533,110 @@ def html_to_document(
     )
 
 
+# ---- cover --------------------------------------------------------------------------------------
+MAX_COVER_BYTES = 5 * 1024 * 1024
+MIN_COVER_WIDTH = 300
+_META_IMAGE_KEYS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image",
+                    "twitter:image:src")  # fmt: skip
+
+
+def meta_image(root: lxml.html.HtmlElement) -> str | None:
+    """The page's og:image / twitter:image value, as written (may be relative)."""
+    found: dict[str, str] = {}
+    for el in root.iter("meta"):
+        key = (el.get("property") or el.get("name") or "").strip().lower()
+        content = (el.get("content") or "").strip()
+        if key in _META_IMAGE_KEYS and content and key not in found:
+            found[key] = content
+    return next((found[k] for k in _META_IMAGE_KEYS if k in found), None)
+
+
+def decode_data_uri(uri: str) -> bytes | None:
+    """Bytes of a data: URI (base64 or percent-encoded), or None."""
+    m = re.match(r"data:([^,]*),(.*)$", uri.strip(), re.IGNORECASE | re.DOTALL)
+    if not m or len(m.group(2)) > MAX_COVER_BYTES * 2:
+        return None
+    try:
+        if m.group(1).lower().endswith(";base64"):
+            data = base64.b64decode(re.sub(r"\s+", "", m.group(2)))
+        else:
+            data = unquote_to_bytes(m.group(2))
+    except (binascii.Error, ValueError):
+        return None
+    return data if 0 < len(data) <= MAX_COVER_BYTES else None
+
+
+def _safe_relative(rel: str) -> bool:
+    """True only for a plain relative path that stays inside the folder. Checked on the DECODED
+    path: "%5C%5Chost%5Cshare" is a UNC path, and resolving one opens an SMB connection."""
+    if not rel or "\x00" in rel or ":" in rel or rel.startswith(("/", "\\")):
+        return False
+    win = PureWindowsPath(rel)
+    if win.drive or win.root or win.anchor:
+        return False
+    return not os.path.normpath(rel).startswith("..")
+
+
+def _local_image(src: str | None, base_dir: Path) -> bytes | None:
+    """A data: URI or a relative path inside the HTML file's folder. Never the network."""
+    src = (src or "").strip()
+    if not src:
+        return None
+    if src.lower().startswith("data:"):
+        return decode_data_uri(src)
+    parts = urlsplit(src)
+    if parts.scheme or parts.netloc:
+        return None  # remote, protocol-relative or file:// - not "next to the HTML"
+    rel = unquote(parts.path)
+    if not _safe_relative(rel):
+        return None
+    try:
+        base = base_dir.resolve()
+        target = (base / rel).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            return None
+        if target.stat().st_size > MAX_COVER_BYTES:
+            return None
+        return target.read_bytes()
+    except OSError:
+        return None
+
+
+def _declared_width(img: lxml.html.HtmlElement) -> int | None:
+    m = re.match(r"\s*(\d+)\s*(?:px)?\s*$", img.get("width") or "")
+    return int(m.group(1)) if m else None
+
+
+def local_cover(html: str, base_dir: Path) -> bytes | None:
+    """Cover for a local HTML file: og:image if it is local or data:, else the first <img> in the
+    article body that is at least 300 px wide (when its width is known). Never raises."""
+    from anagnostes.cover import image_size
+
+    try:
+        root = _parse(html)
+        if data := _local_image(meta_image(root), base_dir):
+            return data
+        holder = next(iter(root.xpath("//article")), None)
+        if holder is None:
+            holder = next(iter(root.xpath("//main")), None)
+        if holder is None:
+            holder = next(iter(root.xpath("//body")), root)
+        for img in holder.iter("img"):
+            width = _declared_width(img)
+            if width is not None and width < MIN_COVER_WIDTH:
+                continue
+            data = _local_image(img.get("src"), base_dir)
+            if data is None:
+                continue
+            size = image_size(data)
+            if size is not None and size[0] < MIN_COVER_WIDTH:
+                continue
+            return data
+    except Exception as e:  # noqa: BLE001 - a cover is optional
+        log.info("HTML cover lookup failed: %s", e)
+    return None
+
+
 def extract_html(path: Path, title_hint: str | None = None) -> Document:
     path = Path(path)
     if path.stat().st_size > MAX_HTML_BYTES:
@@ -541,4 +649,6 @@ def extract_html(path: Path, title_hint: str | None = None) -> Document:
         pass
     if url and not re.match(r"^https?://", url, re.IGNORECASE):
         url = None
-    return html_to_document(html, url=url, title_hint=title_hint or path.stem)
+    doc = html_to_document(html, url=url, title_hint=title_hint or path.stem)
+    doc.cover = local_cover(html, path.parent)
+    return doc

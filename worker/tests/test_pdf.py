@@ -570,3 +570,50 @@ def test_french_dash_lines_are_not_table_cells():
         for w in ["Oui", "Non", "Peut-être", "Jamais", "Demain", "Pourquoi", "Alors"]
     ]
     assert _drop_noise(run) == run
+
+
+def _cover_size(data: bytes) -> tuple[int, int]:
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as im:
+        return im.size
+
+
+def test_extractor_does_not_render_a_cover(tmp_path):
+    doc = pymupdf.open()
+    _paras(doc.new_page(), 100, [[f"{NAMES[0]} {SENT}."]])
+    assert extract_pdf(_save(doc, tmp_path)).cover is None  # the pipeline renders books only
+
+
+def test_render_cover_page_one(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=595)
+    page.draw_rect(page.rect, color=None, fill=(0.6, 0.2, 0.1))
+    _paras(page, 100, [[f"{NAMES[0]} {SENT}."]])
+    doc.new_page(width=2000, height=300)  # later pages do not matter
+    w, h = _cover_size(pdf.render_cover(_save(doc, tmp_path)))
+    assert abs(h - 1000) <= 2 and abs(w - 706) <= 2
+
+
+@pytest.mark.parametrize("size", [(2000, 600), (200, 700), (10, 5000)])
+def test_render_cover_skips_extreme_aspect(tmp_path, size):
+    doc = pymupdf.open()
+    doc.new_page(width=size[0], height=size[1])
+    assert pdf.render_cover(_save(doc, tmp_path)) is None
+
+
+def test_render_cover_caps_pixels(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf, "COVER_MAX_PIXELS", 250_000)
+    doc = pymupdf.open()
+    doc.new_page(width=900, height=600)
+    w, h = _cover_size(pdf.render_cover(_save(doc, tmp_path)))
+    assert w * h <= 252_000 and abs(w / h - 1.5) < 0.02
+
+
+def test_render_cover_bad_file_is_none(tmp_path):
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"%PDF-1.4 nonsense")
+    assert pdf.render_cover(bad) is None
+    assert pdf.render_cover(tmp_path / "missing.pdf") is None
