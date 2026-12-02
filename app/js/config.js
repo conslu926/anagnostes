@@ -5,7 +5,7 @@
 // Empty: the app runs against the local test library (no Google sign-in).
 
 /** OAuth 2.0 Web client id, e.g. "1234-abc.apps.googleusercontent.com". */
-export const GOOGLE_CLIENT_ID = '';
+export const GOOGLE_CLIENT_ID = '932944182393-eqp5rrfs7pp7fk7latohjpkcp160p6t2.apps.googleusercontent.com';
 
 /** Shown in Settings; bump with notable releases. */
 export const APP_VERSION = '0.5.0';
