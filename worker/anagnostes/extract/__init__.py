@@ -21,14 +21,36 @@ def extract(path: Path, title_hint: str | None = None) -> Document:
         kind = detect_input(path)
     except ValueError as e:
         raise ExtractError(str(e)) from e
-    if kind not in ("txt", "md"):
-        raise ExtractError(f"{kind} input is not supported yet")
     try:
-        from anagnostes.extract.text import extract_text
-
-        return extract_text(path, title_hint=title_hint)
+        return _dispatch(kind, path, title_hint)
     except ExtractError:
         raise
     except Exception as e:  # one bad file must not crash the worker
         log.exception("extractor failed for %s", path.name)
         raise ExtractError(f"could not read {path.name}: {type(e).__name__}: {e}") from e
+
+
+def _dispatch(kind: str, path: Path, title_hint: str | None) -> Document:
+    # Imported lazily: each extractor pulls in its own library (lxml, PyMuPDF, trafilatura).
+    if kind in ("txt", "md"):
+        from anagnostes.extract.text import extract_text
+
+        return extract_text(path, title_hint=title_hint)
+    if kind == "epub":
+        from anagnostes.extract.epub import extract_epub
+
+        return extract_epub(path, title_hint=title_hint)
+    if kind == "pdf":
+        from anagnostes.extract.pdf import extract_pdf
+
+        return extract_pdf(path, title_hint=title_hint)
+    if kind == "html":
+        from anagnostes.extract.html import extract_html
+
+        return extract_html(path, title_hint=title_hint)
+    if kind == "url":
+        from anagnostes.extract.url import extract_url
+        from anagnostes.inputs import read_url_file
+
+        return extract_url(read_url_file(path), title_hint=None)  # the page names itself
+    raise ExtractError(f"{kind} input is not supported")
