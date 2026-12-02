@@ -1,0 +1,5 @@
+# Repo-wide ruff settings (scripts/ and any top-level Python). worker/pyproject.toml keeps its own
+# [tool.ruff] section with the same values, which ruff uses for files under worker/.
+line-length = 100
+target-version = "py312"
+extend-exclude = [".venv*", "engines-src"]
