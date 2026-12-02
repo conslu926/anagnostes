@@ -1,4 +1,4 @@
-"""Command line: `python -m anagnostes convert <file>` (other commands arrive in Step 5)."""
+"""Command line: `python -m anagnostes auth | run | status | convert <file> | reconvert <id>`."""
 
 from __future__ import annotations
 
@@ -15,16 +15,15 @@ from anagnostes.models import ItemHints
 
 log = logging.getLogger("anagnostes")
 
-_NOT_YET = "not available until Step 5"
-
 
 def _setup_logging(cfg: Config) -> None:
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root.addHandler(console)
+    if sys.stderr is not None:  # pythonw (autostart) has no console
+        console = logging.StreamHandler()
+        console.setFormatter(fmt)
+        root.addHandler(console)
     try:
         cfg.log_dir.mkdir(parents=True, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(
@@ -51,9 +50,38 @@ def _parser() -> argparse.ArgumentParser:
     )
     r.add_argument("item_id", help="the item id printed by convert (its folder name)")
     r.add_argument("--out", type=Path, default=None, help="output folder (default: library_local)")
-    for name in ("run", "status"):
-        sub.add_parser(name, help=f"({_NOT_YET})")
+    sub.add_parser("auth", help="sign in to Google Drive once (opens the browser)")
+    sub.add_parser("run", help="watch the Drive Inbox and convert what arrives (Ctrl+C stops)")
+    sub.add_parser("status", help="show what the worker is doing (logs/status.json)")
     return p
+
+
+def _auth(cfg: Config) -> int:
+    from anagnostes.drive.auth import AuthError, run_auth_flow
+
+    try:
+        tok = run_auth_flow(cfg.repo_root)
+    except AuthError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:  # noqa: BLE001 - e.g. the browser flow was cancelled
+        print(f"error: sign-in did not complete ({type(e).__name__}: {e})", file=sys.stderr)
+        return 1
+    print(f"Signed in. Token saved to {tok}")
+    return 0
+
+
+def _status(cfg: Config) -> int:
+    from anagnostes.status import STATUS_FILE, format_status, read_status
+
+    print(format_status(read_status(cfg.log_dir / STATUS_FILE)))
+    return 0
+
+
+def _serve(cfg: Config) -> int:
+    from anagnostes.service import Service
+
+    return Service(cfg).run_forever()
 
 
 def _reconvert(args: argparse.Namespace, cfg: Config) -> int:
@@ -129,15 +157,18 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     args = _parser().parse_args(argv)
-    if args.command in ("run", "status"):
-        print(f"{args.command}: {_NOT_YET}")
-        return 2
     try:
         cfg = load_config()
     except ConfigError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    if args.command == "status":
+        return _status(cfg)
     _setup_logging(cfg)
+    if args.command == "auth":
+        return _auth(cfg)
+    if args.command == "run":
+        return _serve(cfg)
     return _reconvert(args, cfg) if args.command == "reconvert" else _convert(args, cfg)
 
 
