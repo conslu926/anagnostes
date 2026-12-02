@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Library (dev)</title>
+<!-- Dev harness for ui/library.js + store.js. Serve the repo root, open /app/dev/library.html.
+     ?reset clears the store first; ?empty shows the empty state; ?theme=dark|light forces a theme. -->
+<style>
+  /* Fallback tokens in case app.css is missing; app.css (linked after) wins. */
+  :root { --bg:#f5efe3; --surface:#fbf7ef; --surface-2:#ebe3d3; --fg:#2a221d; --muted:#675a4f;
+    --border:#d6cab5; --accent:#7b2d26; --accent-fg:#fbf7ef; --highlight:#7b2d26; --highlight-fg:#fbf7ef;
+    --footnote:#6f6358; --font-text: "Iowan Old Style", Palatino, Georgia, serif;
+    --font-ui: system-ui, -apple-system, "Segoe UI", sans-serif; --radius:12px; --space:8px; --tap:44px;
+    --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px); }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#1c1815; --surface:#26211d;
+    --surface-2:#332c26; --fg:#ece3d6; --muted:#b0a596; --border:#423a32; --accent:#d58a7c; --accent-fg:#1c1815; } }
+  :root[data-theme="dark"] { --bg:#1c1815; --surface:#26211d; --surface-2:#332c26; --fg:#ece3d6;
+    --muted:#b0a596; --border:#423a32; --accent:#d58a7c; --accent-fg:#1c1815; }
+  body { margin: 0; background: var(--bg); color: var(--fg); }
+</style>
+<link rel="stylesheet" href="../css/app.css">
+<link rel="stylesheet" href="../css/library.css">
+</head>
+<body>
+<main id="library"></main>
+<script type="module">
+  import { openStore } from '../js/store.js';
+  import { parseManifest, parseTiming } from '../js/formats.js';
+  import { LocalProgress, makeEntry } from '../js/progress.js';
+  import { createLibrary } from '../js/ui/library.js';
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('theme')) document.documentElement.dataset.theme = params.get('theme');
+
+  const BASE = '/library_local/step3/';
+  // id -> how much to store: 'all' (complete), 'part1' (downloading), 'none' (waiting)
+  const ITEMS = {
+    'the-ferry-a6214f48': 'all',
+    'memory-and-the-self-8e73ac76': 'part1',
+    'why-tides-turn-046a7f90': 'all',
+    'le-phare-1e4049b7': 'none',
+  };
+
+  const store = await openStore('anagnostes-dev');
+  const progress = new LocalProgress(localStorage, 'anagnostes-dev.progress');
+
+  if (params.has('reset') || params.has('empty')) {
+    for (const it of await store.listItems()) await store.deleteItem(it.id);
+    localStorage.removeItem('anagnostes-dev.progress');
+  }
+
+  const existing = await store.listItems();
+  if (!params.has('empty') && existing.length === 0) {
+    console.log('filling the store from', BASE);
+    let k = 0;
+    for (const [id, amount] of Object.entries(ITEMS)) {
+      const manifest = parseManifest(await (await fetch(`${BASE}${id}/manifest.json`)).text());
+      const parts = amount === 'all' ? manifest.parts : amount === 'part1' ? manifest.parts.slice(0, 1) : [];
+      for (const p of manifest.parts) {
+        if (amount === 'none') break;
+        await store.putTiming(id, p.index, parseTiming(await (await fetch(BASE + id + '/' + p.timing)).text()));
+      }
+      for (const p of parts) await store.putAudio(id, p.index, await (await fetch(BASE + id + '/' + p.audio)).blob());
+      await store.putItem({ id, manifest, manifestUpdated: 'dev', addedAt: new Date(Date.now() - k++ * 3600e3).toISOString(), complete: amount === 'all' });
+    }
+    const ago = (min) => new Date(Date.now() - min * 60e3);
+    progress.set('the-ferry-a6214f48', makeEntry({ part: 2, sentence: 1, offset: 4, speed: 1.2 }, 'dev', ago(5)));
+    progress.set('why-tides-turn-046a7f90', makeEntry({ part: 1, sentence: 9, offset: 27.3, speed: 1, finishedAt: ago(60).toISOString() }, 'dev', ago(60)));
+  }
+
+  const lib = createLibrary(document.getElementById('library'), {
+    store,
+    progress,
+    onOpen: (id) => console.log('open', id),
+    getInbox: async () => params.has('empty') ? [] : [
+      { name: '[fr][expressive] Les Misérables, tome premier — Fantine.epub', created: new Date(Date.now() - 2 * 60e3).toISOString() },
+      { name: 'https-example.org-long-read.url', created: new Date(Date.now() - 26 * 3600e3).toISOString() },
+    ],
+  });
+  await lib.refresh();
+  window.lib = lib;
+  window.store = store;
+  console.log('estimate', await store.estimate());
+</script>
+</body>
+</html>

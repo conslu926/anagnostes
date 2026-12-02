@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Anagnostes ("the reader"): an open codex that speaks. Oxblood ink on warm paper.
+       Full-bleed square; iOS and Android apply their own corner masks. -->
+  <rect width="512" height="512" fill="#f5efe3"/>
+  <g transform="translate(0 -12)">
+  <g fill="#7b2d26">
+    <!-- left and right pages, gently bowed toward the spine -->
+    <path d="M244 404 C196 374 140 366 88 378 L88 238 C140 226 196 234 244 266 Z"/>
+    <path d="M268 404 C316 374 372 366 424 378 L424 238 C372 226 316 234 268 266 Z"/>
+  </g>
+  <!-- voice rising from the spine -->
+  <g fill="none" stroke="#7b2d26" stroke-width="26" stroke-linecap="round">
+    <path d="M216.4 210.4 A56 56 0 0 1 295.6 210.4"/>
+    <path d="M182.5 176.5 A104 104 0 0 1 329.5 176.5"/>
+  </g>
+  </g>
+</svg>

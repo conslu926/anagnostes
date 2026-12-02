@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Anagnostes</title>
+  <meta name="description" content="Listen to your books and articles, read along.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5efe3" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1b1816" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <!-- "default": iOS draws an opaque status bar with dark-on-light text, so the page starts
+       below it and --safe-top is 0 there (black-translucent would give white text on paper). -->
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Anagnostes">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="icons/icon-180.png" sizes="180x180">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/library.css">
+  <link rel="stylesheet" href="css/reader.css">
+  <link rel="stylesheet" href="css/toc.css">
+  <link rel="stylesheet" href="css/controls.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <!-- Library: route #/ -->
+  <section id="view-library" class="view" aria-labelledby="app-title">
+    <header class="app-header">
+      <h1 id="app-title" class="app-title">Anagnostes</h1>
+      <div class="header-actions">
+        <button id="btn-settings" class="icon-btn" type="button" aria-label="Settings" hidden>
+          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+    <main id="library" class="view-body"></main>
+  </section>
+
+  <!-- Player: route #/item/<id> -->
+  <section id="view-player" class="view" aria-labelledby="player-title" hidden>
+    <header class="app-header player-header">
+      <button id="btn-back" class="icon-btn" type="button" aria-label="Back to library">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+          <path d="M15 5l-7 7 7 7"/>
+        </svg>
+      </button>
+      <div class="player-heading">
+        <h1 id="player-title" class="player-title"></h1>
+        <p id="player-author" class="player-author"></p>
+      </div>
+      <button id="btn-toc" class="icon-btn" type="button" aria-label="Contents" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+          <path d="M8 6h12M8 12h12M8 18h12"/>
+          <circle cx="4" cy="6" r="1" class="fill"/>
+          <circle cx="4" cy="12" r="1" class="fill"/>
+          <circle cx="4" cy="18" r="1" class="fill"/>
+        </svg>
+      </button>
+    </header>
+    <main id="reader" class="reader-scroll" tabindex="-1"></main>
+    <footer id="controls" class="controls-bar"></footer>
+  </section>
+
+  <!-- Slide-up sheets (TOC, speed, sleep) are mounted here; see the class list in css/app.css. -->
+  <div id="sheet-host"></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

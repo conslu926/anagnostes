@@ -210,3 +210,17 @@ test('progress write conflicts are retried with a fresh read', async () => {
   await syncProgress(src, local);
   assert.deepEqual(Object.keys(src.progress.items).sort(), ['mine', 'theirs']);
 });
+
+test('running out of storage stops all downloads and is reported once', async () => {
+  const src = new FakeSource();
+  src.list = [{ id: 'a', manifestUpdated: 'v1' }, { id: 'b', manifestUpdated: 'v1' }];
+  src.manifests = { a: rawManifest({ id: 'a' }), b: rawManifest({ id: 'b' }) };
+  const store = new MemoryStore();
+  store.putAudio = async () => {
+    throw Object.assign(new Error('full'), { name: 'QuotaExceededError' });
+  };
+  const r = await syncLibrary(src, store);
+  assert.equal(r.quotaExceeded, true);
+  assert.deepEqual(r.failed, []);
+  assert.equal(src.calls.filter((c) => c.startsWith('audio')).length, 1, 'b was not attempted');
+});

@@ -1,0 +1,521 @@
+/* Anagnostes: app shell stylesheet (ARCHITECTURE.md §4.6).
+ *
+ * Owns the design tokens, the light/dark themes, base typography, the page layout and a few
+ * generic pieces that the UI modules reuse. Module stylesheets (library.css, reader.css,
+ * toc.css, controls.css) style only their own DOM and use only the tokens below.
+ *
+ * TOKENS (contract; every theme defines all of them)
+ *   --bg --surface --surface-2      page, raised panels (sheets, cards), inset/pressed fills
+ *   --fg --muted --border           body text, secondary text, hairlines
+ *   --accent --accent-fg            oxblood ink; text/icons placed on an --accent fill
+ *   --highlight --highlight-fg      current-sentence fill and the text on it
+ *   --footnote                      dimmed footnote text (still >= 4.5:1 on --bg and --surface)
+ *   --font-text --font-ui           serif reading face; system sans for chrome
+ *   --radius --space --tap          corner radius; 8px base unit; 44px minimum touch target
+ *   --safe-top --safe-bottom        env(safe-area-inset-*) (also --safe-left, --safe-right)
+ *
+ * CLASSES DEFINED HERE (free for any module to use)
+ *   Layout (used by index.html): .view, .app-header, .app-title, .header-actions,
+ *     .player-header, .player-heading, .player-title, .player-author, .view-body,
+ *     .reader-scroll (#reader), .controls-bar (#controls)
+ *   Buttons: .icon-btn (44px round icon button; inline <svg> strokes use currentColor,
+ *     add class "fill" to an SVG shape that should be filled), .btn (text button),
+ *     .btn-primary (accent fill), .chip (small pill toggle; [aria-pressed="true"] or
+ *     .is-selected shows it as chosen)
+ *   Utility: .visually-hidden (screen-reader-only text)
+ *   Toast: #toast / .toast; add .is-visible to show it, remove to hide. Text goes in
+ *     textContent; it is a polite live region.
+ *   Sheets, mounted inside #sheet-host. Markup:
+ *       <div class="sheet-backdrop"></div>
+ *       <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="...">
+ *         <div class="sheet-handle" aria-hidden="true"></div>
+ *         <div class="sheet-header">
+ *           <h2 class="sheet-title" id="...">Contents</h2>
+ *           <button class="icon-btn sheet-close" aria-label="Close">...</button>
+ *         </div>
+ *         <div class="sheet-body"> ...scrolls internally... </div>
+ *       </div>
+ *     Toggle .is-open on BOTH .sheet-backdrop and .sheet to open/close (they animate;
+ *     a closed sheet is visibility:hidden, so it may stay in the DOM without trapping focus).
+ *     .sheet-body scrolls; .sheet is at most ~80vh tall and 640px wide, centred.
+ *     body.sheet-open (optional, set by whoever opens a sheet) stops the page behind scrolling.
+ */
+
+/* ------------------------------------------------------------------ tokens: light (default) */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5efe3;          /* warm paper */
+  --surface: #fbf7ef;
+  --surface-2: #ebe3d3;
+  --fg: #2a221d;          /* iron-gall ink */
+  --muted: #675a4f;
+  --border: #d6cab5;
+  --accent: #7b2d26;      /* oxblood */
+  --accent-fg: #fbf7ef;
+  --highlight: #7b2d26;   /* rubricated current sentence */
+  --highlight-fg: #fbf7ef;
+  --footnote: #6f6358;
+  --backdrop: rgba(42, 34, 29, 0.42);
+  --shadow: 0 -6px 24px rgba(42, 34, 29, 0.16);
+}
+
+:root {
+  --font-text: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+  --radius: 12px;
+  --space: 8px;
+  --tap: 44px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* ------------------------------------------------------------------------- tokens: dark */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #1b1816;        /* warm lamp-black, not #000 */
+    --surface: #24201d;
+    --surface-2: #2e2925;
+    --fg: #ebe3d6;
+    --muted: #a99d8f;
+    --border: #3b3430;
+    --accent: #d9917f;    /* oxblood lifted for dark ground */
+    --accent-fg: #1b1816;
+    --highlight: #e3c27a; /* gilt */
+    --highlight-fg: #1b1816;
+    --footnote: #9a8f83;
+    --backdrop: rgba(0, 0, 0, 0.55);
+    --shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1b1816;
+  --surface: #24201d;
+  --surface-2: #2e2925;
+  --fg: #ebe3d6;
+  --muted: #a99d8f;
+  --border: #3b3430;
+  --accent: #d9917f;
+  --accent-fg: #1b1816;
+  --highlight: #e3c27a;
+  --highlight-fg: #1b1816;
+  --footnote: #9a8f83;
+  --backdrop: rgba(0, 0, 0, 0.55);
+  --shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+}
+
+/* --------------------------------------------------------------------------------- reset */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  background: var(--bg);
+}
+
+body,
+h1, h2, h3, h4, p, ul, ol, li, figure, blockquote, dl, dd {
+  margin: 0;
+}
+
+ul[class],
+ol[class] {
+  padding: 0;
+  list-style: none;
+}
+
+img,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  touch-action: manipulation; /* no double-tap zoom delay on iOS */
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* ---------------------------------------------------------------------------------- base */
+body {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 17px; /* iOS body size; also stops input-focus zoom */
+  line-height: 1.45;
+  overflow-x: clip;
+  overflow-wrap: break-word;
+}
+
+body.sheet-open {
+  overflow: hidden;
+}
+
+a {
+  color: var(--accent);
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::selection {
+  background: var(--highlight);
+  color: var(--highlight-fg);
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* -------------------------------------------------------------------------------- layout */
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: var(--space);
+  min-height: calc(var(--tap) + var(--space) * 2 + var(--safe-top));
+  padding: calc(var(--safe-top) + var(--space)) calc(var(--safe-right) + var(--space) * 2)
+    var(--space) calc(var(--safe-left) + var(--space) * 2);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.app-title {
+  flex: 1;
+  font-family: var(--font-text);
+  font-size: 1.6rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  font-variant: small-caps;
+  color: var(--accent);
+}
+
+.header-actions {
+  display: flex;
+  gap: var(--space);
+}
+
+.view-body {
+  padding: calc(var(--space) * 2) calc(var(--safe-right) + var(--space) * 2)
+    calc(var(--safe-bottom) + var(--space) * 4) calc(var(--safe-left) + var(--space) * 2);
+}
+
+/* Player: header / scrolling text / transport, filling the screen; only #reader scrolls. */
+#view-player {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.player-header {
+  position: static;
+  flex: none;
+  padding-left: calc(var(--safe-left) + var(--space));
+  padding-right: calc(var(--safe-right) + var(--space));
+}
+
+.player-heading {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+
+.player-title {
+  font-family: var(--font-text);
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.player-author {
+  font-size: 0.85rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.player-author:empty {
+  display: none;
+}
+
+.reader-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+.controls-bar {
+  flex: none;
+  padding: var(--space) calc(var(--safe-right) + var(--space) * 2)
+    calc(var(--safe-bottom) + var(--space)) calc(var(--safe-left) + var(--space) * 2);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------------------------------------- buttons */
+.icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--tap);
+  height: var(--tap);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg);
+}
+
+.icon-btn:active {
+  background: var(--surface-2);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.icon-btn svg,
+.btn svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-btn svg .fill,
+.btn svg .fill {
+  fill: currentColor;
+  stroke: none;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space);
+  min-height: var(--tap);
+  padding: 0 calc(var(--space) * 2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.btn:active {
+  background: var(--surface-2);
+}
+
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.btn-primary:active {
+  background: var(--accent);
+  filter: brightness(0.92);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--tap);
+  min-height: var(--tap);
+  padding: 0 calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.chip[aria-pressed="true"],
+.chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* --------------------------------------------------------------------------------- toast */
+.toast {
+  position: fixed;
+  z-index: 50;
+  top: calc(var(--safe-top) + var(--tap) + var(--space) * 3);
+  left: 50%;
+  max-width: min(90vw, 480px);
+  padding: var(--space) calc(var(--space) * 2);
+  border-radius: var(--radius);
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 0.95rem;
+  text-align: center;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, -8px);
+  transition: opacity 0.2s var(--ease), transform 0.2s var(--ease), visibility 0s linear 0.2s;
+}
+
+.toast.is-visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+  transition: opacity 0.2s var(--ease), transform 0.2s var(--ease), visibility 0s;
+}
+
+/* -------------------------------------------------------------------------------- sheets */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: var(--backdrop);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.25s var(--ease), visibility 0s linear 0.25s;
+}
+
+.sheet-backdrop.is-open {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.25s var(--ease), visibility 0s;
+}
+
+.sheet {
+  position: fixed;
+  z-index: 31;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 640px;
+  max-height: 80vh;
+  max-height: 80dvh;
+  margin: 0 auto;
+  padding-bottom: var(--safe-bottom);
+  border-radius: calc(var(--radius) * 1.5) calc(var(--radius) * 1.5) 0 0;
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  visibility: hidden;
+  transform: translateY(100%);
+  transition: transform 0.28s var(--ease), visibility 0s linear 0.28s;
+}
+
+.sheet.is-open {
+  visibility: visible;
+  transform: translateY(0);
+  transition: transform 0.28s var(--ease), visibility 0s;
+}
+
+.sheet-handle {
+  flex: none;
+  width: 40px;
+  height: 5px;
+  margin: var(--space) auto 0;
+  border-radius: 3px;
+  background: var(--border);
+}
+
+.sheet-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space);
+  min-height: calc(var(--tap) + var(--space));
+  padding: 0 calc(var(--safe-right) + var(--space)) 0 calc(var(--safe-left) + var(--space) * 2);
+  border-bottom: 1px solid var(--border);
+}
+
+.sheet-title {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-text);
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+.sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: var(--space) calc(var(--safe-right) + var(--space) * 2) calc(var(--space) * 2)
+    calc(var(--safe-left) + var(--space) * 2);
+}
+
+/* ------------------------------------------------------------------------- reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}

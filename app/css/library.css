@@ -1,0 +1,243 @@
+/* Library view (ui/library.js). Uses only the shared tokens from app.css (ARCHITECTURE §4.6). */
+
+.lib {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space) * 3);
+  padding: calc(var(--space) * 2) calc(var(--space) * 2) calc(var(--space) * 4 + var(--safe-bottom));
+  max-width: 44rem;
+  margin: 0 auto;
+  font-family: var(--font-ui);
+  color: var(--fg);
+}
+
+.lib-heading {
+  margin: 0 0 var(--space);
+  padding-bottom: calc(var(--space) * 0.75);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-text);
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-variant: small-caps;
+  color: var(--muted);
+}
+
+.lib-list,
+.lib-inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+/* ---- card ---- */
+
+.lib-card {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(var(--space) * 1.75);
+  width: 100%;
+  min-height: var(--tap);
+  margin: 0;
+  padding: calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease;
+}
+
+.lib-card:active {
+  background: var(--surface-2);
+}
+
+.lib-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.lib-cover {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 3rem;
+  height: 4.25rem;
+  border-radius: calc(var(--radius) * 0.5) var(--radius) var(--radius) calc(var(--radius) * 0.5);
+  border-left: 4px solid color-mix(in srgb, var(--accent) 70%, var(--fg));
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-family: var(--font-text);
+  font-size: 1.5rem;
+  line-height: 1;
+}
+
+/* Articles: a loose sheet rather than a bound book. */
+.lib-article .lib-cover {
+  height: 3.5rem;
+  border-left: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.5);
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.lib-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space) * 0.4);
+}
+
+.lib-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  font-family: var(--font-text);
+  font-size: 1.1rem;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.lib-author {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.lib-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--space) * 0.5) var(--space);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.lib-badge {
+  padding: 0 calc(var(--space) * 0.6);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.5);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  line-height: 1.5;
+}
+
+.lib-dl {
+  font-style: italic;
+}
+
+.lib-dl-downloading {
+  color: var(--accent);
+}
+
+.lib-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space);
+  margin-top: calc(var(--space) * 0.4);
+}
+
+.lib-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.lib-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.lib-status {
+  flex: none;
+  min-width: 4.5em;
+  text-align: right;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.is-new .lib-bar {
+  visibility: hidden;
+}
+
+/* Finished: set back from the shelf (no raised card, faded cover) while the text keeps its
+   full contrast. */
+.lib-card.is-finished {
+  background: transparent;
+}
+
+.is-finished .lib-cover {
+  opacity: 0.45;
+}
+
+.is-finished .lib-bar {
+  visibility: hidden;
+}
+
+/* ---- waiting for PC ---- */
+
+.lib-inbox-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space);
+  padding: var(--space) calc(var(--space) * 1.5);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+}
+
+.lib-inbox-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lib-inbox-when {
+  flex: none;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* ---- empty ---- */
+
+.lib-empty {
+  padding: calc(var(--space) * 8) calc(var(--space) * 2);
+  text-align: center;
+  color: var(--muted);
+}
+
+.lib-empty-title {
+  margin: 0 0 var(--space);
+  font-family: var(--font-text);
+  font-size: 1.25rem;
+  color: var(--fg);
+}
+
+.lib-empty-text {
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-card {
+    transition: none;
+  }
+}

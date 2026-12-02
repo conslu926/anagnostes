@@ -33,6 +33,16 @@ export function ensureMedia(source, store, id, opts = {}) {
 
 const inFlight = new Map();
 
+/** True while this item's media is being downloaded (for "Downloading…" labels). */
+export function isDownloading(id) {
+  return inFlight.has(id);
+}
+
+/** The device ran out of storage. Downloads stop until space is freed. */
+export function isQuotaError(e) {
+  return e?.name === 'QuotaExceededError' || e?.code === 22;
+}
+
 async function downloadMedia(source, store, id, { onPart, signal } = {}) {
   const item = await store.getItem(id);
   if (!item) throw new Error(`unknown item ${id}`);
@@ -61,7 +71,10 @@ async function downloadMedia(source, store, id, { onPart, signal } = {}) {
  * New or changed manifests are stored first (so every item shows on the shelves at once),
  * then media is fetched item by item. Items finished more than 7 days ago are not
  * re-downloaded; they come back when opened (ensureMedia).
- * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[]}>}
+ * Running out of storage stops all media downloads for this run and sets `quotaExceeded`
+ * (the caller should clean up and tell the user) instead of failing item after item.
+ * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[],
+ *   quotaExceeded:boolean}>}
  */
 export function syncLibrary(source, store, opts = {}) {
   // One sync at a time; a second caller (launch + quick return to the app) joins the first.
@@ -76,7 +89,7 @@ async function doSync(
   store,
   { progress = { items: {} }, now = new Date(), onChange, onPart, signal } = {},
 ) {
-  const result = { added: [], updated: [], failed: [] };
+  const result = { added: [], updated: [], failed: [], quotaExceeded: false };
   const remote = await source.listItems();
   for (const { id, manifestUpdated } of remote) {
     signal?.throwIfAborted?.();
@@ -112,6 +125,10 @@ async function doSync(
       onChange?.(id);
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (isQuotaError(error)) {
+        result.quotaExceeded = true;
+        break; // every other item would fail the same way, re-downloading parts for nothing
+      }
       result.failed.push({ id, error });
     }
   }
