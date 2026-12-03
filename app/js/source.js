@@ -6,8 +6,9 @@
 //   {"items": [{"id": "<id>", "updated": "<ISO time the manifest was written>"}]}
 // written by scripts/make-testlib.py.
 
-import { parseManifest, parseTiming, parseProgress } from './formats.js';
+import { parseManifest, parseTiming, parseProgress, parseWorkerStatus } from './formats.js';
 import { mergeProgress } from './progress.js';
+import { parseShelves, mergeShelves, emptyShelves } from './shelves.js';
 import { quote, FOLDER_MIME } from './drive.js';
 
 export class SourceError extends Error {
@@ -125,6 +126,39 @@ export class LocalFolderSource {
     }
   }
 
+  // Shelves for a local Library also live on this device only.
+  /** @returns {Promise<import('./shelves.js').ShelvesFile>} */
+  async readShelves() {
+    try {
+      return parseShelves(this._storage?.getItem('anagnostes.localsource.shelves') ?? null);
+    } catch {
+      return emptyShelves();
+    }
+  }
+
+  async writeShelves(file) {
+    const current = await this.readShelves();
+    try {
+      this._storage?.setItem('anagnostes.localsource.shelves', JSON.stringify(mergeShelves(file, current)));
+    } catch {
+      /* storage blocked */
+    }
+  }
+
+  /**
+   * `worker-status.json` next to index.json when the test library has one (to try the status
+   * line), else null. Never throws.
+   * @returns {Promise<import('./formats.js').WorkerStatus|null>}
+   */
+  async readWorkerStatus() {
+    try {
+      const res = await this._get(this._url('worker-status.json'));
+      return parseWorkerStatus(await res.text());
+    } catch {
+      return null;
+    }
+  }
+
   /** @returns {Promise<{name:string, created:string}[]>} */
   async listInbox() {
     return [];
@@ -144,6 +178,8 @@ export class LocalFolderSource {
 const DEVICE_KEY = 'anagnostes.device';
 const LAYOUT_KEY = 'anagnostes.drive.layout';
 const PROGRESS_NAME = /^progress-[A-Za-z0-9_-]+\.json$/;
+const SHELVES_NAME = /^shelves-[A-Za-z0-9_-]+\.json$/;
+const WORKER_STATUS = 'worker-status.json';
 const RECONVERT_NAME = /^(.+)\.reconvert\.json$/;
 const ENGINES = new Set(['simple', 'expressive']);
 
@@ -366,6 +402,9 @@ export class DriveSource {
     this._manifests = new Map(); // id -> Manifest
     this._ownFileId = null;
     this._writes = Promise.resolve(); // progress writes, one at a time
+    this._shelvesFileId = null;
+    this._shelfWrites = Promise.resolve(); // shelves writes, one at a time
+    this._statusFileId = null;
     this._gen = 0; // bumped by clearCache(); late answers from before it are dropped
   }
 
@@ -399,6 +438,8 @@ export class DriveSource {
     this._items.clear();
     this._files.clear();
     this._ownFileId = null;
+    this._shelvesFileId = null;
+    this._statusFileId = null;
     try {
       this._storage?.removeItem(LAYOUT_KEY);
     } catch {
@@ -665,6 +706,107 @@ export class DriveSource {
       }
       const created = await this.drive.uploadMultipart(L.state, this._ownName, body, 'application/json');
       this._ownFileId = created?.id ?? null;
+    });
+  }
+
+  // ---- shelves (§2.5: one file per device) --------------------------------------------------
+  get _shelvesName() {
+    return `shelves-${this.deviceId}.json`;
+  }
+
+  /**
+   * Every device's `state/shelves-*.json`, merged per key (newest `updated` wins). A file that
+   * cannot be read as shelves counts as empty.
+   * @returns {Promise<import('./shelves.js').ShelvesFile>}
+   */
+  async readShelves() {
+    return this._withLayout(async (L) => {
+      const files = (await this.drive.list(`${quote(L.state)} in parents and trashed=false`, 'files(id,name,modifiedTime)')).filter(
+        (f) => SHELVES_NAME.test(f.name ?? ''),
+      );
+      const own = files.find((f) => f.name === this._shelvesName);
+      if (own) this._shelvesFileId = own.id;
+      const parsed = await Promise.all(
+        files.map(async (f) => {
+          try {
+            return parseShelves(await this.drive.getMedia(f.id, 'text'));
+          } catch (e) {
+            if (e?.status === 404) return null; // deleted since the listing
+            throw e; // offline or signed out: better no merge than a partial one
+          }
+        }),
+      );
+      let file = emptyShelves();
+      for (const p of parsed) if (p) file = mergeShelves(file, p);
+      return file;
+    });
+  }
+
+  /**
+   * Overwrite this device's own shelves file (created on first write); one write at a time.
+   * @param {import('./shelves.js').ShelvesFile} file
+   */
+  writeShelves(file) {
+    const run = this._shelfWrites.then(() => this._writeOwnState(this._shelvesName, JSON.stringify(file), '_shelvesFileId'));
+    this._shelfWrites = run.catch(() => {});
+    return run;
+  }
+
+  /** Create or overwrite `state/<name>`; `idKey` caches its file id on this object. */
+  async _writeOwnState(name, body, idKey) {
+    await this._withLayout(async (L) => {
+      if (!this[idKey]) {
+        const hits = await this.drive.list(`name=${quote(name)} and ${quote(L.state)} in parents and trashed=false`, 'files(id,name)');
+        this[idKey] = hits[0]?.id ?? null;
+      }
+      if (this[idKey]) {
+        try {
+          await this.drive.updateMedia(this[idKey], body, 'application/json');
+          return;
+        } catch (e) {
+          if (e?.status !== 404) throw e;
+          this[idKey] = null; // deleted by hand: create it again
+        }
+      }
+      const created = await this.drive.uploadMultipart(L.state, name, body, 'application/json');
+      this[idKey] = created?.id ?? null;
+    });
+  }
+
+  // ---- worker status (§2.6) -----------------------------------------------------------------
+  /**
+   * The PC's `state/worker-status.json`, parsed, or null when there is none or it cannot be
+   * read as a status. Drive errors (offline, signed out) pass through; callers polling it
+   * should ignore them rather than ask for a sign-in.
+   * @returns {Promise<import('./formats.js').WorkerStatus|null>}
+   */
+  async readWorkerStatus() {
+    return this._withLayout(async (L) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!this._statusFileId) {
+          const hits = await this.drive.list(
+            `name=${quote(WORKER_STATUS)} and ${quote(L.state)} in parents and trashed=false`,
+            'files(id,name,modifiedTime)',
+          );
+          if (!hits.length) return null;
+          this._statusFileId = hits[0].id;
+        }
+        let text;
+        try {
+          text = await this.drive.getMedia(this._statusFileId, 'text');
+        } catch (e) {
+          if (e?.status !== 404) throw e;
+          this._statusFileId = null; // replaced by a new file: look it up again
+          continue;
+        }
+        try {
+          return parseWorkerStatus(text);
+        } catch (e) {
+          console.warn(`worker status ignored: ${e.message}`);
+          return null;
+        }
+      }
+      return null;
     });
   }
 

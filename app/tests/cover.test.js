@@ -146,3 +146,41 @@ test('asImage: only JPEG, PNG, WebP or untyped blobs; anything else is the Endpa
   assert.equal(el.children[0].tagName, 'SVG');
   assert.equal(made.length, 0);
 });
+
+test('renderCover magazine: image over title and byline (text only), URL owned; no image -> 2:3 Endpaper', () => {
+  const doc = new FakeDocument();
+  const made = [];
+  const revoked = [];
+  const urls = {
+    createObjectURL: (b) => {
+      made.push(b);
+      return `blob:${made.length}`;
+    },
+    revokeObjectURL: (u) => revoked.push(u),
+  };
+  const title = '<b>Why</b> Rivers Meander';
+  const el = renderCover(doc, { title, author: 'Ana Lyse', tone: '#1f3a2e', kind: 'magazine', blob: new Blob(['x'], { type: 'image/jpeg' }), width: 104, urls });
+  assert.ok(el.classList.contains('cover--magazine'));
+  assert.ok(el.classList.contains('cover--book'), '2:3 like every tile');
+  assert.equal(el.style['--tone'], '#1f3a2e');
+  const [img, text] = el.children;
+  assert.equal(img.tagName, 'IMG');
+  assert.equal(img.alt, '');
+  assert.equal(text.attrs['aria-hidden'], 'true');
+  assert.equal(text.all('cover-mag-title')[0].textContent, title, 'as text, never markup');
+  assert.equal(text.all('cover-mag-byline')[0].textContent, 'Ana Lyse');
+  assert.equal(text.all('cover-mag-title')[0].style['font-size'], '10.4px');
+  disposeCover(el);
+  assert.deepEqual(revoked, ['blob:1']);
+
+  const noAuthor = renderCover(doc, { title: 'T', tone: '#1f3a2e', kind: 'magazine', blob: new Blob(['x']), urls });
+  assert.equal(noAuthor.all('cover-mag-byline').length, 0);
+  noAuthor.children[0].emit('error');
+  assert.equal(noAuthor.children[0].tagName, 'SVG', 'a broken image falls back to the Endpaper');
+  assert.ok(!noAuthor.classList.contains('cover--magazine'));
+  assert.deepEqual(revoked, ['blob:1', 'blob:2']);
+
+  const plain = renderCover(doc, { title: 'T', tone: '#1f3a2e', kind: 'magazine', width: 104, urls });
+  assert.ok(plain.classList.contains('cover--book'));
+  assert.equal(plain.children[0].attrs.viewBox, '0 0 104 156', 'Endpaper at 2:3');
+});

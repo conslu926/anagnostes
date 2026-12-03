@@ -3,19 +3,92 @@
 // (manifest.cover) are fetched right after their manifest, before any media.
 
 import { newerIn } from './progress.js';
+import { mergeShelves, hasNewer } from './shelves.js';
 
 /** @typedef {import('./formats.js').Manifest} Manifest */
 
 const DAY_MS = 24 * 3600 * 1000;
 
-/** A stored copy is out of date when the conversion changed (other voice, other parts). */
-function sameConversion(a, b) {
+/**
+ * `next` is the conversion of `stored` growing (ARCHITECTURE §2.1 "Converting items"): same
+ * `created`/`converted`, and every stored part is still there with the same audio and duration.
+ * Then the downloaded media stays and only the new parts are fetched.
+ */
+export function extendsConversion(stored, next) {
   return (
-    a.converted === b.converted &&
-    a.created === b.created &&
-    a.parts.length === b.parts.length &&
-    a.parts.every((p, k) => p.audio === b.parts[k].audio && p.duration === b.parts[k].duration)
+    stored.converted === next.converted &&
+    stored.created === next.created &&
+    next.parts.length >= stored.parts.length &&
+    stored.parts.every((p, k) => p.audio === next.parts[k].audio && p.duration === next.parts[k].duration)
   );
+}
+
+/** The same conversion with the same parts (other metadata may differ). */
+function sameConversion(a, b) {
+  return a.parts.length === b.parts.length && extendsConversion(a, b);
+}
+
+/** Every part the item will have is listed: not still being converted on the PC. */
+const finalParts = (m) => m.status !== 'converting';
+
+/**
+ * The last part the item will have has been listed: the manifest is complete, or it is still
+ * "converting" but already lists `partsTotal` parts (the worker's last partial manifest).
+ */
+export function hasAllParts(m) {
+  return m?.status !== 'converting' || (Number.isInteger(m.partsTotal) && m.parts.length >= m.partsTotal);
+}
+
+/**
+ * Playback reached the end of the parts the open item had when it was opened (`current`).
+ * `stored` is the manifest on the device now (sync may have brought a newer one).
+ * @returns {'finished'|'more'|'wait'}  'more': the device already has the next part;
+ *   'wait': the PC is still converting it; 'finished': that was the end of the book.
+ */
+export function endOfParts(current, stored) {
+  const same = stored && extendsConversion(current, stored);
+  if (same && stored.parts.length > current.parts.length) return 'more';
+  if (hasAllParts(current) || (same && hasAllParts(stored))) return 'finished';
+  return 'wait';
+}
+
+/**
+ * The PC's status says it is past a part this device does not have yet (it updates the status
+ * before the background upload lands, or a sync was missed): time for a library sync.
+ * @param {import('./formats.js').WorkerStatus|null} status
+ * @param {number} storedParts  parts of `status.current.item` on this device (0 when none)
+ */
+export function workerAhead(status, storedParts) {
+  const c = status?.state === 'converting' ? status.current : null;
+  if (!c?.item || !Number.isInteger(c.part)) return false;
+  return storedParts < c.part - 1;
+}
+
+/**
+ * One key per (status.updated, current item, current part): a sync for workerAhead runs at most
+ * once per key, so a partial manifest that never arrives does not cause a full sync every poll.
+ */
+export function workerAheadKey(status) {
+  const c = status?.current;
+  return `${status?.updated ?? ''}\u0000${c?.item ?? ''}\u0000${c?.part ?? ''}`;
+}
+
+export const WAIT_POLL_MS = 30 * 1000;
+export const WAIT_IDLE_POLL_MS = 5 * 60 * 1000;
+const STATUS_STALE_MS = 3 * 60 * 1000;
+
+/**
+ * How long a player waiting for the next chapter waits before checking again: 30 s while the
+ * PC is converting, 5 min when it is idle, failed, silent for over 3 minutes (off or asleep),
+ * or there is no status at all.
+ * @param {import('./formats.js').WorkerStatus|null} status
+ * @param {Date} [now]
+ */
+export function waitPollMs(status, now = new Date()) {
+  if (status?.state !== 'converting') return WAIT_IDLE_POLL_MS;
+  const t = Date.parse(status.updated ?? '');
+  if (Number.isNaN(t) || now.getTime() - t > STATUS_STALE_MS) return WAIT_IDLE_POLL_MS;
+  return WAIT_POLL_MS;
 }
 
 /**
@@ -90,9 +163,12 @@ async function downloadMedia(source, store, id, { onPart, signal } = {}) {
       onPart?.({ id, part: p.index, kind: 'audio' });
     }
   }
-  // Only mark complete if the item was not reconverted while we were downloading.
+  // Only mark complete if the item was not reconverted (or grown) while we were downloading,
+  // and never while the PC is still converting it: more parts will come.
   const now = await store.getItem(id);
-  if (now && sameConversion(now.manifest, manifest)) await store.putItem({ ...now, complete: true });
+  if (now && finalParts(now.manifest) && sameConversion(now.manifest, manifest)) {
+    await store.putItem({ ...now, complete: true });
+  }
 }
 
 /**
@@ -131,10 +207,12 @@ async function doSync(
         continue;
       }
       const manifest = await source.getManifest(id);
-      if (stored && !sameConversion(stored.manifest, manifest)) {
+      // A reconversion replaces the media; a converting item that grew keeps what it has.
+      if (stored && !extendsConversion(stored.manifest, manifest)) {
         await store.deleteMedia(id);
       }
-      const complete = Boolean(stored?.complete) && sameConversion(stored.manifest, manifest);
+      const complete =
+        Boolean(stored?.complete) && finalParts(manifest) && sameConversion(stored.manifest, manifest);
       await store.putItem({
         id,
         manifest,
@@ -260,4 +338,21 @@ export async function syncProgress(source, local, { attempts = 3 } = {}) {
       if (!e?.conflict || k >= attempts) throw e;
     }
   }
+}
+
+/**
+ * Shelves (§2.5): merge every device's file with this device's copy, and write the result to
+ * this device's own file when it adds something. `getLocal()` is read after the remote read,
+ * so a change made meanwhile is part of the merge.
+ * @param {{readShelves:() => Promise<import('./shelves.js').ShelvesFile>,
+ *   writeShelves:(f:import('./shelves.js').ShelvesFile) => Promise<void>}} source
+ * @param {() => import('./shelves.js').ShelvesFile} getLocal
+ * @returns {Promise<import('./shelves.js').ShelvesFile>} the merged state
+ */
+export async function syncShelves(source, getLocal) {
+  if (typeof source.readShelves !== 'function') return getLocal();
+  const remote = await source.readShelves();
+  const merged = mergeShelves(getLocal(), remote);
+  if (hasNewer(merged, remote) && typeof source.writeShelves === 'function') await source.writeShelves(merged);
+  return merged;
 }

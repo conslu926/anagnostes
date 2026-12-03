@@ -33,3 +33,18 @@ test('LocalFolderSource.getCover: a missing file is a SourceError with status 40
   const s = new LocalFolderSource('http://test/lib/', { fetch, storage: new MemoryStorage() });
   await assert.rejects(s.getCover('x'), (e) => e.name === 'SourceError' && e.status === 404);
 });
+
+test('LocalFolderSource: shelves stay on the device; worker status is optional', async () => {
+  const { fetch } = server({
+    'worker-status.json': JSON.stringify({ version: 1, state: 'idle', updated: '2026-12-03T02:00:00Z', current: null, queue: [] }),
+  });
+  const storage = new MemoryStorage();
+  const s = new LocalFolderSource('http://test/lib/', { fetch, storage });
+  assert.deepEqual(await s.readShelves(), { version: 1, shelves: {}, members: {} });
+  const file = { version: 1, shelves: { 's-00000001': { name: 'Mine', order: 1, updated: '2026-12-03T02:00:00Z', deleted: false } }, members: {} };
+  await s.writeShelves(file);
+  assert.deepEqual(await new LocalFolderSource('http://test/lib/', { fetch, storage }).readShelves(), file);
+  assert.equal((await s.readWorkerStatus()).state, 'idle');
+  const none = new LocalFolderSource('http://test/other/', { fetch: server({}).fetch, storage });
+  assert.equal(await none.readWorkerStatus(), null);
+});

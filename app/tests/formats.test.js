@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseManifest, parseTiming, parseProgress, FormatError } from '../js/formats.js';
+import { parseManifest, parseTiming, parseProgress, FormatError, parseWorkerStatus } from '../js/formats.js';
 import { rawManifest, rawTiming } from './helpers.js';
 
 test('manifest parses, adds part starts and recomputes the total', () => {
@@ -101,4 +101,44 @@ test('manifest cover and color are optional and validated', () => {
   const bad = parseManifest(rawManifest({ cover: '../secret.jpg', color: 'red' }));
   assert.equal(bad.cover, null);
   assert.equal(bad.color, null);
+});
+
+test('manifest status and partsTotal: a converting item lists its finished parts (§2.1)', () => {
+  const plain = parseManifest(rawManifest());
+  assert.equal(plain.status, 'complete');
+  assert.equal(plain.partsTotal, null);
+  const m = parseManifest(rawManifest({ status: 'converting', partsTotal: 56 }));
+  assert.equal(m.status, 'converting');
+  assert.equal(m.partsTotal, 56);
+  assert.equal(parseManifest(rawManifest({ status: 'complete', partsTotal: 56 })).partsTotal, null, 'only while converting');
+  assert.equal(parseManifest(rawManifest({ status: 'converting', partsTotal: 1 })).partsTotal, null, 'fewer than listed: dropped');
+  assert.equal(parseManifest(rawManifest({ status: 'converting', partsTotal: 2.5 })).partsTotal, null);
+  assert.equal(parseManifest(rawManifest({ status: 'converting', partsTotal: 2 })).partsTotal, 2);
+  assert.equal(parseManifest(rawManifest({ status: 'weird' })).status, 'complete');
+});
+
+test('worker status parses, and tolerates odd fields (§2.6)', () => {
+  const s = parseWorkerStatus(
+    JSON.stringify({
+      version: 1,
+      state: 'converting',
+      message: '',
+      updated: '2026-12-03T02:15:03Z',
+      current: { inbox: 'Dark Age.epub', item: 'dark-age-3503e678', title: 'Dark Age', part: 12, partsTotal: 56, progress: 0.21, etaSeconds: 9800 },
+      queue: [{ inbox: 'Short.txt', kind: 'article' }, { kind: 'book' }, 'x'],
+    }),
+  );
+  assert.equal(s.state, 'converting');
+  assert.deepEqual(s.current, { inbox: 'Dark Age.epub', item: 'dark-age-3503e678', title: 'Dark Age', part: 12, partsTotal: 56, progress: 0.21, etaSeconds: 9800 });
+  assert.deepEqual(s.queue, [{ inbox: 'Short.txt', kind: 'article' }]);
+  const odd = parseWorkerStatus({ state: 'converting', updated: 'yesterday', current: { part: 0, partsTotal: 'many', progress: 3, etaSeconds: -1 } });
+  assert.equal(odd.updated, null);
+  assert.deepEqual(odd.current, { inbox: null, item: null, title: null, part: null, partsTotal: null, progress: null, etaSeconds: null });
+  assert.equal(parseWorkerStatus({ state: 'converting', current: { part: 9, partsTotal: 3 } }).current.partsTotal, null, 'total below part');
+  const idle = parseWorkerStatus({ state: 'idle', current: null });
+  assert.equal(idle.current, null);
+  assert.deepEqual(idle.queue, []);
+  assert.throws(() => parseWorkerStatus({ state: 'sleeping' }), FormatError);
+  assert.throws(() => parseWorkerStatus('[]'), FormatError);
+  assert.throws(() => parseWorkerStatus('{'), FormatError);
 });

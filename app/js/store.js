@@ -4,7 +4,7 @@
 //   timings  key [id, part] parseTiming output (plain objects + a Float64Array)
 //   audio    key [id, part] Blob
 //   covers   key id         Blob (the item's cover image; added in version 2)
-//   meta     key string     any structured-clonable value
+//   meta     key string     any structured-clonable value ("shelves": the shelves copy, §2.5)
 //
 // Timings and audio use out-of-line array keys so the values are stored as-is, and one key
 // range [id, 0]..[id, Infinity] covers every part of one item (and nothing of another id,
@@ -226,6 +226,19 @@ export class Store {
 
   async setMeta(key, value) {
     await this._tx('meta', 'readwrite', (tx) => tx.objectStore('meta').put(value, key));
+  }
+
+  /**
+   * This device's copy of the shelves (§2.5), kept in `meta` under "shelves".
+   * @returns {Promise<import('./shelves.js').ShelvesFile|undefined>}
+   */
+  getShelves() {
+    return this.getMeta('shelves');
+  }
+
+  /** @param {import('./shelves.js').ShelvesFile} file */
+  putShelves(file) {
+    return this.setMeta('shelves', file);
   }
 
   /** @returns {Promise<{usage:number, quota:number}|null>} */

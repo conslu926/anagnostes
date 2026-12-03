@@ -1,6 +1,6 @@
 // Boot, routing and wiring (ARCHITECTURE §4, §5). Lead-owned. The only module with globals.
 //
-// Routes: #/ = library, #/item/<id> = player.
+// Routes: #/ = library home (shelves), #/shelf/<id> = one shelf's grid, #/item/<id> = player.
 // Library source: `?lib=<folder URL>` selects a LocalFolderSource (Step 4 test library, the dev
 // path); otherwise Google Drive (DriveSource) when config.js has a client id, else the local
 // test library.
@@ -12,6 +12,11 @@ import { LocalProgress, makeEntry } from './progress.js';
 import {
   syncLibrary,
   syncProgress,
+  syncShelves,
+  endOfParts,
+  workerAhead,
+  workerAheadKey,
+  waitPollMs,
   cleanup,
   ensureMedia,
   fetchAudio,
@@ -40,6 +45,9 @@ import { createToc } from './ui/toc.js';
 import { createControls } from './ui/controls.js';
 import { createUpload } from './ui/upload.js';
 import { createSettings } from './ui/settings.js';
+import { openItemMenu } from './ui/shelves.js';
+import { emptyShelves, mergeShelves, parseShelves } from './shelves.js';
+import { convertingInfo, convertingLabel, rememberInboxItem, pruneInboxItems } from './ui/library.js';
 
 const $ = (sel) => document.querySelector(sel);
 const DEVICE = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'iphone' : 'desktop';
@@ -51,6 +59,10 @@ const SAVE_LOCAL_MS = 2000;
 // Pauses and part changes reach the shared progress file after this; hiding the app or
 // finishing an item sends at once.
 const SYNC_PROGRESS_MS = 15000;
+// Shelf changes reach Drive this long after the last one (several taps, one write).
+const SYNC_SHELVES_MS = 2000;
+// The PC's status file is read this often while the library is on screen (§2.6).
+const STATUS_POLL_MS = 30000;
 
 const app = {
   store: null,
@@ -65,6 +77,15 @@ const app = {
   lastOpened: null, // id whose library card gets focus back
   playOnOpen: null, // id the Continue card's play button opened: start it once loaded
   audio: null, // the one <audio> element every Player uses (see sharedAudio)
+  shelves: emptyShelves(), // this device's merged copy of the shelves (§2.5)
+  shelvesTimer: null,
+  shelvesRun: Promise.resolve(), // shelf syncs, one at a time
+  inboxItems: {}, // Inbox display name -> Library item it became (from the PC status)
+  aheadSynced: null, // workerAheadKey of the last sync workerAhead asked for
+  workerStatus: null, // last state/worker-status.json (§2.6), or null
+  statusTimer: null,
+  libraryRoute: '#/', // the library page (home or a shelf) the player's Back returns to
+  openAt: null, // {id, part}: open that item at the start of this part (a converted chapter arrived)
 };
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -216,6 +237,11 @@ async function refreshInbox() {
     return;
   }
   saveInbox();
+  const kept = pruneInboxItems(app.inboxItems, app.inbox);
+  if (kept !== app.inboxItems) {
+    app.inboxItems = kept;
+    app.store?.setMeta('inboxItems', kept).catch(() => {});
+  }
 }
 
 function saveInbox() {
@@ -246,12 +272,16 @@ async function runSync() {
         if (e?.auth || e?.code === 'no-layout') throw e; // the library sync would fail the same way
         console.warn('progress sync failed', e);
       }
-      // "Waiting for PC" before media downloads, which can take minutes.
-      await refreshInbox();
+      await runShelvesSync();
+      // "Waiting for PC" and the PC's status before media downloads, which can take minutes.
+      await Promise.all([refreshInbox(), refreshWorkerStatus()]);
       app.library?.refresh();
       const result = await syncLibrary(app.source, app.store, {
         progress: app.progress.read(),
-        onChange: () => app.library?.refresh(),
+        onChange: (id) => {
+          app.library?.refresh();
+          if (id && id === app.session?.id) checkGrowth(app.session);
+        },
       });
       if (result.quotaExceeded) {
         toast('This device is out of storage. Finished items are removed after 7 days; free space to download more.', 8000);
@@ -274,6 +304,115 @@ async function runSync() {
     }
   })();
   return app.syncing;
+}
+
+// ---- shelves (§2.5) ---------------------------------------------------------------------------
+const shelvesApi = {
+  read: () => app.shelves,
+  /** Apply a local change: keep it on the device, show it, and send it to Drive soon. */
+  update(fn) {
+    const next = fn(app.shelves, new Date());
+    if (!next || next === app.shelves) return;
+    app.shelves = next;
+    saveShelvesLocally();
+    app.library?.refresh();
+    clearTimeout(app.shelvesTimer);
+    app.shelvesTimer = setTimeout(() => {
+      runShelvesSync({ quiet: true });
+    }, SYNC_SHELVES_MS);
+  },
+};
+
+function saveShelvesLocally() {
+  app.store?.putShelves(app.shelves).catch((e) => console.warn('shelves not kept', e));
+}
+
+/**
+ * Merge every device's shelves file with ours and write ours back when it adds something.
+ * Without a token it waits for the next sync (never asks to sign in by itself).
+ */
+function runShelvesSync(opts) {
+  const run = app.shelvesRun.then(() => shelvesSyncNow(opts));
+  app.shelvesRun = run.catch(() => {});
+  return run;
+}
+
+async function shelvesSyncNow({ quiet = false } = {}) {
+  try {
+    if (isDrive() && !(await getAccessToken({ interactive: false }))) return;
+    const merged = await syncShelves(app.source, () => app.shelves);
+    // A change made while the files were read is merged in again, not lost.
+    const next = mergeShelves(app.shelves, merged);
+    app.shelves = next;
+    saveShelvesLocally();
+    app.library?.refresh();
+  } catch (e) {
+    if (!quiet && (e?.auth || e?.code === 'no-layout')) throw e;
+    console.warn('shelves sync failed', e);
+  }
+}
+
+// ---- PC status (§2.6) --------------------------------------------------------------------------
+/**
+ * Read the PC's status file; failures (offline, signed out) keep the last one silently.
+ * @returns {Promise<'changed'|'same'|'none'>}  'none': no token, no source support, or failed
+ */
+async function refreshWorkerStatus() {
+  if (typeof app.source?.readWorkerStatus !== 'function') return 'none';
+  try {
+    if (isDrive() && !(await getAccessToken({ interactive: false }))) return 'none';
+    const before = app.workerStatus;
+    app.workerStatus = await app.source.readWorkerStatus();
+    const known = rememberInboxItem(app.inboxItems, app.workerStatus);
+    if (known !== app.inboxItems) {
+      app.inboxItems = known;
+      app.store?.setMeta('inboxItems', known).catch(() => {});
+    }
+    return statusKey(before) !== statusKey(app.workerStatus) ? 'changed' : 'same';
+  } catch (e) {
+    if (!e?.auth) console.warn('worker status not read', e);
+    return 'none';
+  }
+}
+
+const statusKey = (s) => (s ? JSON.stringify([s.state, s.updated, s.current, s.queue?.length, s.message]) : '');
+const partKey = (s) => (s?.current ? `${s.current.item}\u0000${s.current.part}` : '');
+
+/**
+ * Read the PC's status and sync the library when the PC has moved on (another chapter is in
+ * Drive) or is ahead of what this device has (at most once per status/part, see workerAheadKey).
+ * @returns {Promise<{read:'changed'|'same'|'none', synced:boolean}>}
+ */
+async function pollWorkerStatus() {
+  const before = partKey(app.workerStatus);
+  const beforeState = app.workerStatus?.state;
+  const read = await refreshWorkerStatus();
+  if (read === 'none') return { read, synced: false };
+  let sync = read === 'changed' && (partKey(app.workerStatus) !== before || app.workerStatus?.state !== beforeState);
+  const item = app.workerStatus?.current?.item;
+  if (!sync && item) {
+    // The PC updates its status before the chapter's upload lands; catch up once it has.
+    const stored = await app.store.getItem(item).catch(() => null);
+    const key = workerAheadKey(app.workerStatus);
+    if (key !== app.aheadSynced && workerAhead(app.workerStatus, stored?.manifest?.parts?.length ?? 0)) {
+      app.aheadSynced = key;
+      sync = true;
+    }
+  }
+  if (sync) runSync();
+  return { read, synced: sync };
+}
+
+/** While the library is on screen: read the status every 30 s (see pollWorkerStatus). */
+function startStatusPolling() {
+  clearInterval(app.statusTimer);
+  app.statusTimer = setInterval(async () => {
+    if (document.visibilityState !== 'visible' || $('#view-library').hidden) return;
+    const { read } = await pollWorkerStatus();
+    // 'same' still redraws ("PC not responding" appears by the clock alone); without a token
+    // nothing was read, so nothing changed.
+    if (read !== 'none') app.library?.refresh();
+  }, STATUS_POLL_MS);
 }
 
 /**
@@ -304,18 +443,20 @@ function adoptRemotePosition() {
 // ---- routing ------------------------------------------------------------------------------------
 function route() {
   const m = location.hash.match(/^#\/item\/(.+)$/);
-  if (m) openItem(decodeURIComponent(m[1]));
-  else showLibrary();
+  if (m) return openItem(decodeURIComponent(m[1]));
+  const shelf = location.hash.match(/^#\/shelf\/(.+)$/);
+  showLibrary(shelf ? decodeURIComponent(shelf[1]) : null);
 }
 
-function showLibrary() {
+function showLibrary(shelf = null) {
   const wasOpen = Boolean(app.session || app.opening);
   closeItem();
+  app.libraryRoute = shelf ? `#/shelf/${encodeURIComponent(shelf)}` : '#/';
   $('#view-player').hidden = true;
   $('#view-library').hidden = false;
   document.title = 'Anagnostes';
   const id = app.lastOpened;
-  Promise.resolve(app.library?.refresh()).then(() => {
+  Promise.resolve(app.library?.show({ shelf })).then(() => {
     // Back from an item: keep keyboard and screen-reader users where they were.
     if (!wasOpen || !id || app.session) return;
     $(`#library button.lib-card[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: false });
@@ -458,6 +599,9 @@ async function openItem(id) {
     createControls($('#controls'), $('#sheet-host'), ctx),
   ];
   const entry = app.progress.get(id);
+  const at = app.openAt?.id === id ? app.openAt : null;
+  app.openAt = null;
+  showConverting(manifest);
   const session = {
     id,
     manifest,
@@ -513,15 +657,28 @@ async function openItem(id) {
       save({ remote: 'soon' });
     }
   });
-  player.addEventListener('seek', touch);
+  player.addEventListener('seek', () => {
+    touch();
+    // The listener moved away from the end: do not jump to a new chapter when it arrives.
+    if (session.ready && !session.adopting && session.waitingForMore) stopWaiting(session);
+  });
   player.addEventListener('ratechange', () => {
     touch();
     save();
   });
   player.addEventListener('partchange', () => save({ remote: 'soon' }));
-  player.addEventListener('ended', () => {
+  session.finish = () => {
     session.finishedAt = new Date().toISOString();
     save({ remote: 'now' });
+  };
+  player.addEventListener('ended', () => {
+    // The end of what the PC has converted so far is not the end of the book (§2.1).
+    if (session.manifest.status === 'converting') {
+      save({ remote: 'soon' });
+      endOfConvertedParts(session);
+      return;
+    }
+    session.finish();
   });
   player.addEventListener('error', (e) => {
     console.warn('player error', e.detail);
@@ -531,13 +688,119 @@ async function openItem(id) {
   });
 
   try {
-    await player.open(startPosition(entry, timeline));
+    const start = startPosition(entry, timeline);
+    await player.open(at ? { part: timeline.clampPart(at.part), offset: 0, rate: start.rate } : start);
   } catch (e) {
     console.warn(e);
     if (app.session === session) toast('Could not open the audio.');
   }
   session.ready = true;
+  if (at && app.session === session) session.touched = true; // moved on by itself: save it
   if (autoplay && app.session === session) player.play().catch(() => {});
+}
+
+/** "Converting 12/56" under the title in the player header while the PC is still at it. */
+function showConverting(manifest) {
+  const label = $('#player-status');
+  if (!label) return;
+  const text = convertingLabel(convertingInfo(manifest));
+  label.textContent = text;
+  label.hidden = !text;
+}
+
+/**
+ * Playback of a converting item reached the end of its parts: finished (that was the last
+ * chapter), go on (the next chapter is already on the device), or wait for the PC, checking
+ * Drive every 30 s even in the player.
+ */
+async function endOfConvertedParts(session) {
+  const stored = await app.store
+    .getItem(session.id)
+    .then((it) => it?.manifest)
+    .catch(() => null);
+  if (app.session !== session) return;
+  const what = endOfParts(session.manifest, stored);
+  if (what === 'finished') {
+    session.finish();
+    return;
+  }
+  session.waitingForMore = true;
+  if (what === 'more') {
+    checkGrowth(session);
+    return;
+  }
+  toast(`Chapter ${session.manifest.parts.length + 1} is still being converted.`, 6000);
+  startWaiting(session);
+  runSync(); // perhaps it is in Drive already
+}
+
+/**
+ * While waiting at the end of a converting item: check the PC's status every 30 s (5 min when
+ * it is idle, failed or silent), skipping ticks while the app is hidden, and sync only when
+ * the status changed or says the PC is ahead of this device.
+ */
+function startWaiting(session) {
+  clearTimeout(session.waitTimer);
+  const tick = async () => {
+    if (app.session !== session || !session.waitingForMore) return stopWaiting(session);
+    if (!document.hidden) {
+      const { read, synced } = await pollWorkerStatus();
+      if (read === 'changed' || synced) await runSync(); // joins the sync already started
+      if (app.session !== session || !session.waitingForMore) return;
+      checkGrowth(session);
+    }
+    if (session.waitingForMore) session.waitTimer = setTimeout(tick, waitPollMs(app.workerStatus));
+  };
+  session.waitTimer = setTimeout(tick, waitPollMs(app.workerStatus));
+}
+
+function stopWaiting(session) {
+  session.waitingForMore = false;
+  clearTimeout(session.waitTimer);
+  session.waitTimer = null;
+}
+
+/**
+ * Sync stored a new manifest for the open item. A converting book that grew: update the
+ * header and, if playback stopped at the end of what was there, go on with the next chapter.
+ * Same parts but a new status (the worker finished): the session's manifest takes it, and a
+ * listener waiting at the end has finished the book.
+ * @returns {Promise<boolean>} true when it moved on to a new chapter
+ */
+async function checkGrowth(session) {
+  let item;
+  try {
+    item = await app.store.getItem(session.id);
+  } catch {
+    return false;
+  }
+  if (app.session !== session || !item?.manifest) return false;
+  const m = item.manifest;
+  const known = session.manifest.parts.length;
+  const verdict = endOfParts(session.manifest, m);
+  if (verdict !== 'more') {
+    if (m.parts.length === known && (m.status !== session.manifest.status || m.partsTotal !== session.manifest.partsTotal)) {
+      // Same parts, same timeline: only the status moves on.
+      session.manifest.status = m.status;
+      session.manifest.partsTotal = m.partsTotal;
+      showConverting(session.manifest);
+      if (session.waitingForMore && verdict === 'finished' && !session.player.playing) {
+        stopWaiting(session);
+        session.finish();
+      }
+    }
+    return false;
+  }
+  showConverting(m);
+  if (!session.waitingForMore || session.player.playing) return false;
+  // Reopen with the longer manifest at the start of the first new chapter, and play on.
+  stopWaiting(session);
+  app.openAt = { id: session.id, part: known + 1 };
+  app.playOnOpen = session.id;
+  closeItem();
+  openItem(session.id);
+  toast(`Chapter ${known + 1} is ready.`);
+  return true;
 }
 
 function scheduleProgressSync(session, delay) {
@@ -556,6 +819,7 @@ function closeItem() {
   if (!s) return;
   s.save?.({ remote: 'now' });
   clearTimeout(s.saveTimer);
+  stopWaiting(s);
   for (const part of s.ui) {
     try {
       part?.destroy();
@@ -567,6 +831,8 @@ function closeItem() {
   if (s.artworkUrl) URL.revokeObjectURL(s.artworkUrl);
   disposeCover(s.cover);
   $('#player-cover')?.replaceChildren();
+  const status = $('#player-status');
+  if (status) status.hidden = true;
   app.session = null;
 }
 
@@ -662,6 +928,18 @@ async function boot() {
     if (e?.name !== 'VersionError') toast('This browser blocks on-device storage, so nothing can be downloaded.', 10000);
     return;
   }
+  try {
+    const known = await app.store.getMeta('inboxItems');
+    if (known && typeof known === 'object') app.inboxItems = known;
+  } catch {
+    /* none remembered */
+  }
+  try {
+    const saved = await app.store.getShelves();
+    if (saved) app.shelves = parseShelves(saved);
+  } catch {
+    /* none kept yet: they come with the first sync */
+  }
   if (isDrive()) {
     try {
       const saved = await app.store.getMeta('inbox');
@@ -682,10 +960,24 @@ async function boot() {
     },
     getInbox: async () => app.inbox,
     isDownloading,
+    shelves: shelvesApi,
+    getWorkerStatus: () => app.workerStatus,
+    getInboxItems: () => app.inboxItems,
+    onOpenShelf: (id) => {
+      location.hash = `#/shelf/${encodeURIComponent(id)}`;
+    },
+    onHome: () => {
+      location.hash = '#/';
+    },
+    host: $('#sheet-host'),
   });
   mountLibraryHeader();
   $('#btn-back')?.addEventListener('click', () => {
-    location.hash = '#/';
+    location.hash = app.libraryRoute || '#/';
+  });
+  $('#btn-item-more')?.addEventListener('click', () => {
+    const s = app.session;
+    if (s) openItemMenu($('#sheet-host'), { itemId: s.id, itemTitle: s.manifest.title, shelves: shelvesApi });
   });
   window.addEventListener('hashchange', route);
   document.addEventListener('keydown', onKey);
@@ -696,6 +988,7 @@ async function boot() {
   window.addEventListener('pagehide', () => app.session?.save?.());
   route();
   runSync();
+  startStatusPolling();
 }
 
 boot();

@@ -28,7 +28,8 @@
  *     add class "fill" to an SVG shape that should be filled), .btn (text button),
  *     .btn-primary (accent fill), .chip (small pill toggle; [aria-pressed="true"] or
  *     .is-selected shows it as chosen)
- *   Covers: .cover (.cover--book 2:3, .cover--article 4:3) from js/ui/cover.js
+ *   Covers: .cover (.cover--book 2:3, .cover--article 4:3, .cover--magazine 2:3 image over
+ *     title) from js/ui/cover.js
  *   Utility: .visually-hidden (screen-reader-only text)
  *   Toast: #toast / .toast; add .is-visible to show it, remove to hide. Text goes in
  *     textContent; it is a polite live region.
@@ -303,6 +304,51 @@ a {
   object-fit: cover;
 }
 
+/* Magazine cover (articles with an image, design.md "Tiles"): the image over the top 58 %,
+   the title and byline below on the item tone, light in both themes. Sizes are set inline by
+   cover.js from the drawn width. */
+.cover--magazine {
+  display: flex;
+  flex-direction: column;
+}
+
+.cover--magazine .cover-mag-img {
+  flex: none;
+  height: 58%;
+}
+
+.cover-mag-text {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35em;
+  padding: 8% 9% 7%;
+  overflow: hidden;
+  color: #f1ece6;
+}
+
+.cover-mag-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  font-family: var(--font-text);
+  font-weight: 600;
+  line-height: 1.18;
+  overflow-wrap: anywhere;
+}
+
+.cover-mag-byline {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-ui);
+  line-height: 1.25;
+  color: rgba(241, 236, 230, 0.72);
+}
+
 /* -------------------------------------------------------------------------------- layout */
 .app-header {
   position: sticky;
@@ -407,6 +453,17 @@ a {
 }
 
 .player-author:empty {
+  display: none;
+}
+
+.player-status {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.player-status[hidden] {
   display: none;
 }
 

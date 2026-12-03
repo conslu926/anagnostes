@@ -436,3 +436,60 @@ test('getCover: the file manifest.cover names in the item folder, null without o
   assert.equal(m.color, '#1c2b4a');
   assert.equal(await (await s.getCover('book-12345678')).text(), 'JPEG');
 });
+
+// ---------------------------------------------------------------- shelves and worker status
+
+const shelvesFile = (name, updated) => ({
+  version: 1,
+  shelves: { 's-00000001': { name, order: 1, updated, deleted: false } },
+  members: { 's-00000001/book-12345678': { in: true, updated } },
+});
+
+test('readShelves merges every device shelves file; writeShelves owns one file', async () => {
+  const { d, ids } = world();
+  d.add({ name: 'shelves-desktop-11112222.json', parent: ids.state, content: JSON.stringify(shelvesFile('Desk', '2026-12-03T02:00:00Z')) });
+  d.add({ name: 'shelves-ipad-33334444.json', parent: ids.state, content: JSON.stringify(shelvesFile('Pad', '2026-12-03T03:00:00Z')) });
+  d.add({ name: 'shelves-broken-55556666.json', parent: ids.state, content: '{nope' });
+  d.add({ name: 'progress-desktop-11112222.json', parent: ids.state, content: '{"version":1,"items":{}}' });
+  const s = source(d);
+  const merged = await s.readShelves();
+  assert.equal(merged.shelves['s-00000001'].name, 'Pad', 'newest wins');
+  assert.equal(merged.members['s-00000001/book-12345678'].in, true);
+
+  await s.writeShelves(merged);
+  await s.writeShelves(merged);
+  const mine = [...d.files.values()].filter((f) => f.name === 'shelves-iphone-0a1b2c3d.json');
+  assert.equal(mine.length, 1);
+  assert.deepEqual(JSON.parse(mine[0].content), merged);
+  assert.equal(d.count('uploadMultipart'), 1, 'created once, then overwritten');
+  assert.deepEqual(await source(d).readShelves().then((f) => Object.keys(f.shelves)), ['s-00000001']);
+});
+
+test('readShelves with no files is empty', async () => {
+  const { d } = world();
+  assert.deepEqual(await source(d).readShelves(), { version: 1, shelves: {}, members: {} });
+});
+
+test('readWorkerStatus: parsed file, null without one or when invalid, found again after a replace', async () => {
+  const { d, ids } = world();
+  const s = source(d);
+  assert.equal(await s.readWorkerStatus(), null);
+  const status = { version: 1, state: 'converting', updated: '2026-12-03T02:15:03Z', current: { inbox: 'Dark Age.epub', item: 'dark-age-3503e678', part: 12, partsTotal: 56 }, queue: [] };
+  const first = d.add({ name: 'worker-status.json', parent: ids.state, content: JSON.stringify(status) });
+  assert.equal((await s.readWorkerStatus()).current.part, 12);
+  const lists = d.count('list');
+  await s.readWorkerStatus();
+  assert.equal(d.count('list'), lists, 'the file id is kept between polls');
+  d.files.delete(first);
+  d.add({ name: 'worker-status.json', parent: ids.state, content: JSON.stringify({ ...status, current: { ...status.current, part: 13 } }) });
+  assert.equal((await s.readWorkerStatus()).current.part, 13);
+  const bad = [...d.files.values()].find((f) => f.name === 'worker-status.json');
+  bad.content = '{"state":"dreaming"}';
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal(await s.readWorkerStatus(), null);
+  } finally {
+    console.warn = warn;
+  }
+});

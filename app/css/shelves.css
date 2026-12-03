@@ -1,0 +1,151 @@
+/* Shelf sheets (js/ui/shelves.js, docs/design.md "Shelves"): add to shelf, new/rename shelf,
+   shelf menu, delete confirm. Tokens from css/app.css only. */
+
+.shelf-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.shelf-item-title {
+  margin: 0 0 var(--space);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-text);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.shelf-options {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shelf-options > .shelf-li + .shelf-li {
+  border-top: 1px solid var(--border);
+}
+
+.shelf-option {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--space) * 1.5);
+  width: 100%;
+  min-height: var(--tap);
+  padding: calc(var(--space) * 0.75) 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.shelf-option:disabled {
+  color: var(--muted);
+  opacity: 0.6;
+}
+
+.shelf-option:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.shelf-option-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.shelf-option.is-danger {
+  font-weight: 600;
+}
+
+.shelf-check,
+.shelf-option-icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.shelf-check {
+  visibility: hidden;
+}
+
+.shelf-option.is-on .shelf-check {
+  visibility: visible;
+}
+
+.shelf-new {
+  color: var(--muted);
+}
+
+.shelf-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.shelf-hint[hidden],
+.shelf-new[hidden] {
+  display: none;
+}
+
+.shelf-form {
+  display: flex;
+  gap: var(--space);
+}
+
+.shelf-input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  padding: 0 calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px; /* 16 px or more: iOS does not zoom into the field */
+}
+
+.shelf-input::placeholder {
+  color: var(--muted);
+}
+
+.shelf-input:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 0;
+}
+
+.shelf-submit:disabled {
+  opacity: 0.4;
+}
+
+.shelf-confirm-text {
+  margin: 0 0 var(--space);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.shelf-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space);
+}
+
+.shelf-delete {
+  background: var(--accent);
+  color: var(--accent-fg);
+}

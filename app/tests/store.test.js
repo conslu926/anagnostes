@@ -686,3 +686,12 @@ test('sync.js against the real store: download, reconversion, cleanup, re-downlo
   assert.equal(await (await store.getAudio(id, 2)).text(), 'audio-2');
   assert.equal((await store.getItem(id)).complete, true);
 });
+
+test('shelves: kept in meta under "shelves"', async () => {
+  const store = await openStore('t', env());
+  assert.equal(await store.getShelves(), undefined);
+  const file = { version: 1, shelves: { 's-00000001': { name: 'Mine', order: 1, updated: '2026-12-03T02:00:00Z', deleted: false } }, members: {} };
+  await store.putShelves(file);
+  assert.deepEqual(await store.getShelves(), file);
+  assert.deepEqual(await store.getMeta('shelves'), file);
+});

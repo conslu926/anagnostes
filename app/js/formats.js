@@ -58,7 +58,10 @@ function oneOf(obj, key, allowed, where) {
  * @typedef {{title:string,level:number,part:number,sentence:number}} TocEntry
  * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:string,
  *   created:string,converted:string|null,engine:string,voice:string,
- *   totalDuration:number,parts:Part[],toc:TocEntry[],cover:string|null,color:string|null}} Manifest
+ *   totalDuration:number,parts:Part[],toc:TocEntry[],cover:string|null,color:string|null,
+ *   status:'converting'|'complete',partsTotal:number|null}} Manifest
+ *   `status`/`partsTotal` (§2.1 "Converting items"): a book still being converted lists only its
+ *   finished parts; `partsTotal` is how many it will have (null when unknown or complete).
  */
 
 /** @returns {Manifest} `parts[].start` is added: seconds from the start of the item. */
@@ -128,6 +131,13 @@ export function parseManifest(json) {
   });
   // Stable sort keeps the writer's order for entries at the same position (Part I, Chapter 1).
   out.toc.sort((a, b) => a.part - b.part || a.sentence - b.sentence);
+  // Converting items (§2.1). Anything but "converting" reads as complete; a bad partsTotal is
+  // dropped (like cover/color) rather than hiding the item.
+  out.status = m.status === 'converting' ? 'converting' : 'complete';
+  out.partsTotal =
+    out.status === 'converting' && Number.isInteger(m.partsTotal) && m.partsTotal >= out.parts.length
+      ? m.partsTotal
+      : null;
   return out;
 }
 
@@ -213,5 +223,57 @@ function normalizeEntry(e) {
       typeof e.finishedAt === 'string' && !Number.isNaN(Date.parse(e.finishedAt)) ? e.finishedAt : null,
     updated: e.updated,
     device: typeof e.device === 'string' ? e.device : 'unknown',
+  };
+}
+
+/**
+ * @typedef {{inbox:string|null, item:string|null, title:string|null, part:number|null,
+ *   partsTotal:number|null, progress:number|null, etaSeconds:number|null}} WorkerJob
+ * @typedef {{version:1, state:'idle'|'converting'|'error', message:string, updated:string|null,
+ *   current:WorkerJob|null, queue:{inbox:string, kind:string|null}[]}} WorkerStatus
+ */
+
+const WORKER_STATES = new Set(['idle', 'converting', 'error']);
+
+/**
+ * `state/worker-status.json` (ARCHITECTURE §2.6), written by the PC. Tolerant below the top
+ * level: odd fields become null and odd queue entries are dropped. Throws FormatError for
+ * something that is not a status at all (not an object, unknown `state`).
+ * @returns {WorkerStatus}
+ */
+export function parseWorkerStatus(json) {
+  const s = load(json, 'worker status');
+  if (!isObj(s)) throw new FormatError('worker status: must be an object');
+  if (!WORKER_STATES.has(s.state)) {
+    throw new FormatError(`worker status: "state" must be one of ${[...WORKER_STATES].join(', ')}`);
+  }
+  const text = (v) => (typeof v === 'string' && v.trim() ? v : null);
+  const int = (v, min) => (Number.isInteger(v) && v >= min ? v : null);
+  const updated = typeof s.updated === 'string' && !Number.isNaN(Date.parse(s.updated)) ? s.updated : null;
+  let current = null;
+  if (isObj(s.current)) {
+    const c = s.current;
+    const part = int(c.part, 1);
+    const total = int(c.partsTotal, 1);
+    current = {
+      inbox: text(c.inbox),
+      item: text(c.item),
+      title: text(c.title),
+      part,
+      partsTotal: total !== null && (part === null || total >= part) ? total : null,
+      progress: typeof c.progress === 'number' && c.progress >= 0 && c.progress <= 1 ? c.progress : null,
+      etaSeconds: typeof c.etaSeconds === 'number' && Number.isFinite(c.etaSeconds) && c.etaSeconds >= 0 ? c.etaSeconds : null,
+    };
+  }
+  const queue = (Array.isArray(s.queue) ? s.queue : [])
+    .filter((q) => isObj(q) && text(q.inbox))
+    .map((q) => ({ inbox: q.inbox, kind: text(q.kind) }));
+  return {
+    version: 1,
+    state: s.state,
+    message: typeof s.message === 'string' ? s.message : '',
+    updated,
+    current,
+    queue,
   };
 }

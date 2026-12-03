@@ -219,16 +219,25 @@ export function renderEndpaper(doc, { title, author, tone, kind, width }) {
  * An image that fails to decode falls back to the Endpaper. Call disposeCover() when the
  * element is replaced or thrown away, so its object URL is released.
  * @param {Document} doc
- * @param {{title:string, author?:string|null, tone:string, kind:'book'|'article', blob?:Blob|null,
- *   width?:number, urls?:{createObjectURL:(b:Blob)=>string, revokeObjectURL:(u:string)=>void}}} o
+ * @param {{title:string, author?:string|null, tone:string, kind:'book'|'article'|'magazine',
+ *   blob?:Blob|null, width?:number,
+ *   urls?:{createObjectURL:(b:Blob)=>string, revokeObjectURL:(u:string)=>void}}} o
  *   `width` is the size it is drawn at, in CSS px (decides what text the Endpaper carries).
+ *   'magazine' is a 2:3 article tile: the image over the title (renderMagazine), or the
+ *   Endpaper without an image.
  * @returns {HTMLElement}
  */
 export function renderCover(doc, { title, author = null, tone, kind = 'book', blob = null, width = 100, urls = globalThis.URL }) {
+  const magazine = kind === 'magazine';
+  // A magazine tile without its image is an ordinary 2:3 Endpaper.
+  const shape = kind === 'article' ? 'article' : 'book';
   const box = doc.createElement('span');
-  box.className = `cover cover--${kind === 'article' ? 'article' : 'book'}`;
-  const endpaper = () => renderEndpaper(doc, { title, author, tone, kind, width });
+  box.className = `cover cover--${shape}`;
+  const endpaper = () => renderEndpaper(doc, { title, author, tone, kind: shape, width });
   const image = asImage(blob);
+  if (image && magazine && typeof urls?.createObjectURL === 'function') {
+    return renderMagazine(doc, box, { title, author, tone, width, image, urls, endpaper });
+  }
   if (image && typeof urls?.createObjectURL === 'function') {
     const url = urls.createObjectURL(image);
     owned.set(box, { url, revoke: () => urls.revokeObjectURL?.(url) });
@@ -248,6 +257,48 @@ export function renderCover(doc, { title, author = null, tone, kind = 'book', bl
     box.classList?.add('is-fallback');
     box.append(endpaper());
   }
+  return box;
+}
+
+/**
+ * The magazine cover (design.md "Tiles"): an article's lead image fills the top 58 % of a 2:3
+ * tile (object-fit: cover), below it the title in Literata and the byline in Instrument Sans,
+ * light on the item tone. aria-hidden text: the title is given next to every tile.
+ */
+function renderMagazine(doc, box, { title, author, tone, width, image, urls, endpaper }) {
+  const W = width > 0 ? width : 100;
+  box.classList.add('cover--magazine');
+  box.style?.setProperty?.('--tone', tone);
+  const url = urls.createObjectURL(image);
+  owned.set(box, { url, revoke: () => urls.revokeObjectURL?.(url) });
+  const img = doc.createElement('img');
+  img.className = 'cover-img cover-mag-img';
+  img.alt = '';
+  img.decoding = 'async';
+  img.draggable = false;
+  img.addEventListener?.('error', () => {
+    disposeCover(box);
+    box.classList?.remove('cover--magazine');
+    box.classList?.add('is-fallback');
+    box.replaceChildren(endpaper());
+  });
+  img.src = url;
+  const text = doc.createElement('span');
+  text.className = 'cover-mag-text';
+  text.setAttribute('aria-hidden', 'true');
+  const t = doc.createElement('span');
+  t.className = 'cover-mag-title';
+  t.textContent = String(title ?? '');
+  t.style?.setProperty?.('font-size', `${Math.round(Math.max(9, W * 0.1) * 10) / 10}px`);
+  text.append(t);
+  if (author) {
+    const a = doc.createElement('span');
+    a.className = 'cover-mag-byline';
+    a.textContent = String(author);
+    a.style?.setProperty?.('font-size', `${Math.round(Math.max(8, W * 0.068) * 10) / 10}px`);
+    text.append(a);
+  }
+  box.append(img, text);
   return box;
 }
 

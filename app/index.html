@@ -28,10 +28,11 @@
   <link rel="stylesheet" href="css/controls.css">
   <link rel="stylesheet" href="css/upload.css">
   <link rel="stylesheet" href="css/settings.css">
+  <link rel="stylesheet" href="css/shelves.css">
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
-  <!-- Library: route #/ -->
+  <!-- Library: routes #/ (home: shelves) and #/shelf/<id> (one shelf) -->
   <section id="view-library" class="view" aria-labelledby="app-title">
     <header class="app-header">
       <h1 id="app-title" class="app-title">Anagnostes</h1>
@@ -67,6 +68,8 @@
       <div class="player-heading">
         <h1 id="player-title" class="player-title"></h1>
         <p id="player-author" class="player-author"></p>
+        <!-- "Converting 12/56" while the PC is still converting the item (main.js). -->
+        <p id="player-status" class="player-status" hidden></p>
       </div>
       <button id="btn-toc" class="icon-btn" type="button" aria-label="Contents" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
@@ -74,6 +77,13 @@
           <circle cx="4.5" cy="6.5" r="1.1" class="fill"/>
           <circle cx="4.5" cy="12" r="1.1" class="fill"/>
           <circle cx="4.5" cy="17.5" r="1.1" class="fill"/>
+        </svg>
+      </button>
+      <button id="btn-item-more" class="icon-btn" type="button" aria-label="More" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+          <circle cx="5.5" cy="12" r="1.6" class="fill"/>
+          <circle cx="12" cy="12" r="1.6" class="fill"/>
+          <circle cx="18.5" cy="12" r="1.6" class="fill"/>
         </svg>
       </button>
     </header>

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLibrary, cleanup, syncProgress, ensureMedia, fetchAudio } from '../js/sync.js';
+import { syncLibrary, cleanup, syncProgress, ensureMedia, fetchAudio, syncShelves, extendsConversion, hasAllParts, endOfParts, workerAhead, workerAheadKey, waitPollMs, WAIT_POLL_MS, WAIT_IDLE_POLL_MS } from '../js/sync.js';
 import { parseManifest, parseTiming } from '../js/formats.js';
 import { LocalProgress } from '../js/progress.js';
 import { rawManifest, rawTiming, MemoryStorage } from './helpers.js';
@@ -370,4 +370,151 @@ test('a cover the source does not have (404) is not asked for again for that man
   src.calls = [];
   await quiet(() => syncLibrary(src, store));
   assert.deepEqual(src.calls, []);
+});
+
+// ---------------------------------------------------------------- converting items (§2.1)
+
+const part = (k, duration = 10) => ({ index: k, title: `Chapter ${k}`, audio: `part-00${k}.mp3`, timing: `part-00${k}.json`, duration });
+const growing = (n, total, over = {}) =>
+  rawManifest({
+    parts: Array.from({ length: n }, (_, k) => part(k + 1)),
+    toc: [],
+    totalDuration: n * 10,
+    ...(total ? { status: 'converting', partsTotal: total } : {}),
+    ...over,
+  });
+
+test('extendsConversion: same conversion with the stored parts unchanged and maybe more', () => {
+  const two = parseManifest(growing(2, 4));
+  assert.ok(extendsConversion(two, parseManifest(growing(3, 4))));
+  assert.ok(extendsConversion(two, parseManifest(growing(2, 4))));
+  assert.ok(!extendsConversion(two, parseManifest(growing(1, 4))), 'fewer parts');
+  assert.ok(!extendsConversion(two, parseManifest(growing(3, 4, { converted: '2026-12-05T00:00:00Z' }))), 'reconverted');
+  const changed = growing(3, 4);
+  changed.parts[1].duration = 11;
+  assert.ok(!extendsConversion(two, parseManifest(changed)), 'a stored part changed');
+});
+
+test('a converting book that grows keeps its media and fetches only the new parts', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  src.manifests[id] = growing(2, 4);
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 1', 'timing 2', 'audio 1', 'audio 2']);
+  assert.equal((await store.getItem(id)).complete, false, 'never complete while converting');
+
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  src.manifests[id] = growing(3, 4);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 3', 'audio 3'], 'parts 1-2 kept');
+  assert.equal((await store.getItem(id)).complete, false);
+
+  // Finished: no status, all four parts. Only part 4 is new; now it is complete.
+  src.list = [{ id, manifestUpdated: 'v3' }];
+  src.manifests[id] = growing(4, 0);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 4', 'audio 4']);
+  const done = await store.getItem(id);
+  assert.equal(done.complete, true);
+  assert.equal(done.manifest.status, 'complete');
+
+  // A reconversion of the finished book still replaces everything.
+  src.list = [{ id, manifestUpdated: 'v4' }];
+  src.manifests[id] = growing(4, 0, { converted: '2026-12-09T00:00:00Z' });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.equal(src.calls.filter((c) => c.startsWith('audio')).length, 4);
+});
+
+test('a converting manifest whose finished list stops growing becomes complete only without status', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  src.manifests[id] = growing(2, 2); // all listed, but the worker has not said "complete" yet
+  await syncLibrary(src, store);
+  assert.equal((await store.getItem(id)).complete, false);
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  src.manifests[id] = growing(2, 0, { status: 'complete' });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`], 'nothing re-downloaded');
+  assert.equal((await store.getItem(id)).complete, true);
+});
+
+// ---------------------------------------------------------------- shelves (§2.5)
+
+test('syncShelves merges, and writes this device file only when it adds something', async () => {
+  const { createShelf, emptyShelves } = await import('../js/shelves.js');
+  const remoteShelf = createShelf(emptyShelves(), 'Remote', { now: new Date('2026-12-03T01:00:00Z'), id: 's-00000001' }).state;
+  const src = {
+    remote: remoteShelf,
+    writes: [],
+    async readShelves() {
+      return this.remote;
+    },
+    async writeShelves(f) {
+      this.writes.push(f);
+    },
+  };
+  let local = emptyShelves();
+  const merged = await syncShelves(src, () => local);
+  assert.deepEqual(Object.keys(merged.shelves), ['s-00000001']);
+  assert.equal(src.writes.length, 0, 'nothing new here');
+  local = createShelf(merged, 'Mine', { now: new Date('2026-12-03T02:00:00Z'), id: 's-00000002' }).state;
+  const again = await syncShelves(src, () => local);
+  assert.equal(src.writes.length, 1);
+  assert.deepEqual(Object.keys(again.shelves).sort(), ['s-00000001', 's-00000002']);
+  assert.deepEqual(await syncShelves({}, () => local), local, 'a source without shelves');
+});
+
+test('hasAllParts / endOfParts: finished, more already here, or wait for the PC', () => {
+  const m = (n, total, over) => parseManifest(growing(n, total, over));
+  assert.ok(hasAllParts(m(2, 0)), 'complete');
+  assert.ok(hasAllParts(m(4, 4)), 'the last partial manifest lists every part');
+  assert.ok(!hasAllParts(m(2, 4)));
+  assert.equal(endOfParts(m(2, 4), m(2, 4)), 'wait');
+  assert.equal(endOfParts(m(2, 4), undefined), 'wait');
+  assert.equal(endOfParts(m(2, 4), m(3, 4)), 'more');
+  assert.equal(endOfParts(m(4, 4), m(4, 4)), 'finished', 'no toast past the last chapter');
+  assert.equal(endOfParts(m(2, 4), m(2, 0)), 'finished', 'the stored manifest is now complete');
+  assert.equal(endOfParts(m(2, 4), m(3, 4, { converted: 'x' })), 'wait', 'a reconversion is not more of the same');
+  assert.equal(endOfParts(m(2, 0), m(2, 0)), 'finished');
+});
+
+test('workerAhead: the PC is past a part this device lacks', () => {
+  const st = (part, state = 'converting') => ({ state, current: { item: 'b', part } });
+  assert.equal(workerAhead(st(12), 11), false, 'converting part 12, 11 done');
+  assert.equal(workerAhead(st(12), 10), true);
+  assert.equal(workerAhead(st(2), 0), true, 'part 1 is in Drive but not here');
+  assert.equal(workerAhead(st(1), 0), false);
+  assert.equal(workerAhead(st(12, 'idle'), 0), false);
+  assert.equal(workerAhead({ state: 'converting', current: { item: null, part: 5 } }, 0), false);
+  assert.equal(workerAhead(null, 0), false);
+});
+
+test('waitPollMs: 30 s while a fresh status says converting, 5 min otherwise', () => {
+  const now = new Date('2026-12-02T12:00:00Z');
+  const at = (ms) => new Date(now.getTime() - ms).toISOString();
+  assert.equal(waitPollMs({ state: 'converting', updated: at(10_000) }, now), WAIT_POLL_MS);
+  assert.equal(WAIT_POLL_MS, 30_000);
+  assert.equal(WAIT_IDLE_POLL_MS, 300_000);
+  assert.equal(waitPollMs({ state: 'idle', updated: at(10_000) }, now), WAIT_IDLE_POLL_MS);
+  assert.equal(waitPollMs({ state: 'error', updated: at(10_000) }, now), WAIT_IDLE_POLL_MS);
+  assert.equal(waitPollMs({ state: 'converting', updated: at(4 * 60_000) }, now), WAIT_IDLE_POLL_MS, 'stale: the PC is off');
+  assert.equal(waitPollMs({ state: 'converting', updated: 'nonsense' }, now), WAIT_IDLE_POLL_MS);
+  assert.equal(waitPollMs({ state: 'converting' }, now), WAIT_IDLE_POLL_MS);
+  assert.equal(waitPollMs(null, now), WAIT_IDLE_POLL_MS);
+});
+
+test('workerAheadKey: one key per status time, item and part', () => {
+  const s = (updated, item, part) => ({ updated, current: { item, part } });
+  const base = workerAheadKey(s('t1', 'a', 3));
+  assert.equal(workerAheadKey(s('t1', 'a', 3)), base);
+  assert.notEqual(workerAheadKey(s('t2', 'a', 3)), base);
+  assert.notEqual(workerAheadKey(s('t1', 'b', 3)), base);
+  assert.notEqual(workerAheadKey(s('t1', 'a', 4)), base);
+  assert.equal(typeof workerAheadKey(null), 'string');
 });

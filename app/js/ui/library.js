@@ -1,12 +1,15 @@
-// Library view (SPEC §5, ARCHITECTURE §4.6, docs/design.md "Screens"): the Continue card, then
-// two shelves, Books (a cover grid) and Articles (rows with thumbnails), then "Waiting for PC".
-// One card per item whatever its number of parts. The helpers at the top are pure (tested with
+// Library view (SPEC §5, ARCHITECTURE §2.5, §2.6, §4.6, docs/design.md "Screens").
+// Home: the Continue card, the PC status line, "Waiting for PC", then the shelves (Books,
+// Articles, custom shelves) as cards. A shelf (#/shelf/<id>) is a grid of 2:3 tiles. One tile
+// per item whatever its number of parts. The helpers at the top are pure (tested with
 // node --test); the DOM is only touched inside createLibrary.
 
 import { fractionDone } from '../progress.js';
 import { parseInboxTags } from '../source.js';
 import { itemTone } from '../tone.js';
 import { renderCover, disposeCover } from './cover.js';
+import { allShelves, findShelf, shelfItems, emptyShelves } from '../shelves.js';
+import { openShelfPicker, openShelfNameSheet, openShelfMenu } from './shelves.js';
 
 /** @typedef {import('../store.js').StoredItem} StoredItem */
 /** @typedef {import('../formats.js').ProgressFile} ProgressFile */
@@ -14,8 +17,10 @@ import { renderCover, disposeCover } from './cover.js';
  * @typedef {{id:string, title:string, author:string|null, type:'book'|'article', language:string,
  *   duration:string, fraction:number, state:'progress'|'new'|'finished', status:string,
  *   download:'complete'|'downloading'|'partial'|'waiting'|'removed', downloadLabel:string,
- *   tone:string, cover:string|null, version:string}} Card
- *   `cover` is manifest.cover (null: Endpaper), `version` the stored manifestUpdated.
+ *   tone:string, cover:string|null, version:string, added:number,
+ *   converting:{done:number, total:number}|null}} Card
+ *   `cover` is manifest.cover (null: Endpaper), `version` the stored manifestUpdated, `added`
+ *   the time it came to this device (ms), `converting` set while the PC is still converting it.
  */
 
 // ---------------------------------------------------------------- pure helpers
@@ -107,7 +112,10 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
       const m = it.manifest;
       const entry = progress?.items?.[it.id];
       const state = itemState(entry, m);
-      const fraction = fractionDone(entry, m);
+      const converting = convertingInfo(m);
+      // While converting, the listed parts are only part of the book: scale by parts.
+      const fraction = fractionDone(entry, m) * (converting ? converting.done / converting.total : 1);
+      const downloading = !it.complete && Boolean(isDownloading(it.id));
       const sortTime =
         state === 'progress' ? time(entry.updated) : state === 'finished' ? time(entry.finishedAt) : time(it.addedAt);
       return {
@@ -120,14 +128,15 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
         fraction: state === 'finished' ? 1 : fraction,
         state,
         status: progressLabel(fraction, state === 'finished'),
-        ...downloadState(it, {
-          playable: playable.has(it.id),
-          finished: state === 'finished',
-          downloading: !it.complete && Boolean(isDownloading(it.id)),
-        }),
+        // A converting item is never "complete"; its tile says "Converting" instead.
+        ...(converting && !downloading
+          ? { download: 'converting', downloadLabel: '' }
+          : downloadState(it, { playable: playable.has(it.id), finished: state === 'finished', downloading })),
         tone: itemTone(m),
         cover: m.cover ?? null,
         version: it.manifestUpdated ?? '',
+        added: time(it.addedAt),
+        converting,
         sortTime,
       };
     })
@@ -137,6 +146,185 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
     books: cards.filter((c) => c.type === 'book'),
     articles: cards.filter((c) => c.type !== 'book'),
   };
+}
+
+/**
+ * `{done, total}` parts for an item the PC is still converting (§2.1), else null.
+ * @param {import('../formats.js').Manifest} m
+ */
+export function convertingInfo(m) {
+  if (m?.status !== 'converting') return null;
+  const done = m.parts?.length ?? 0;
+  return { done, total: Math.max(done, m.partsTotal ?? done) };
+}
+
+/** "Converting 12/56" (just "Converting" when the total is not known). */
+export function convertingLabel(info) {
+  if (!info) return '';
+  return info.total > info.done ? `Converting ${info.done}/${info.total}` : 'Converting';
+}
+
+export const SORTS = Object.freeze([
+  Object.freeze({ id: 'recent', label: 'Recently added' }),
+  Object.freeze({ id: 'title', label: 'Title' }),
+  Object.freeze({ id: 'author', label: 'Author' }),
+]);
+
+/** The sort after `mode` (the toggle cycles through SORTS). */
+export function nextSort(mode) {
+  const k = SORTS.findIndex((s) => s.id === mode);
+  return SORTS[(k + 1) % SORTS.length].id;
+}
+
+// Leading articles do not decide where a title sorts ("The Clockmaker" under C).
+const sortKey = (t) => String(t ?? '').replace(/^(?:(?:the|an?|les?|la)\s+|l['’]\s*)/i, '').trim();
+const byTitle = (a, b) => sortKey(a.title).localeCompare(sortKey(b.title), undefined, { sensitivity: 'base' });
+
+/**
+ * Cards for a shelf grid: 'recent' = newest added first; 'title'; 'author' (by surname-ish:
+ * the whole author string; none last), then title.
+ * @param {Card[]} cards
+ * @param {'recent'|'title'|'author'} mode
+ * @returns {Card[]}
+ */
+export function sortCards(cards, mode = 'recent') {
+  const list = [...(cards ?? [])];
+  if (mode === 'title') return list.sort((a, b) => byTitle(a, b) || a.id.localeCompare(b.id));
+  if (mode === 'author') {
+    return list.sort((a, b) => {
+      if (!a.author !== !b.author) return a.author ? -1 : 1;
+      const c = a.author && b.author ? a.author.localeCompare(b.author, undefined, { sensitivity: 'base' }) : 0;
+      return c || byTitle(a, b) || a.id.localeCompare(b.id);
+    });
+  }
+  return list.sort((a, b) => b.added - a.added || byTitle(a, b) || a.id.localeCompare(b.id));
+}
+
+/** "1 item", "12 items". */
+export function countLabel(n) {
+  return n === 1 ? '1 item' : `${n} items`;
+}
+
+/**
+ * The shelf cards on home: Books and Articles (only when they have items), then every custom
+ * shelf (also empty ones, so a new shelf shows), each with its count and the cards of its three
+ * most recently added items (the fanned covers).
+ * @param {StoredItem[]} items
+ * @param {Card[]} cards  buildShelves' cards for the same items
+ * @param {import('../shelves.js').ShelvesFile} state
+ * @returns {{id:string, name:string, builtin:boolean, count:number, covers:Card[]}[]}
+ */
+export function shelfSummaries(items, cards, state) {
+  const byId = new Map(cards.map((c) => [c.id, c]));
+  const out = [];
+  for (const shelf of allShelves(state)) {
+    const members = (shelfItems(shelf.id, items, state) ?? []).map((it) => byId.get(it.id)).filter(Boolean);
+    if (shelf.builtin && members.length === 0) continue;
+    out.push({
+      id: shelf.id,
+      name: shelf.name,
+      builtin: shelf.builtin,
+      count: members.length,
+      covers: sortCards(members, 'recent').slice(0, 3),
+    });
+  }
+  return out;
+}
+
+/** 9800 s -> "about 2 h 40 min left": to 10 minutes above an hour, to the minute below. */
+export function etaLabel(seconds) {
+  if (!(seconds > 0)) return '';
+  const min = seconds / 60;
+  const rounded = min >= 60 ? Math.round(min / 10) * 10 : Math.max(1, Math.round(min));
+  return `about ${formatDuration(rounded * 60)} left`;
+}
+
+export const STALE_MS = 3 * 60 * 1000;
+
+/**
+ * The PC status line on home (§2.6), or null when there is nothing to say (idle, no file).
+ * "Converting Dark Age · chapter 12 of 56 · about 2 h 40 min left" (+ "2 more waiting"), or
+ * "PC not responding" when a converting status is older than 3 minutes.
+ * @param {import('../formats.js').WorkerStatus|null} status
+ * @param {Date} [now]
+ * @returns {{kind:'converting'|'stale'|'error', text:string, queue:string}|null}
+ */
+export function workerStatusLine(status, now = new Date()) {
+  if (!status || status.state === 'idle') return null;
+  const waiting = status.queue?.length ?? 0;
+  const queue = waiting ? `${waiting} more waiting` : '';
+  if (status.state === 'error') {
+    return { kind: 'error', text: status.message?.trim() || 'The PC ran into a problem.', queue };
+  }
+  const t = Date.parse(status.updated ?? '');
+  if (Number.isNaN(t) || now.getTime() - t > STALE_MS) {
+    return { kind: 'stale', text: 'PC not responding', queue };
+  }
+  const c = status.current;
+  if (!c) return { kind: 'converting', text: 'Converting', queue };
+  const name = c.title ?? (c.inbox ? stripTags(c.inbox) : '');
+  const bits = [name ? `Converting ${name}` : 'Converting'];
+  if (c.part && c.partsTotal > 1) bits.push(`chapter ${c.part} of ${c.partsTotal}`);
+  else if (c.progress !== null && c.progress !== undefined) bits.push(`${Math.floor(c.progress * 100)}%`);
+  const eta = etaLabel(c.etaSeconds);
+  if (eta) bits.push(eta);
+  return { kind: 'converting', text: bits.join(' · '), queue };
+}
+
+/**
+ * Remember which Library item an Inbox entry became (worker status `current`), so the entry
+ * stays hidden after the PC moves on to the next job while its original is still in Inbox.
+ * @param {Object<string,string>} known  Inbox display name -> item id
+ * @param {import('../formats.js').WorkerStatus|null} status
+ * @returns {Object<string,string>} `known` itself when nothing is new
+ */
+export function rememberInboxItem(known, status) {
+  const c = status?.current;
+  if (!c?.inbox || !c?.item) return known ?? {};
+  const name = stripTags(c.inbox);
+  if (known?.[name] === c.item) return known;
+  return { ...(known ?? {}), [name]: c.item };
+}
+
+/** Drop remembered names that are no longer in Inbox (the original was deleted when done). */
+export function pruneInboxItems(known, entries) {
+  const names = new Set((entries ?? []).map((e) => stripTags(e?.name)));
+  const out = {};
+  for (const [name, item] of Object.entries(known ?? {})) if (names.has(name)) out[name] = item;
+  return Object.keys(out).length === Object.keys(known ?? {}).length ? known ?? {} : out;
+}
+
+/**
+ * "Waiting for PC" rows: Inbox entries, newest first, minus those the PC has already turned
+ * into a Library item on this device (worker status `current.item`, or a mapping remembered
+ * from an earlier status: its tile shows it, §2.1). The entry being converted carries its
+ * progress.
+ * @param {{name:string, created:string}[]} entries  display names (tags stripped or not)
+ * @param {import('../formats.js').WorkerStatus|null} status
+ * @param {Set<string>} itemIds  ids in the Library on this device
+ * @param {Date} [now]
+ * @param {Object<string,string>} [known]  remembered Inbox name -> item id (rememberInboxItem)
+ * @returns {{name:string, when:string, current:boolean, detail:string}[]}
+ */
+export function waitingRows(entries, status, itemIds = new Set(), now = new Date(), known = {}) {
+  const c = status?.state === 'converting' ? status.current : null;
+  const currentName = c?.inbox ? stripTags(c.inbox) : null;
+  const mapped = Boolean(c?.item && itemIds.has(c.item));
+  const out = [];
+  for (const row of inboxRows(entries, now)) {
+    const current = currentName !== null && row.name === currentName;
+    if (current && mapped) continue;
+    if (known?.[row.name] && itemIds.has(known[row.name])) continue;
+    let detail = '';
+    if (current) {
+      const bits = ['Converting'];
+      if (c.part && c.partsTotal > 1) bits.push(`chapter ${c.part} of ${c.partsTotal}`);
+      if (c.progress !== null && c.progress !== undefined) bits.push(`${Math.floor(c.progress * 100)}%`);
+      detail = bits.join(' · ');
+    }
+    out.push({ ...row, current, detail });
+  }
+  return out;
 }
 
 /**
@@ -216,30 +404,58 @@ export function inboxRows(entries, now = new Date()) {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 /** Widths covers are drawn at (CSS px); they decide what text an Endpaper carries. */
-const COVER_WIDTH = { continue: 88, book: 104, article: 88 };
+const COVER_WIDTH = { continue: 88, tile: 104, fan: 46 };
+const LONG_PRESS_MS = 550;
+const MOVE_CANCEL_PX = 10;
 
 /**
  * @param {HTMLElement} root
  * @param {{store: import('../store.js').Store, progress: import('../progress.js').LocalProgress,
  *   onOpen: (id:string, opts?:{play?:boolean}) => void,
  *   getInbox?: () => Promise<{name:string, created:string}[]>,
- *   isDownloading?: (id:string) => boolean}} deps
+ *   isDownloading?: (id:string) => boolean,
+ *   shelves?: {read: () => import('../shelves.js').ShelvesFile,
+ *     update: (fn:(s:import('../shelves.js').ShelvesFile, now:Date) => import('../shelves.js').ShelvesFile) => void},
+ *   getWorkerStatus?: () => (import('../formats.js').WorkerStatus|null),
+ *   getInboxItems?: () => Object<string,string>,
+ *   onOpenShelf?: (id:string) => void, onHome?: () => void, host?: HTMLElement}} deps
  *   `onOpen(id, {play: true})` comes from the Continue card's play button (open and start).
  *   `isDownloading(id)` (optional, default always false) says whether a download of that item
- *   is running right now; only then does its card read "Downloading…". Call refresh() when
- *   it changes.
- * @returns {{refresh: () => Promise<void>, destroy: () => void}}
+ *   is running right now; only then does its tile read "Downloading…". Call refresh() when
+ *   it changes. `shelves` reads and changes the shelves (main.js keeps, stores and syncs
+ *   them); `host` is #sheet-host for the shelf sheets; `onOpenShelf`/`onHome` navigate
+ *   (main.js sets the hash and calls show()).
+ * @returns {{refresh: () => Promise<void>, show: (view:{shelf?:string|null}) => Promise<void>,
+ *   destroy: () => void}}
  */
 export function createLibrary(
   root,
-  { store, progress, onOpen, getInbox = async () => [], isDownloading = () => false },
+  {
+    store,
+    progress,
+    onOpen,
+    getInbox = async () => [],
+    isDownloading = () => false,
+    shelves = null,
+    getWorkerStatus = () => null,
+    getInboxItems = () => ({}),
+    onOpenShelf = () => {},
+    onHome = () => {},
+    host = null,
+  },
 ) {
   const doc = root.ownerDocument;
+  const win = doc.defaultView ?? globalThis;
   const el = (tag, cls, text) => {
     const n = doc.createElement(tag);
     if (cls) n.className = cls;
     if (text != null) n.textContent = text;
     return n;
+  };
+  const button = (cls, text) => {
+    const b = el('button', cls, text);
+    b.type = 'button';
+    return b;
   };
   const icon = (paths, cls) => {
     const svg = doc.createElementNS(SVG_NS, 'svg');
@@ -254,11 +470,22 @@ export function createLibrary(
     }
     return svg;
   };
+  const readShelves = () => {
+    try {
+      return shelves?.read() ?? emptyShelves();
+    } catch {
+      return emptyShelves();
+    }
+  };
 
   const container = el('div', 'lib');
   root.append(container);
   let destroyed = false;
   let generation = 0;
+  let view = { shelf: null };
+  let sort = 'recent';
+  let lastItems = [];
+  let lastCards = [];
 
   // Cover images by item id, read from the store once per (manifest version, cover name).
   /** @type {Map<string, {key:string, blob:Blob}>} */
@@ -269,16 +496,86 @@ export function createLibrary(
   const coverEls = new Map();
   let usedCovers = new Set();
 
+  // ---- shelf sheets
+  const titleOf = (id) => lastCards.find((c) => c.id === id)?.title ?? '';
+  function pickShelves(id) {
+    if (!host || !shelves) return;
+    openShelfPicker(host, { itemId: id, itemTitle: titleOf(id), shelves });
+  }
+  function newShelf() {
+    if (!host || !shelves) return;
+    openShelfNameSheet(host, { shelves, mode: 'new' });
+  }
+  function shelfMenu(id) {
+    if (!host || !shelves) return;
+    openShelfMenu(host, { shelves, shelfId: id, onDeleted: () => onHome() });
+  }
+
+  // ---- taps
+  let suppressClick = false;
   const onClick = (ev) => {
-    const play = ev.target.closest?.('button.lib-play');
-    if (play && container.contains(play)) {
-      onOpen(play.dataset.id, { play: true });
-      return;
+    // A keyboard or VoiceOver activation (detail 0) is never the end of a long press.
+    if (suppressClick && ev.detail !== 0) {
+      suppressClick = false;
+      return; // the click that ends a long press
     }
-    const card = ev.target.closest?.('button.lib-card');
-    if (card && container.contains(card)) onOpen(card.dataset.id);
+    const t = ev.target;
+    const hit = (sel) => {
+      const n = t.closest?.(sel);
+      return n && container.contains(n) ? n : null;
+    };
+    let n;
+    if ((n = hit('button.lib-play'))) return onOpen(n.dataset.id, { play: true });
+    if ((n = hit('button.lib-more'))) return pickShelves(n.dataset.id);
+    if ((n = hit('button.lib-card'))) return onOpen(n.dataset.id);
+    if ((n = hit('button.lib-shelf-card'))) return onOpenShelf(n.dataset.shelf);
+    if (hit('button.lib-new-shelf')) return newShelf();
+    if (hit('button.lib-back')) return onHome();
+    if ((n = hit('button.lib-shelf-menu'))) return shelfMenu(n.dataset.shelf);
+    if (hit('button.lib-sort')) {
+      sort = nextSort(sort);
+      render();
+    }
   };
   container.addEventListener('click', onClick);
+
+  // Long press on a tile (touch) or a right click opens its shelves.
+  let press = null;
+  const cancelPress = () => {
+    if (press) win.clearTimeout?.(press.timer);
+    press = null;
+  };
+  const onPointerDown = (ev) => {
+    suppressClick = false; // a new press: whatever the last long press left behind is over
+    const tile = ev.target.closest?.('button.lib-tile');
+    cancelPress();
+    if (!tile || !container.contains(tile) || ev.button > 0) return;
+    const id = tile.dataset.id;
+    press = {
+      x: ev.clientX,
+      y: ev.clientY,
+      timer: win.setTimeout?.(() => {
+        press = null;
+        suppressClick = true; // the click that ends this press; cleared by the next press
+        pickShelves(id);
+      }, LONG_PRESS_MS),
+    };
+  };
+  const onPointerMove = (ev) => {
+    if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > MOVE_CANCEL_PX) cancelPress();
+  };
+  const onContextMenu = (ev) => {
+    const tile = ev.target.closest?.('button.lib-tile');
+    if (!tile || !container.contains(tile)) return;
+    ev.preventDefault?.();
+    if (press) return; // the long-press timer opens it
+    pickShelves(tile.dataset.id);
+  };
+  container.addEventListener('pointerdown', onPointerDown);
+  container.addEventListener('pointermove', onPointerMove);
+  container.addEventListener('pointerup', cancelPress);
+  container.addEventListener('pointercancel', cancelPress);
+  container.addEventListener('contextmenu', onContextMenu);
 
   const blobKey = (c) => `${c.version}\u0000${c.cover}`;
 
@@ -335,8 +632,8 @@ export function createLibrary(
     return badge;
   };
 
-  const bar = (fraction) => {
-    const b = el('span', 'lib-bar');
+  const bar = (fraction, cls = 'lib-bar') => {
+    const b = el('span', cls);
     b.setAttribute('aria-hidden', 'true');
     const fill = el('span', 'lib-bar-fill');
     fill.style.width = `${Math.round(fraction * 1000) / 10}%`;
@@ -346,6 +643,14 @@ export function createLibrary(
 
   const CHECK = [['path', { d: 'M5 12.5l4.2 4.2L19 7' }]];
   const PLAY = [['path', { d: 'M8 5.6v12.8a1 1 0 0 0 1.5.86l10.3-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z' }]];
+  const MORE = [
+    ['circle', { cx: '5.5', cy: '12', r: '1.6' }],
+    ['circle', { cx: '12', cy: '12', r: '1.6' }],
+    ['circle', { cx: '18.5', cy: '12', r: '1.6' }],
+  ];
+  const BACK = [['path', { d: 'M15 5l-7 7 7 7' }]];
+  const CHEVRON = [['path', { d: 'M9 5l7 7-7 7' }]];
+  const PLUS = [['path', { d: 'M12 5v14M5 12h14' }]];
 
   function renderContinue(c) {
     const section = el('section', 'lib-continue');
@@ -356,8 +661,7 @@ export function createLibrary(
     const card = el('div', 'lib-continue-card tone-scope');
     card.style.setProperty('--tone', c.tone);
 
-    const open = el('button', `lib-card lib-continue-open is-${c.type}`);
-    open.type = 'button';
+    const open = button(`lib-card lib-continue-open is-${c.type}`);
     open.dataset.id = c.id;
     const art = el('span', 'lib-continue-cover');
     art.append(cover('continue', c, c.type, COVER_WIDTH.continue));
@@ -371,8 +675,7 @@ export function createLibrary(
     body.append(prog, meta);
     open.append(art, body);
 
-    const play = el('button', 'lib-play');
-    play.type = 'button';
+    const play = button('lib-play');
     play.dataset.id = c.id;
     play.setAttribute('aria-label', `Play ${c.title}`);
     play.append(icon(PLAY, 'lib-play-icon'));
@@ -382,76 +685,191 @@ export function createLibrary(
     return section;
   }
 
-  function renderBook(c) {
-    const b = el('button', `lib-card lib-book is-${c.state}`);
-    b.type = 'button';
+  function renderStatus(line) {
+    const p = el('p', `lib-pc lib-pc-${line.kind}`);
+    p.setAttribute('role', 'status');
+    p.append(el('span', 'lib-pc-dot'), el('span', 'lib-pc-text', line.text));
+    if (line.queue) p.append(el('span', 'lib-pc-queue', line.queue));
+    return p;
+  }
+
+  /** One 2:3 tile: book cover, magazine cover (article with an image) or Endpaper. */
+  function renderTile(c) {
+    const wrap = el('div', `lib-tile-wrap is-${c.state}`);
+    const b = button(`lib-card lib-tile lib-${c.type === 'book' ? 'book' : 'article'} is-${c.state}`);
     b.dataset.id = c.id;
     const art = el('span', 'lib-cover-wrap');
-    art.append(cover('shelf', c, 'book', COVER_WIDTH.book));
-    if (c.language === 'fr') art.append(frBadge());
+    art.append(cover('tile', c, c.type === 'book' ? 'book' : 'magazine', COVER_WIDTH.tile));
+    // Badges in one row at the top, so they never cover an Endpaper's title at the bottom.
+    const badges = el('span', 'lib-cover-badges');
+    if (c.language === 'fr') badges.append(frBadge());
+    if (c.converting) badges.append(el('span', 'lib-converting-text', convertingLabel(c.converting)));
+    if (badges.children.length) art.append(badges);
     if (c.state === 'finished') art.append(icon(CHECK, 'lib-check'));
+    if (c.converting) art.append(bar(c.converting.done / c.converting.total, 'lib-converting-bar'));
     b.append(art, el('span', 'lib-title', c.title));
-    // Read out, not shown: the grid keeps to cover, title and a progress line.
-    b.append(el('span', 'visually-hidden', [c.author, c.duration].filter(Boolean).join(', ')));
+    if (c.author) b.append(el('span', 'lib-author', c.author));
+    // Read out, not shown: the grid keeps to cover, title, author and a progress line.
+    b.append(el('span', 'visually-hidden', [c.type === 'book' ? 'Book' : 'Article', c.duration].join(', ')));
     if (c.state === 'progress') b.append(bar(c.fraction));
     const meta = el('span', 'lib-meta');
     if (c.state === 'new') meta.append(el('span', 'lib-status lib-new', 'New'));
     else meta.append(el('span', 'lib-status visually-hidden', c.status));
     if (c.downloadLabel) meta.append(el('span', `lib-dl lib-dl-${c.download}`, c.downloadLabel));
     b.append(meta);
-    return b;
+    wrap.append(b);
+    if (shelves && host) {
+      const more = button('lib-more');
+      more.dataset.id = c.id;
+      more.setAttribute('aria-label', `Shelves for ${c.title}`);
+      more.setAttribute('aria-haspopup', 'dialog');
+      more.append(icon(MORE, 'lib-more-icon'));
+      wrap.append(more);
+    }
+    return wrap;
   }
 
-  function renderArticle(c) {
-    const b = el('button', `lib-card lib-article is-${c.state}`);
-    b.type = 'button';
-    b.dataset.id = c.id;
-    const body = el('span', 'lib-body');
-    body.append(el('span', 'lib-title', c.title));
-    const meta = el('span', 'lib-meta');
-    if (c.language === 'fr') meta.append(frBadge());
-    const bits = [c.author, c.duration, c.state === 'new' ? 'New' : c.status].filter(Boolean);
-    meta.append(el('span', 'lib-meta-text', bits.join(' · ')));
-    if (c.downloadLabel) meta.append(el('span', `lib-dl lib-dl-${c.download}`, c.downloadLabel));
-    body.append(meta);
-    if (c.state === 'progress') body.append(bar(c.fraction));
-    const art = el('span', 'lib-thumb');
-    art.append(cover('shelf', c, 'article', COVER_WIDTH.article));
-    if (c.state === 'finished') art.append(icon(CHECK, 'lib-check'));
-    b.append(body, art);
-    return b;
-  }
-
-  function renderShelf(title, cards, kind) {
-    const section = el('section', `lib-shelf lib-shelf-${kind}`);
-    const id = `lib-h-${title.toLowerCase()}`;
-    const h = el('h2', 'lib-heading', title);
-    h.id = id;
-    section.setAttribute('aria-labelledby', id);
-    const list = el('ul', kind === 'book' ? 'lib-grid' : 'lib-rows');
+  function renderGrid(cards) {
+    const list = el('ul', 'lib-grid');
     for (const c of cards) {
       const li = el('li', 'lib-li');
-      li.append(kind === 'book' ? renderBook(c) : renderArticle(c));
+      li.append(renderTile(c));
       list.append(li);
     }
-    section.append(h, list);
-    return section;
+    return list;
   }
 
-  function renderInbox(rows) {
+  function renderWaiting(rows) {
     const section = el('section', 'lib-inbox');
     const h = el('h2', 'lib-heading', 'Waiting for PC');
     h.id = 'lib-h-inbox';
     section.setAttribute('aria-labelledby', h.id);
     const list = el('ul', 'lib-inbox-list');
     for (const r of rows) {
-      const li = el('li', 'lib-inbox-row');
-      const when = el('span', 'lib-inbox-when', r.when ? `Waiting for PC · ${r.when}` : 'Waiting for PC');
-      li.append(el('span', 'lib-inbox-name', r.name), when);
+      const li = el('li', `lib-inbox-row${r.current ? ' is-current' : ''}`);
+      const when = r.detail || (r.when ? `Waiting for PC · ${r.when}` : 'Waiting for PC');
+      li.append(el('span', 'lib-inbox-name', r.name), el('span', 'lib-inbox-when', when));
       list.append(li);
     }
     section.append(h, list);
     return section;
+  }
+
+  function renderShelfCard(s) {
+    const b = button('lib-shelf-card');
+    b.dataset.shelf = s.id;
+    const fan = el('span', `lib-fan lib-fan-${s.covers.length}`);
+    fan.setAttribute('aria-hidden', 'true');
+    s.covers.forEach((c, k) => {
+      const slot = el('span', `lib-fan-item lib-fan-item-${k}`);
+      slot.append(cover(`fan-${s.id}`, c, 'book', COVER_WIDTH.fan));
+      fan.append(slot);
+    });
+    if (!s.covers.length) fan.append(el('span', 'lib-fan-empty'));
+    const body = el('span', 'lib-shelf-body');
+    body.append(el('span', 'lib-shelf-name', s.name), el('span', 'lib-shelf-count', countLabel(s.count)));
+    b.append(fan, body, icon(CHEVRON, 'lib-shelf-chevron'));
+    return b;
+  }
+
+  function renderShelves(summaries) {
+    const section = el('section', 'lib-shelves');
+    const h = el('h2', 'lib-heading', 'Shelves');
+    h.id = 'lib-h-shelves';
+    section.setAttribute('aria-labelledby', h.id);
+    const list = el('ul', 'lib-shelf-list');
+    for (const s of summaries) {
+      const li = el('li', 'lib-li');
+      li.append(renderShelfCard(s));
+      list.append(li);
+    }
+    section.append(h, list);
+    if (shelves && host) {
+      const add = button('btn lib-new-shelf');
+      add.append(icon(PLUS, 'lib-new-icon'), el('span', null, 'New shelf'));
+      section.append(add);
+    }
+    return section;
+  }
+
+  function renderEmpty(title, text) {
+    const empty = el('div', 'lib-empty');
+    empty.append(el('p', 'lib-empty-title', title), el('p', 'lib-empty-text', text));
+    return empty;
+  }
+
+  function renderHome({ items, cards, inbox, status, state }) {
+    const file = progress.read();
+    const current = continueCard(items, file);
+    const line = workerStatusLine(status);
+    let known = {};
+    try {
+      known = getInboxItems() ?? {};
+    } catch {
+      known = {};
+    }
+    const rows = waitingRows(inbox, status, new Set(items.map((it) => it.id)), new Date(), known);
+    const parts = [];
+    if (current) parts.push(renderContinue(current));
+    if (line) parts.push(renderStatus(line));
+    if (rows.length) parts.push(renderWaiting(rows));
+    if (!cards.length) parts.push(renderEmpty('No items yet.', 'Converted items appear here automatically.'));
+    const summaries = shelfSummaries(items, cards, state);
+    if (summaries.length || shelves) parts.push(renderShelves(summaries));
+    return parts;
+  }
+
+  function renderShelfView({ items, cards, state }) {
+    const shelf = findShelf(state, view.shelf);
+    const head = el('div', 'lib-shelf-head');
+    const back = button('icon-btn lib-back');
+    back.setAttribute('aria-label', 'Back to shelves');
+    back.append(icon(BACK));
+    head.append(back);
+    if (!shelf) {
+      head.append(el('h2', 'lib-shelf-title', 'Shelf not found'));
+      return [head, renderEmpty('This shelf was deleted.', 'Go back to see your shelves.')];
+    }
+    const members = new Set((shelfItems(shelf.id, items, state) ?? []).map((it) => it.id));
+    const shown = sortCards(
+      cards.filter((c) => members.has(c.id)),
+      sort,
+    );
+    const title = el('div', 'lib-shelf-heading');
+    const h = el('h2', 'lib-shelf-title', shelf.name);
+    h.id = 'lib-h-shelf';
+    title.append(h, el('span', 'lib-shelf-count', countLabel(shown.length)));
+    head.append(title);
+    const sortBtn = button('chip lib-sort', SORTS.find((s) => s.id === sort)?.label ?? 'Recently added');
+    sortBtn.setAttribute('aria-label', `Sorted by ${sortBtn.textContent}. Change sort`);
+    head.append(sortBtn);
+    if (!shelf.builtin && shelves && host) {
+      const menu = button('icon-btn lib-shelf-menu');
+      menu.dataset.shelf = shelf.id;
+      menu.setAttribute('aria-label', `Edit shelf ${shelf.name}`);
+      menu.setAttribute('aria-haspopup', 'dialog');
+      menu.append(icon(MORE));
+      head.append(menu);
+    }
+    const section = el('section', 'lib-shelf-view');
+    section.setAttribute('aria-labelledby', h.id);
+    if (shown.length) section.append(renderGrid(shown));
+    else if (shelf.builtin) section.append(renderEmpty('Nothing here yet.', 'Converted items appear here automatically.'));
+    else section.append(renderEmpty('Nothing on this shelf yet.', 'Add items with the ⋯ button on a tile, or from the player.'));
+    return [head, section];
+  }
+
+  let lastData = null;
+
+  function render() {
+    if (!lastData || destroyed) return;
+    usedCovers = new Set();
+    const state = readShelves();
+    const data = { ...lastData, state };
+    const parts = view.shelf ? renderShelfView(data) : renderHome(data);
+    container.classList.toggle('is-shelf', Boolean(view.shelf));
+    container.replaceChildren(...parts);
+    dropUnusedCovers();
   }
 
   async function refresh() {
@@ -482,36 +900,43 @@ export function createLibrary(
     // A newer refresh started meanwhile (sync finished again): let it win.
     if (destroyed || mine !== generation) return;
 
-    const file = progress.read();
-    const { books, articles } = buildShelves(items, file, playable, isDownloading);
-    const current = continueCard(items, file);
-    const rows = inboxRows(inbox);
-    usedCovers = new Set();
-    const parts = [];
-    if (current) parts.push(renderContinue(current));
-    if (books.length) parts.push(renderShelf('Books', books, 'book'));
-    if (articles.length) parts.push(renderShelf('Articles', articles, 'article'));
-    if (rows.length) parts.push(renderInbox(rows));
-    if (!books.length && !articles.length) {
-      const empty = el('div', 'lib-empty');
-      empty.append(
-        el('p', 'lib-empty-title', 'No items yet.'),
-        el('p', 'lib-empty-text', 'Converted items appear here automatically.'),
-      );
-      parts.splice(rows.length ? parts.length - 1 : parts.length, 0, empty);
+    items = items.filter((it) => it?.manifest);
+    const { books, articles } = buildShelves(items, progress.read(), playable, isDownloading);
+    let status = null;
+    try {
+      status = getWorkerStatus() ?? null;
+    } catch {
+      status = null;
     }
-    container.replaceChildren(...parts);
-    dropUnusedCovers();
+    lastItems = items;
+    lastCards = [...books, ...articles];
+    lastData = { items: lastItems, cards: lastCards, inbox, status };
+    render();
+  }
+
+  /** Switch between home ({shelf: null}) and a shelf grid; re-renders from the last data. */
+  async function show({ shelf = null } = {}) {
+    const changed = view.shelf !== shelf;
+    view = { shelf };
+    if (changed) sort = 'recent';
+    if (lastData) render();
+    return refresh();
   }
 
   function destroy() {
     destroyed = true;
+    cancelPress();
     container.removeEventListener('click', onClick);
+    container.removeEventListener('pointerdown', onPointerDown);
+    container.removeEventListener('pointermove', onPointerMove);
+    container.removeEventListener('pointerup', cancelPress);
+    container.removeEventListener('pointercancel', cancelPress);
+    container.removeEventListener('contextmenu', onContextMenu);
     container.remove();
     usedCovers = new Set();
     dropUnusedCovers();
     coverBlobs.clear();
   }
 
-  return { refresh, destroy };
+  return { refresh, show, destroy };
 }
