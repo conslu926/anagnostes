@@ -22,6 +22,8 @@ class SimpleCfg:
     voice_en: str
     voice_fr: str
     speed: float
+    # Sentence pieces per Kokoro forward pass (1 = one at a time, the pre-batching path).
+    batch: int = 8
 
 
 @dataclass
@@ -123,8 +125,8 @@ def _num(d: dict, key: str, *, positive: bool = True, default: Any = ...) -> flo
     return float(v)
 
 
-def _int(d: dict, key: str) -> int:
-    v = _get(d, key)
+def _int(d: dict, key: str, default: Any = ...) -> int:
+    v = _get(d, key, default)
     if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
         raise ConfigError(f"config key '{key}' must be a positive integer, got {v!r}")
     return v
@@ -195,6 +197,7 @@ def load_config(repo_root: Path | None = None) -> Config:
             voice_en=_str(raw, "engines.simple.voice_en"),
             voice_fr=_str(raw, "engines.simple.voice_fr"),
             speed=_num(raw, "engines.simple.speed"),
+            batch=_int(raw, "engines.simple.batch", 8),
         ),
         expressive=ExpressiveCfg(
             model=_str(raw, "engines.expressive.model"),

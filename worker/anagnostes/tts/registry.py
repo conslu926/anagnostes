@@ -16,7 +16,7 @@ def get_engine(name: EngineName, cfg: Any) -> TTSEngine:
         if name == "simple":
             from anagnostes.tts.kokoro_engine import KokoroEngine
 
-            _engines[name] = KokoroEngine()
+            _engines[name] = KokoroEngine(batch=cfg.simple.batch)
         elif name == "expressive":
             from anagnostes.tts.qwen3_engine import Qwen3Engine
 

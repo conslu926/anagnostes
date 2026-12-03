@@ -6,7 +6,8 @@ Workarounds found on torch 2.11.0+rocm7.14.1 (gfx1201, Windows 11, Dec 2026):
 - The memory-efficient SDPA kernel raises "CUDA error: invalid argument" and flash SDPA has no
   kernel, so only the math SDPA backend is enabled.
 - MIOpen (ROCm's cuDNN) raises miopenStatusUnknownError on LSTM and instance_norm, so it is
-  disabled; PyTorch falls back to its native HIP kernels. Kokoro still runs ~16x real time.
+  disabled; PyTorch falls back to its native HIP kernels. Unpatched Kokoro ran ~8.5x real time;
+  with the depthwise up-sampler fix ~17x, and batched 8 at a time ~38x (tts/kokoro_batch.py).
 Re-test these when torch/ROCm or the AMD driver is upgraded (`python -m anagnostes.gpu`).
 """
 

@@ -240,13 +240,16 @@ class FakeEngine:
 def test_registry_caching_and_unload(monkeypatch, voices_dir):
     monkeypatch.setattr(registry, "_engines", {})
     cfg = SimpleNamespace(
-        expressive=SimpleNamespace(model="Qwen/x", batch=4, char_budget=800), voices_dir=voices_dir
+        expressive=SimpleNamespace(model="Qwen/x", batch=4, char_budget=800),
+        simple=SimpleNamespace(batch=3),
+        voices_dir=voices_dir,
     )
     q = registry.get_engine("expressive", cfg)
     assert registry.get_engine("expressive", cfg) is q
     assert q.batch == 4 and q.char_budget == 800 and q.model_id == "Qwen/x"
     k = registry.get_engine("simple", cfg)
     assert isinstance(k, KokoroEngine) and registry.get_engine("simple", cfg) is k
+    assert k.batch == 3
 
     a, b = FakeEngine(), FakeEngine()
     monkeypatch.setattr(registry, "_engines", {"simple": a, "expressive": b})

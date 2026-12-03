@@ -79,3 +79,16 @@ def test_upload_partial_defaults_on_and_can_be_turned_off(tmp_path):
     (tmp_path / "config.toml").write_text(text, encoding="utf-8")
     (tmp_path / "config.local.toml").unlink()
     assert load_config(tmp_path).upload_partial is True
+
+
+def test_simple_batch_key(tmp_path):
+    assert load_config(_repo(tmp_path)).simple.batch == 8
+    assert load_config(_repo(tmp_path, "[engines.simple]\nbatch = 1\n")).simple.batch == 1
+    for bad in ("0", "-2", "2.5", '"8"', "true"):
+        with pytest.raises(ConfigError, match=r"engines\.simple\.batch"):
+            load_config(_repo(tmp_path, f"[engines.simple]\nbatch = {bad}\n"))
+    # an older config.toml without the key still loads, with batching on
+    text = (tmp_path / "config.toml").read_text(encoding="utf-8").replace("batch = 8 ", "# ", 1)
+    (tmp_path / "config.toml").write_text(text, encoding="utf-8")
+    (tmp_path / "config.local.toml").unlink()
+    assert load_config(tmp_path).simple.batch == 8

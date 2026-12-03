@@ -17,6 +17,7 @@ model = "hexgrad/Kokoro-82M"
 voice_en = "bm_lewis"        # chosen by ear
 voice_fr = "ff_siwis"        # chosen by ear: French always uses Kokoro (Kokoro's only French voice)
 speed = 1.0
+batch = 8                    # sentence pieces per forward pass; 8 = ~39x real time, 1 = unbatched
 
 [engines.expressive]
 model = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
