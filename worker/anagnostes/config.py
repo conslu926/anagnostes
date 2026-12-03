@@ -63,6 +63,8 @@ class Config:
     log_dir: Path
     local_inbox: Path | None
     pronunciations: Path
+    # Upload a book part by part while it converts (ARCHITECTURE.md §2.1 "Converting items").
+    upload_partial: bool = True
 
 
 _ENGINES = ("simple", "expressive")
@@ -135,8 +137,8 @@ def _str(d: dict, key: str, default: Any = ...) -> str:
     return v
 
 
-def _bool(d: dict, key: str) -> bool:
-    v = _get(d, key)
+def _bool(d: dict, key: str, default: Any = ...) -> bool:
+    v = _get(d, key, default)
     if not isinstance(v, bool):
         raise ConfigError(f"config key '{key}' must be true or false, got {v!r}")
     return v
@@ -221,4 +223,5 @@ def load_config(repo_root: Path | None = None) -> Config:
         log_dir=path("paths.logs"),
         local_inbox=inbox,
         pronunciations=path("paths.pronunciations"),
+        upload_partial=_bool(raw, "drive.upload_partial", True),
     )

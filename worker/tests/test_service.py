@@ -18,7 +18,7 @@ from anagnostes.drive.auth import AuthError
 from anagnostes.drive.client import DriveFile
 from anagnostes.drive.inbox import InboxScanner
 from anagnostes.extract import ExtractError
-from anagnostes.pipeline import ConvertResult
+from anagnostes.pipeline import ConvertResult, ItemInfo, PartialItem
 from anagnostes.service import Service
 from anagnostes.status import read_status
 
@@ -40,6 +40,9 @@ class FakeDrive:
         self._ids = itertools.count(1)
         self.errors: dict[str, list[BaseException]] = {}
         self.calls: list[str] = []
+        self.uploads: list[tuple[str, str]] = []  # (folder, name) of every file actually sent
+        self.status_writes: list[dict] = []  # each state/worker-status.json written
+        self.on_upload = None  # callback(folder, name) before a file is sent
 
     # helpers for tests
     def add(self, folder: str, name: str, data: bytes) -> str:
@@ -85,10 +88,22 @@ class FakeDrive:
         self.files.pop(file_id, None)
 
     def _replace(self, folder: str, path: Path) -> None:
-        for fid, f in list(self.files.items()):
-            if f.folder == folder and f.name == path.name:
-                del self.files[fid]
-        self.add(folder, path.name, path.read_bytes())
+        self._put(folder, path.name, path.read_bytes())
+
+    def _put(self, folder: str, name: str, data: bytes) -> None:
+        same = [f for f in self.files.values() if f.folder == folder and f.name == name]
+        if same and same[0].data == data:  # the md5 skip of the real client
+            return
+        if self.on_upload:
+            self.on_upload(folder, name)
+        self.uploads.append((folder, name))
+        for f in same:
+            del self.files[f.id]
+        self.add(folder, name, data)
+
+    def manifest(self, item_id: str) -> dict | None:
+        m = self.in_folder(f"Library/{item_id}").get("manifest.json")
+        return json.loads(m) if m is not None else None
 
     def upload_item(self, item_dir: Path, item_id: str, source_dir: Path | None = None) -> None:
         self._call("upload_item")
@@ -112,6 +127,43 @@ class FakeDrive:
                 del self.files[fid]
         self.add(folder, "error.txt", error_text.encode("utf-8"))
 
+    def upload_partial(self, item_id: str, files: list[Path], manifest: dict | None) -> bool:
+        self._call("upload_partial")
+        folder = f"Library/{item_id}"
+        old = self.manifest(item_id)
+        if old is not None and manifest is None:
+            return False
+        if (
+            old is not None
+            and old.get("status") != "converting"
+            and (manifest is None or old.get("created") != manifest.get("created"))
+        ):
+            return False  # a finished item of another conversion is never touched
+        for p in files:
+            self._replace(folder, Path(p))
+        if manifest is not None:
+            self._put(folder, "manifest.json", json.dumps(manifest).encode())
+        return True
+
+    def retract_partial(self, item_id: str) -> bool:
+        self._call("retract_partial")
+        old = self.manifest(item_id)
+        if old is None or old.get("status") != "converting":
+            return False
+        for fid, f in list(self.files.items()):
+            if f.folder == f"Library/{item_id}" and f.name == "manifest.json":
+                del self.files[fid]
+        return True
+
+    def put_state_file(self, name: str, data: bytes) -> None:
+        self._call("put_state_file")
+        same = [f for f in self.files.values() if f.folder == "state" and f.name == name]
+        if same:
+            same[0].data = data  # updated in place: the id stays
+        else:
+            self.add("state", name, data)
+        self.status_writes.append(json.loads(data))
+
     def item_files(self, item_id: str, subfolder: str | None = None) -> list[DriveFile]:
         self._call("item_files")
         folder = f"Library/{item_id}" + (f"/{subfolder}" if subfolder else "")
@@ -132,7 +184,8 @@ def fake_item_id(source: Path, title: str | None) -> str:
 class FakeConvert:
     """Stands in for pipeline.convert_item: writes a tiny item (bytes for the MP3, generated
     here), one part per call unless `parts` says otherwise, and honours should_yield between
-    parts the way the pipeline does."""
+    parts the way the pipeline does. Like the pipeline it reports the plan (on_plan) and, for
+    books, every unfinished state (on_partial: after each part, and when a run resumes)."""
 
     def __init__(self, cfg) -> None:
         self.cfg = cfg
@@ -143,7 +196,21 @@ class FakeConvert:
     def parts_for(self, source: Path) -> int:
         return 3 if source.suffix == ".epub" else 1
 
-    def __call__(self, source, hints, cfg, out_root, *, should_yield, progress, title_hint):
+    @staticmethod
+    def partial(item_id: str, staging: Path, total: int) -> PartialItem:
+        done = [i for i in range(1, total + 1) if (staging / f"part-{i:03d}.json").exists()]
+        files = [staging / f"part-{i:03d}.{ext}" for i in done for ext in ("mp3", "json")]
+        k = 0
+        while k + 1 in done:
+            k += 1
+        parts = [{"index": i, "audio": f"part-{i:03d}.mp3", "timing": f"part-{i:03d}.json",
+                  "duration": 1.0} for i in range(1, k + 1)]  # fmt: skip
+        manifest = {"id": item_id, "created": "2026-01-01T00:00:00Z", "parts": parts,
+                    "status": "converting", "partsTotal": total}  # fmt: skip
+        return PartialItem(item_id, "c1", files, manifest if k else None, k, total)
+
+    def __call__(self, source, hints, cfg, out_root, *, should_yield, progress, title_hint,
+                 on_plan=None, on_partial=None):  # fmt: skip
         source = Path(source)
         item_id = fake_item_id(source, title_hint)
         out = Path(out_root) / item_id
@@ -161,6 +228,17 @@ class FakeConvert:
         staging = cfg.work_dir / item_id / "staging"
         staging.mkdir(parents=True, exist_ok=True)
         total = self.parts_for(source)
+        if on_plan:
+            on_plan(ItemInfo(item_id, title_hint or source.stem, "book" if total > 1 else
+                             "article", total, [10] * total))  # fmt: skip
+
+        def report():
+            finished = [(staging / f"part-{i:03d}.json").exists() for i in range(1, total + 1)]
+            if on_partial and total > 1 and not all(finished):
+                on_partial(self.partial(item_id, staging, total))
+
+        if any(staging.glob("part-*.json")):
+            report()
         done = 0
         for i in range(1, total + 1):
             if (staging / f"part-{i:03d}.json").exists():
@@ -172,13 +250,15 @@ class FakeConvert:
             (staging / f"part-{i:03d}.json").write_text('{"blocks": []}', encoding="utf-8")
             self.calls[-1]["made"].append(i)
             done += 1
+            report()
             if self.after_part:
                 self.after_part(source.name, i)
         out.mkdir(parents=True, exist_ok=True)
         for p in staging.iterdir():
             shutil.copy2(p, out / p.name)
         shutil.rmtree(staging)
-        manifest = {"id": item_id, "engine": hints.engine or "simple", "voice": hints.voice}
+        manifest = {"id": item_id, "engine": hints.engine or "simple", "voice": hints.voice,
+                    "created": "2026-01-01T00:00:00Z"}  # fmt: skip
         (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         return ConvertResult("done", item_id, out, out / "manifest.json", 1.0, 1.0)
 
@@ -208,7 +288,7 @@ def env(tmp_path):
     conv = FakeConvert(cfg)
     unloads: list[int] = []
 
-    def make(connect=None) -> Service:
+    def make(connect=None, threaded=False) -> Service:
         return Service(
             cfg,
             connect or (lambda: drive),
@@ -225,6 +305,7 @@ def env(tmp_path):
             sleep=lambda s: None,
             page_count=lambda p: 5,
             unload=lambda: unloads.append(1),
+            threaded=threaded,
         )
 
     return dataclasses.make_dataclass(
@@ -758,3 +839,457 @@ def test_changed_local_file_is_converted_again(env):
     svc.poll_once()  # stable again: queued and converted afresh
     assert len(env.conv.calls) == 2
     assert env.drive.in_folder("Inbox") == {} and not f.exists()
+
+
+# ---- listening while converting (ARCHITECTURE §2.1 "Converting items") ---------------------------
+class Crash(BaseException):
+    """The worker process dies (power cut, kill): nothing in the service catches it."""
+
+
+def _lib(env, item_id):
+    return env.drive.in_folder(f"Library/{item_id}")
+
+
+def test_book_is_uploaded_part_by_part_while_converting(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    seen = {}
+
+    def after_part(name, i):
+        item = env.conv.calls[-1]["id"]
+        seen[i] = (set(_lib(env, item)), env.drive.manifest(item),
+                   set(env.drive.in_folder("Inbox")))  # fmt: skip
+
+    env.conv.after_part = after_part
+    env.make().poll_once()
+    item = env.conv.calls[0]["id"]
+    files1, m1, inbox1 = seen[1]
+    assert files1 == {"part-001.mp3", "part-001.json", "manifest.json"}  # before part 2 exists
+    assert m1["status"] == "converting" and m1["partsTotal"] == 3
+    assert [p["index"] for p in m1["parts"]] == [1]
+    assert inbox1 == {"Big Book.epub"}  # the original stays until the book is complete
+    assert [p["index"] for p in seen[2][1]["parts"]] == [1, 2] and seen[2][2] == inbox1
+    assert seen[3][1]["status"] == "converting"  # the last part is sent with the complete item
+    final = env.drive.manifest(item)
+    assert "status" not in final and env.drive.in_folder("Inbox") == {}
+    sent = [n for f, n in env.drive.uploads if f == f"Library/{item}"]
+    # each file once, every manifest after the files it lists
+    assert sent == ["part-001.mp3", "part-001.json", "manifest.json",
+                    "part-002.mp3", "part-002.json", "manifest.json",
+                    "part-003.json", "part-003.mp3", "manifest.json"]  # fmt: skip
+    assert not [d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir()]  # job dir gone
+
+
+def test_restart_mid_book_sends_only_what_is_missing_and_keeps_going(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def crash(name, i):
+        if i == 1:
+            raise Crash
+
+    env.conv.after_part = crash
+    with pytest.raises(Crash):
+        env.make().poll_once()
+    item = env.conv.calls[0]["id"]
+    assert env.drive.manifest(item)["parts"][0]["index"] == 1
+    before = len(env.drive.uploads)
+
+    seen = {}
+    env.conv.after_part = lambda name, i: seen.setdefault(i, env.drive.manifest(item))
+    env.make().poll_once()  # a new process: resumes from work/
+    assert env.conv.calls[1]["made"] == [2, 3]
+    assert [p["index"] for p in seen[2]["parts"]] == [1, 2]  # partial manifests continue
+    sent = [n for f, n in env.drive.uploads[before:] if f == f"Library/{item}"]
+    assert "part-001.mp3" not in sent and "part-001.json" not in sent
+    assert sent[:3] == ["part-002.mp3", "part-002.json", "manifest.json"]
+    assert "status" not in env.drive.manifest(item) and env.drive.in_folder("Inbox") == {}
+
+
+def test_partial_upload_failure_does_not_stop_synthesis(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    env.drive.fail("upload_partial", http_error(503))
+    seen = {}
+    env.conv.after_part = lambda name, i: seen.setdefault(
+        i, set(_lib(env, env.conv.calls[-1]["id"]))
+    )
+    svc = env.make()
+    svc.poll_once()
+    assert env.conv.calls[0]["made"] == [1, 2, 3]
+    assert seen[1] == set()  # part 1's upload failed ...
+    assert {"part-001.mp3", "part-002.mp3", "manifest.json"} <= seen[2]  # ... part 2's retried it
+    assert env.drive.in_folder("Inbox") == {} and svc.backoff == 0
+    assert status(env)["state"] == "idle"
+
+
+def test_refused_partial_upload_waits_for_the_complete_book(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    env.drive.fail("upload_partial", http_error(403, "insufficientFilePermissions"))
+    env.make().poll_once()
+    assert env.drive.calls.count("upload_partial") == 1  # not tried again for this job
+    assert env.conv.calls[0]["made"] == [1, 2, 3]
+    assert "status" not in env.drive.manifest(env.conv.calls[0]["id"])
+
+
+def test_failed_book_takes_its_partial_manifest_down(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def boom(name, i):
+        if i == 2:
+            raise ExtractError("damaged chapter")
+
+    env.conv.after_part = boom
+    env.make().poll_once()
+    item = env.conv.calls[0]["id"]
+    assert "manifest.json" not in _lib(env, item)  # the app will not show a book that never ends
+    assert "error.txt" in env.drive.in_folder("Failed/Big Book.epub")
+    assert env.drive.in_folder("Inbox") == {}
+
+
+def test_reconversion_keeps_the_old_book_until_complete(env):
+    item_id = _library_item(env, "Book.epub", b"epub body")
+    env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    seen = []
+    env.conv.after_part = lambda name, i: seen.append(_lib(env, item_id)["part-001.mp3"])
+    env.make().poll_once()
+    assert seen == [b"old", b"old", b"old"]  # nothing replaced while converting
+    assert env.drive.calls.count("upload_partial") == 0
+    assert _lib(env, item_id)["part-001.mp3"] != b"old"
+
+
+def test_upload_partial_false_restores_the_old_behaviour(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    seen = []
+    env.conv.after_part = lambda name, i: seen.append(set(_lib(env, env.conv.calls[-1]["id"])))
+    svc = env.make()
+    svc.cfg = dataclasses.replace(svc.cfg, upload_partial=False)
+    svc.poll_once()
+    assert seen == [set(), set(), set()] and env.drive.calls.count("upload_partial") == 0
+    assert "status" not in env.drive.manifest(env.conv.calls[0]["id"])
+
+
+def test_articles_are_uploaded_only_when_complete(env):
+    env.drive.add("Inbox", "Note.txt", b"Text.\n")
+    env.make().poll_once()
+    assert env.drive.calls.count("upload_partial") == 0
+
+
+def test_slow_drive_does_not_hold_up_synthesis(env):
+    import threading
+
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    gate = threading.Event()
+    order = []
+
+    def on_upload(folder, name):
+        if name == "part-001.mp3" and not gate.is_set():
+            order.append("upload of part 1 starts")
+            gate.wait(5)  # Drive is very slow ...
+            order.append("upload of part 1 ends")
+
+    def after_part(name, i):
+        order.append(f"part {i} made")
+        if i == 2:
+            gate.set()
+
+    env.drive.on_upload = on_upload
+    env.conv.after_part = after_part
+    svc = env.make(threaded=True)
+    svc.poll_once()
+    svc.remote.close()
+    item = env.conv.calls[0]["id"]
+    assert order.index("part 2 made") < order.index("upload of part 1 ends")
+    assert "status" not in env.drive.manifest(item) and env.drive.in_folder("Inbox") == {}
+    assert {"part-001.mp3", "part-003.json"} <= set(_lib(env, item))
+
+
+# ---- state/worker-status.json (ARCHITECTURE §2.6) ------------------------------------------------
+def test_worker_status_on_drive_follows_the_job(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    env.drive.add("Inbox", "Short.txt", b"Short.\n")
+    during = []
+    env.conv.after_part = lambda name, i: during.append(env.drive.status_writes[-1])
+    svc = env.make()
+    svc.poll_once()  # the article first; the book waits in the queue
+    doc = during[0]
+    assert doc["version"] == 1 and doc["state"] == "converting" and doc["message"] == ""
+    cur = doc["current"]
+    assert cur["inbox"] == "Short.txt" and cur["item"] == env.conv.calls[0]["id"]
+    assert cur["title"] == "Short" and cur["partsTotal"] == 1
+    assert doc["queue"] == [{"inbox": "Big Book.epub", "kind": "book"}]
+    svc.poll_once()
+    book = [d for d in during if d["current"]["inbox"] == "Big Book.epub"]
+    assert book and book[0]["current"]["item"] == env.conv.calls[1]["id"] and book[0]["queue"] == []
+    last = env.drive.status_writes[-1]
+    assert last["state"] == "idle" and last["current"] is None and last["queue"] == []
+    assert len([f for f in env.drive.files.values() if f.folder == "state"]) == 1  # one file
+    svc.poll_once()
+    svc.poll_once()
+    assert env.drive.status_writes[-1] is last  # idle and unchanged: not rewritten
+
+
+def test_worker_status_progress_is_throttled_while_converting(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    times = []
+
+    def after_part(name, i):
+        env.clock.t += 12  # a part every 12 s: progress may be written only every 20 s
+        times.append(len(env.drive.status_writes))
+
+    env.conv.after_part = after_part
+    env.make().poll_once()
+    converting = [d for d in env.drive.status_writes if d["state"] == "converting"]
+    # Job start, then the plan (item/title known): both state changes, written at once.
+    # Progress of part 1 (0 s after) and part 2 (12 s) is held; part 3 (24 s) goes out.
+    assert [d["current"]["part"] for d in converting] == [None, None, 3]
+    assert env.drive.status_writes[-1]["state"] == "idle"
+
+
+def test_worker_status_failures_never_break_conversion(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    env.drive.fail("put_state_file", http_error(503), times=50)
+    svc = env.make()
+    svc.poll_once()
+    assert env.conv.calls[0]["made"] == [1, 2, 3]
+    assert env.drive.in_folder("Inbox") == {} and status(env)["state"] == "idle"
+    assert svc.backoff == 0
+
+
+# ---- review round 1 ------------------------------------------------------------------------------
+def test_all_jobs_deferred_means_idle_waiting_not_converting(env):
+    from anagnostes.extract import FetchError
+
+    env.drive.add("Inbox", "Page.url", b"[InternetShortcut]\nURL=https://example.org/a\n")
+    env.conv.errors["Page.url"] = FetchError("offline")
+    svc = env.make()
+    svc.poll_once()  # fails to fetch: deferred for 5 minutes
+    for st in (status(env), env.drive.status_writes[-1]):
+        assert st["state"] == "idle" and st["message"] == "waiting to retry"
+    remote = env.drive.status_writes[-1]
+    assert remote["current"] is None and remote["queue"] == [
+        {"inbox": "Page.url", "kind": "article"}
+    ]
+    env.clock.t += 120
+    svc.poll_once()  # still deferred
+    assert env.drive.status_writes[-1]["current"] is None
+    env.clock.t += ws_heartbeat() + 1
+    n = len(env.drive.status_writes)
+    svc.poll_once()
+    assert len(env.drive.status_writes) == n  # idle: no heartbeat keeps a stale job alive
+
+
+def ws_heartbeat() -> float:
+    from anagnostes.worker_status import HEARTBEAT_S
+
+    return HEARTBEAT_S
+
+
+def _book_yields_after_part_1(env):
+    """A book converts part 1 (uploaded as a partial), then yields to an article."""
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def after_part(name, i):
+        if name == "Big Book.epub" and i == 1 and len(env.conv.calls) == 1:
+            env.drive.add("Inbox", "Short.txt", b"Short article.\n")
+            env.clock.t += 31
+
+    env.conv.after_part = after_part
+    svc = env.make()
+    assert svc.poll_once() is True  # yielded
+    book = env.conv.calls[0]["id"]
+    assert env.drive.manifest(book)["status"] == "converting"
+    return svc, book
+
+
+def test_book_removed_from_the_inbox_mid_conversion_is_taken_down(env):
+    svc, book = _book_yields_after_part_1(env)
+    job_dirs = [d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir()]
+    assert any((d / "partial").is_dir() for d in job_dirs)
+    fid = next(f.id for f in env.drive.files.values() if f.name == "Big Book.epub")
+    env.drive.files.pop(fid)  # the owner deletes it from the Inbox
+    svc.poll_once()  # sees it gone, then runs the article
+    assert "manifest.json" not in _lib(env, book)  # no book that never finishes
+    assert "part-001.mp3" in _lib(env, book)  # part files may stay
+    assert [c["name"] for c in env.conv.calls] == ["Big Book.epub", "Short.txt"]
+    assert not [d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir()]
+    assert len(svc.scheduler) == 0
+
+
+def test_book_whose_original_vanished_before_resuming_is_taken_down(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def crash(name, i):
+        raise Crash
+
+    env.conv.after_part = crash
+    with pytest.raises(Crash):
+        env.make().poll_once()
+    book = env.conv.calls[0]["id"]
+    assert env.drive.manifest(book)["status"] == "converting"
+    for f in (env.cfg.work_dir / "inbox").rglob("Big Book.epub"):
+        f.unlink()  # the downloaded copy is gone too, so it must be downloaded again
+    env.drive.fail("download", http_error(404))  # ... and Drive no longer has it
+    svc = env.make()
+    svc.poll_once()
+    assert "manifest.json" not in _lib(env, book)
+    assert not [d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir()]
+    assert len(svc.scheduler) == 0 and len(env.conv.calls) == 1
+
+
+def test_book_removed_while_the_worker_was_off_is_taken_down(env):
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def crash(name, i):
+        raise Crash
+
+    env.conv.after_part = crash
+    with pytest.raises(Crash):
+        env.make().poll_once()
+    book = env.conv.calls[0]["id"]
+    fid = next(f.id for f in env.drive.files.values() if f.name == "Big Book.epub")
+    env.drive.files.pop(fid)
+    env.make().poll_once()  # startup cleanup of a job nobody owns any more
+    assert "manifest.json" not in _lib(env, book)
+
+
+def test_complete_upload_waits_for_a_partial_in_flight_and_wins(env):
+    import threading
+
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    gate = threading.Event()
+    order: list[str] = []
+    real_partial, real_item = env.drive.upload_partial, env.drive.upload_item
+
+    def upload_partial(item_id, files, manifest):
+        if manifest and len(manifest["parts"]) == 2:  # the last partial: hold it
+            order.append("partial starts")
+            assert gate.wait(5)
+            real_partial(item_id, files, manifest)
+            order.append("partial ends")
+            return True
+        return real_partial(item_id, files, manifest)
+
+    def upload_item(item_dir, item_id, source_dir=None):
+        order.append("complete upload")
+        real_item(item_dir, item_id, source_dir)
+
+    env.drive.upload_partial = upload_partial
+    env.drive.upload_item = upload_item
+    svc = env.make(threaded=True)
+    real_wait = svc._uploads.wait_idle
+
+    def wait_idle(key=None, timeout=None):
+        order.append("service waits")
+        gate.set()  # only now may the held partial finish
+        return real_wait(key, timeout)
+
+    svc._uploads.wait_idle = wait_idle
+    svc.poll_once()
+    svc.remote.close()
+    item = env.conv.calls[0]["id"]
+    assert order.index("partial ends") < order.index("complete upload")
+    assert order.index("service waits") < order.index("partial ends")
+    assert "status" not in env.drive.manifest(item)  # the complete manifest won
+
+
+# ---- review round 2 ------------------------------------------------------------------------------
+def test_dropped_book_is_cleaned_up_after_its_upload_in_flight(env):
+    import threading
+
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    gate, started = threading.Event(), threading.Event()
+    real_partial = env.drive.upload_partial
+
+    def held_partial(item_id, files, manifest):
+        started.set()
+        assert gate.wait(10)  # Drive is stuck on this upload
+        return real_partial(item_id, files, manifest)
+
+    def after_part(name, i):
+        if name == "Big Book.epub" and i == 1:
+            env.drive.add("Inbox", "Short.txt", b"Short article.\n")
+            env.clock.t += 31
+
+    env.drive.upload_partial = held_partial
+    env.conv.after_part = after_part
+    svc = env.make(threaded=True)
+    try:
+        assert svc.poll_once() is True  # part 1 done, its upload stuck; yields to the article
+        assert started.wait(5)
+        book_job = svc.scheduler.job(svc.scheduler.queued()[-1])
+        fid = next(f.id for f in env.drive.files.values() if f.name == "Big Book.epub")
+        env.drive.files.pop(fid)  # the owner deletes the book from the Inbox
+        svc.poll_once()  # drops the book and converts the article without waiting for Drive
+        assert [c["name"] for c in env.conv.calls] == ["Big Book.epub", "Short.txt"]
+        assert book_job.key in svc._dropped
+        cleanup = svc._uploads._pending[book_job.key]
+        # A late partial for the dropped job cannot be queued after (or instead of) the cleanup.
+        staging = env.cfg.work_dir / env.conv.calls[0]["id"] / "staging"
+        svc._partial_ready(book_job, FakeConvert.partial(env.conv.calls[0]["id"], staging, 3))
+        assert svc._uploads._pending[book_job.key] is cleanup
+        gate.set()  # the stuck upload finishes and writes its "converting" manifest ...
+        assert svc._uploads.wait_idle(timeout=10)
+    finally:
+        gate.set()
+        svc.remote.close()
+        svc._uploads.close(timeout=5)
+    book = env.conv.calls[0]["id"]
+    assert "manifest.json" not in _lib(env, book)  # ... and the cleanup then took it down
+    assert not svc._job_dir(book_job).exists()
+    assert book_job.key not in svc._dropped
+
+
+def test_failed_book_cleanup_is_queued_not_waited_for(env):
+    import threading
+
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    gate = threading.Event()
+    real_partial = env.drive.upload_partial
+
+    def held_partial(item_id, files, manifest):
+        assert gate.wait(10)
+        return real_partial(item_id, files, manifest)
+
+    def boom(name, i):
+        if i == 2:
+            raise ExtractError("damaged chapter")
+
+    env.drive.upload_partial = held_partial
+    env.conv.after_part = boom
+    svc = env.make(threaded=True)
+    try:
+        svc.poll_once()  # returns although the partial upload is still stuck
+        assert "error.txt" in env.drive.in_folder("Failed/Big Book.epub")
+        gate.set()
+        assert svc._uploads.wait_idle(timeout=10)
+    finally:
+        gate.set()
+        svc.remote.close()
+        svc._uploads.close(timeout=5)
+    assert "manifest.json" not in _lib(env, env.conv.calls[0]["id"])
+    assert not [d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir()]
+
+
+def test_startup_cleanup_never_takes_down_a_book_a_live_job_owns(env):
+    # A leftover folder (the book's first upload, since removed) and a live job (the same book
+    # added again) share the item id: the live job's partial manifest must stay.
+    work_inbox = env.cfg.work_dir / "inbox"
+    old = work_inbox / "api-gone"
+    old.mkdir(parents=True)
+    (old / "job.json").write_text('{"partial_item": "dark-age-3503e678"}', "utf-8")
+    fid = env.drive.add("Inbox", "Dark Age.epub", b"PK")
+    live = work_inbox / f"api-{fid}"
+    live.mkdir()
+    state = {"name": "Dark Age.epub", "size": 2, "mtime_ns": None,
+             "partial_item": "dark-age-3503e678"}  # fmt: skip
+    (live / "job.json").write_text(json.dumps(state), "utf-8")
+    manifest = {"created": "2026-01-01T00:00:00Z", "status": "converting", "parts": []}
+    env.drive.add("Library/dark-age-3503e678", "manifest.json", json.dumps(manifest).encode())
+    other = {"created": "2026-01-01T00:00:00Z", "status": "converting", "parts": []}
+    env.drive.add("Library/other-12345678", "manifest.json", json.dumps(other).encode())
+    stale = work_inbox / "api-gone2"
+    stale.mkdir()
+    (stale / "job.json").write_text('{"partial_item": "other-12345678"}', "utf-8")
+    svc = env.make()
+    svc._cleanup_orphans(svc.scanner.scan(env.drive.list_inbox()), env.drive)
+    assert not old.exists() and not stale.exists() and live.exists()
+    assert env.drive.manifest("dark-age-3503e678") is not None  # owned by the live job
+    assert env.drive.manifest("other-12345678") is None  # nobody owns it: taken down

@@ -45,3 +45,6 @@ interval_s = 30
 
 [gpu]
 unload_idle_s = 600
+
+[drive]
+upload_partial = true         # upload a book chapter by chapter while it converts (listen early)

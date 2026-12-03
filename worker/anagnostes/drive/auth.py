@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,17 @@ def token_path(repo_root: Path) -> Path:
     return secrets_dir(repo_root) / TOKEN_FILE
 
 
+# Several Drive connections (main loop, partial uploader, status writer) share token.json:
+# load, refresh and save it one at a time, so a refresh is never lost or half-read.
+_TOKEN_LOCK = threading.RLock()
+
+
 def _save(creds, path: Path) -> None:
+    with _TOKEN_LOCK:
+        _save_locked(creds, path)
+
+
+def _save_locked(creds, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".token.", suffix=".tmp", dir=path.parent)
     try:
@@ -73,6 +84,11 @@ def load_credentials(repo_root: Path):
     Raises AuthError when the token is missing, unreadable or revoked. Network failures during
     the refresh (google.auth.exceptions.TransportError) propagate unchanged: they are transient.
     """
+    with _TOKEN_LOCK:
+        return _load_locked(repo_root)
+
+
+def _load_locked(repo_root: Path):
     from google.oauth2.credentials import Credentials
 
     tok = token_path(repo_root)
@@ -86,6 +102,11 @@ def load_credentials(repo_root: Path):
 
 
 def refresh_if_needed(creds, tok: Path):
+    with _TOKEN_LOCK:
+        return _refresh_locked(creds, tok)
+
+
+def _refresh_locked(creds, tok: Path):
     from google.auth.exceptions import RefreshError, TransportError
     from google.auth.transport.requests import Request
 

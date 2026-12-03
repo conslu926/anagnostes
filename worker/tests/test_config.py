@@ -67,3 +67,15 @@ def test_nonfinite_and_bad_files(tmp_path):
     (tmp_path / "config.local.toml").write_bytes(b"\xff\xfe\x00bad")
     with pytest.raises(ConfigError, match=r"config\.local\.toml"):
         load_config(tmp_path)
+
+
+def test_upload_partial_defaults_on_and_can_be_turned_off(tmp_path):
+    assert load_config(_repo(tmp_path)).upload_partial is True
+    assert load_config(_repo(tmp_path, "[drive]\nupload_partial = false\n")).upload_partial is False
+    with pytest.raises(ConfigError, match=r"drive\.upload_partial"):
+        load_config(_repo(tmp_path, '[drive]\nupload_partial = "yes"\n'))
+    # an older config.toml without the [drive] section still loads
+    text = (tmp_path / "config.toml").read_text(encoding="utf-8").split("[drive]")[0]
+    (tmp_path / "config.toml").write_text(text, encoding="utf-8")
+    (tmp_path / "config.local.toml").unlink()
+    assert load_config(tmp_path).upload_partial is True

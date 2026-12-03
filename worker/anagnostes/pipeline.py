@@ -7,6 +7,11 @@ Layout
 A part is finished iff its MP3 and timing JSON both exist in the output dir; both are written
 atomically (MP3 first). A part in progress checkpoints every ~BLOCK_SENTENCES sentences, so a
 restart repeats at most one block.
+
+Listening while converting (ARCHITECTURE.md §2.1 "Converting items"): a book reports every
+finished part through `on_partial` (a PartialItem: the finished part files, the cover, and a
+`status: "converting"` manifest for the contiguous prefix 1..k), once after each part and once
+at the start of a resumed run. The caller uploads it; the pipeline itself never touches Drive.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -56,8 +61,46 @@ class ConvertResult:
     seconds_compute: float  # wall time spent converting in this call
 
 
+@dataclass
+class ItemInfo:
+    """What the pipeline is about to convert (passed to `on_plan` once, after planning)."""
+
+    item_id: str
+    title: str
+    type: str
+    parts_total: int
+    weights: list[int]  # characters per part, for progress over the whole item
+
+
+@dataclass
+class PartialItem:
+    """A book in the middle of its conversion (passed to `on_partial`).
+
+    `files` are every finished part's MP3/JSON (in any order; parts may some day finish out of
+    order) plus cover.jpg; within one `conversion` a file name always has the same content.
+    `manifest` lists only the contiguous finished prefix 1..`parts_done` (None while part 1 is
+    unfinished). The files may be deleted once convert_item returns: copy what you keep."""
+
+    item_id: str
+    conversion: str  # identifies this conversion: its manifest's created/converted
+    files: list[Path]
+    manifest: dict | None
+    parts_done: int
+    parts_total: int
+
+
 def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _notify(fn: Callable[[Any], None] | None, arg: Any) -> None:
+    """Call an observer; its failure must never fail the conversion."""
+    if fn is None:
+        return
+    try:
+        fn(arg)
+    except Exception:
+        log.exception("a conversion observer failed; conversion continues")
 
 
 # ---- work dir ------------------------------------------------------------------------------------
@@ -341,6 +384,59 @@ def _recorded_duration(out: Path, meta: dict, index: int, total: int) -> float:
     return float(ends[-1])
 
 
+# ---- partial items (listen while converting) ----------------------------------------------------
+def _partial_manifest(
+    plan: ItemPlan, staging: Path, meta: dict, k: int, cover_name: str | None, color: str
+) -> dict | None:
+    """The §2.1 "converting" manifest for finished parts 1..k (file names use the full part
+    count, so a > 999-part book keeps its 4-digit names)."""
+    total = len(plan.parts)
+    results = [
+        PartResult(
+            index=p.index,
+            title=p.title,
+            mp3=staging / formats.part_filenames(p.index, total)[0],
+            timing=staging / formats.part_filenames(p.index, total)[1],
+            duration=_recorded_duration(staging, meta, p.index, total),
+        )
+        for p in plan.parts[:k]
+    ]
+    obj = formats.manifest_dict(
+        plan, results, meta["created"], meta.get("converted"), cover=cover_name, color=color
+    )
+    for p in obj["parts"]:
+        p["audio"], p["timing"] = formats.part_filenames(p["index"], total)
+    obj["toc"] = [t for t in obj["toc"] if t["part"] <= k]
+    obj["status"] = "converting"
+    obj["partsTotal"] = total
+    if total <= 999:  # validate_manifest names files by the listed count, not partsTotal
+        counts = {p.index: len(p.sentences) for p in plan.parts[:k]}
+        errors = formats.validate_manifest(obj, counts)
+        if errors:
+            log.warning("Partial manifest of %s is invalid (%s); not sent", plan.id, errors[0])
+            return None
+    return obj
+
+
+def _partial_item(
+    plan: ItemPlan, staging: Path, work: Path, meta: dict, cover_name: str | None, color: str
+) -> PartialItem:
+    total = len(plan.parts)
+    done = {p.index for p in plan.parts if _is_finished(staging, p.index, total)}
+    files: list[Path] = []
+    cover = work / cover_mod.COVER_NAME
+    if cover_name and cover.is_file():
+        files.append(cover)
+    for i in sorted(done):
+        files.extend(staging / n for n in formats.part_filenames(i, total))
+    k = 0
+    while k + 1 in done:
+        k += 1
+    manifest = _partial_manifest(plan, staging, meta, k, cover_name, color) if k else None
+    conversion = f"{meta['created']}|{meta.get('converted') or ''}"
+    return PartialItem(plan.id, conversion, files, manifest, k, total)
+
+
 # ---- public entry point --------------------------------------------------------------------------
 def convert_item(
     source: Path,
@@ -351,7 +447,12 @@ def convert_item(
     should_yield: Callable[[], bool] = lambda: False,
     progress: Callable[[str], None] | None = None,
     title_hint: str | None = None,
+    on_plan: Callable[[ItemInfo], None] | None = None,
+    on_partial: Callable[[PartialItem], None] | None = None,
 ) -> ConvertResult:
+    """Convert `source` into `out_root/<id>/`. `on_plan` hears about the item once it is
+    planned; `on_partial` (books only) after each finished part that leaves the book unfinished,
+    and at the start of a resumed run. Observer exceptions are logged, never raised."""
     t0 = time.perf_counter()
     source = Path(source)
     sha = ids.sha256_file(source)
@@ -375,6 +476,26 @@ def convert_item(
     staging = work / "staging"  # new parts live here until the whole item is complete
 
     total = len(plan.parts)
+    color = _item_color(plan, cover)
+    cover_name = cover_mod.COVER_NAME if cover else None
+    weights = [sum(len(s.display) for s in p.sentences) for p in plan.parts]
+    _notify(on_plan, ItemInfo(plan.id, plan.title, plan.type, total, weights))
+
+    def report_partial() -> None:
+        if on_partial is None or total < 2:
+            return  # articles (one part) are uploaded only when complete
+
+        def build_and_send(_: None) -> None:
+            # Inside _notify's guard: a problem building the partial item (an unreadable
+            # timing file, an invalid manifest...) must not fail the book either.
+            if all(_is_finished(staging, p.index, total) for p in plan.parts):
+                return  # the complete item follows at once
+            on_partial(_partial_item(plan, staging, work, meta, cover_name, color))
+
+        _notify(build_and_send, None)
+
+    if any(_is_finished(staging, p.index, total) for p in plan.parts):
+        report_partial()  # a resumed run: let the caller re-send whatever is missing
     seconds_audio = 0.0
     done_this_call = 0
     engine = None
@@ -395,6 +516,7 @@ def convert_item(
         _save_meta(work, meta)
         seconds_audio += duration
         done_this_call += 1
+        report_partial()
 
     results = [
         PartResult(
@@ -407,8 +529,6 @@ def convert_item(
         for p in plan.parts
     ]
     created, converted = meta["created"], meta.get("converted")
-    color = _item_color(plan, cover)
-    cover_name = cover_mod.COVER_NAME if cover else None
     obj = formats.manifest_dict(plan, results, created, converted, cover=cover_name, color=color)
     counts = {p.index: len(p.sentences) for p in plan.parts}
     errors = formats.validate_manifest(obj, counts)

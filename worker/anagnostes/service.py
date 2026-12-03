@@ -18,12 +18,19 @@ records how far the job got), so a restart after a successful conversion only re
 a restart after a successful upload only removes the Inbox original. Converted items are
 written to `work/out/<id>/` and deleted after upload. Folders left by jobs that are no longer
 in the Inbox are removed after the first successful scan.
+
+Listening while converting (ARCHITECTURE.md §2.1, §3.5): each finished part of a book is copied
+into `work/inbox/<slug>/partial/` and uploaded with a "converting" manifest by a background
+SideWorker, so Drive never holds up synthesis; a failed partial upload is only logged (the next
+part re-sends whatever is missing). `state/worker-status.json` (§2.6) is kept by WorkerStatus.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -34,6 +41,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from anagnostes import formats
+from anagnostes.background import SideWorker, Task
 from anagnostes.config import Config
 from anagnostes.drive.auth import AUTH_HINT, AuthError
 from anagnostes.drive.client import DriveFile, is_not_found, is_permanent_error
@@ -49,7 +57,8 @@ from anagnostes.drive.inbox import (
 from anagnostes.inputs import parse_hints
 from anagnostes.models import ItemHints
 from anagnostes.scheduler import ARTICLE, BOOK, Scheduler, guess_priority, pdf_page_count
-from anagnostes.status import STATUS_FILE, StatusWriter
+from anagnostes.status import STATUS_FILE, State, StatusWriter
+from anagnostes.worker_status import RateEstimator, WorkerStatus
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +69,7 @@ FETCH_RETRY_S = 300.0  # first retry delay; doubles each time (5, 10, 20, 40 min
 _PROGRESS = re.compile(r"part (\d+)/(\d+): (\d+)/(\d+) sentences")
 _JOB_FILE = "job.json"
 _RECENT_FILE = "recent.json"
+_PARTIAL_DIR = "partial"
 
 
 class DriveLike(Protocol):
@@ -71,6 +81,9 @@ class DriveLike(Protocol):
     def upload_item(self, item_dir: Path, item_id: str, source_dir: Path | None = None) -> None: ...
     def upload_failed(self, name: str, source_path: Path | None, error_text: str) -> None: ...
     def item_files(self, item_id: str, subfolder: str | None = None) -> list[DriveFile]: ...
+    def upload_partial(self, item_id: str, files: list[Path], manifest: dict | None) -> bool: ...
+    def retract_partial(self, item_id: str) -> bool: ...
+    def put_state_file(self, name: str, data: bytes) -> None: ...
 
 
 class RequestError(Exception):
@@ -199,6 +212,17 @@ def error_text(name: str, e: BaseException) -> str:
     )
 
 
+def _link_or_copy(src: Path, tmp: Path, dest: Path) -> None:
+    """Make `dest` hold `src`'s bytes: a hard link when the volume allows (work/ is one NTFS
+    volume, so this costs nothing), else a copy. Via `tmp`, so `dest` is never half-written."""
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dest)
+
+
 # ---- the service ---------------------------------------------------------------------------------
 class Service:
     def __init__(self, cfg: Config, connect: Callable[[], DriveLike] | None = None, *,
@@ -209,7 +233,10 @@ class Service:
                  wall: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
                  page_count: Callable[[Path], int] = pdf_page_count,
-                 unload: Callable[[], None] = _default_unload) -> None:  # fmt: skip
+                 unload: Callable[[], None] = _default_unload,
+                 threaded: bool = True) -> None:  # fmt: skip
+        """`threaded=False` runs the Drive side work (partial uploads, worker-status) inline on
+        the main connection: deterministic, for tests."""
         self.cfg = cfg
         self.inbox_root = cfg.work_dir / "inbox"
         self.out_root = cfg.work_dir / "out"
@@ -235,6 +262,19 @@ class Service:
         self._handled: set[str] = set()  # finished jobs whose original could not be removed
         self._auth_msg: str | None = None
         self._cleaned = False
+        # Drive work that must not hold up synthesis, each on its own connection when threaded.
+        self._uploads = SideWorker("partial-uploads", self._connect, threaded=threaded,
+                                   shared=lambda: self.drive)  # fmt: skip
+        self.remote = WorkerStatus(self._connect, threaded=threaded, shared=lambda: self.drive,
+                                   clock=clock)  # fmt: skip
+        self._remote_state: tuple[State, str | None] = ("idle", None)
+        self._cur: dict | None = None  # worker-status `current` while a job runs
+        self._weights: list[int] | None = None  # characters per part of the current item
+        self._eta = RateEstimator()
+        self._partial_off: set[str] = set()  # jobs whose partial uploads Drive refused
+        # Jobs given up (failed or gone) whose cleanup is queued behind an upload in flight:
+        # no partial may be queued after that cleanup, nor the key queued again before it ran.
+        self._dropped: set[str] = set()
 
     # ---- loop ----------------------------------------------------------------------------------
     def run_forever(self) -> int:
@@ -246,7 +286,11 @@ class Service:
                     self._sleep(max(self.cfg.poll_interval_s, self.backoff))
         except KeyboardInterrupt:
             log.info("Anagnostes worker stopped")
-            self.status.write("idle", message="stopped")
+            self._cur = None
+            self._set_status("idle", message="stopped")
+            self.remote.flush()
+            self.remote.close()
+            self._uploads.close(timeout=1.0)
             return 0
 
     def poll_once(self) -> bool:
@@ -258,12 +302,14 @@ class Service:
         except Exception as e:
             log.exception("Unexpected error in the worker loop")
             self._bump_backoff()
-            self.status.write("error", message=f"unexpected error: {type(e).__name__}: {e}")
+            self._cur = None
+            self._set_status("error", message=f"unexpected error: {type(e).__name__}: {e}")
             return False
         finally:
             self.scheduler.current = None
 
     def _poll(self) -> bool:
+        self.remote.tick()
         drive = self._ensure_drive()
         if drive is None:
             self.scanner.scan(None)  # keep the local stability check going
@@ -274,7 +320,9 @@ class Service:
         if head is None:
             if len(self.scheduler) == 0:
                 self.backoff = 0.0
-                self.status.write("idle")
+                self._set_status("idle")
+            else:
+                self._waiting()
             self._gpu_idle()
             return False
         self._idle_since = None
@@ -282,11 +330,19 @@ class Service:
         _, job = head
         if self._run_job(drive, job) == "ok":
             self.backoff = 0.0
+            if len(self.scheduler) and self.scheduler.head() is None:
+                self._waiting()  # e.g. a URL that will be fetched again later
         if len(self.scheduler) == 0:
-            self.status.write("idle")
+            self._set_status("idle")
             self._idle_since = self._clock()
             return False
         return self.scheduler.head() is not None
+
+    def _waiting(self) -> None:
+        """Every queued job is deferred: nothing is converting, so say so (the app would
+        otherwise keep showing the last job as converting)."""
+        self._cur = None
+        self._set_status("idle", message="waiting to retry")
 
     def _gpu_idle(self) -> None:
         now = self._clock()
@@ -304,6 +360,55 @@ class Service:
     def _bump_backoff(self) -> None:
         self.backoff = min(max(self.backoff * 2, self.cfg.poll_interval_s), MAX_BACKOFF_S)
 
+    # ---- status ---------------------------------------------------------------------------------
+    def _set_status(self, state: State, *, item: str | None = None, part: str | None = None,
+                    progress: float | None = None, message: str | None = None) -> None:  # fmt: skip
+        """logs/status.json (as before) and state/worker-status.json on Drive."""
+        self.status.write(state, item=item, part=part, progress=progress, message=message)
+        self._remote_state = (state, message)
+        self._push_remote()
+
+    def _push_remote(self) -> None:
+        state, message = self._remote_state
+        current = dict(self._cur) if state == "converting" and self._cur is not None else None
+        if current is not None and current.get("etaSeconds") is None:
+            current.pop("etaSeconds", None)  # optional in §2.6: omitted when unknown
+        queue = []
+        for key in self.scheduler.queued():
+            job = self.scheduler.job(key)
+            if key == self.scheduler.current or job is None:
+                continue
+            kind = "book" if self.scheduler.priority(key) == BOOK else "article"
+            queue.append({"inbox": job.name, "kind": kind})
+        self.remote.update({"state": state, "message": message or "", "current": current,
+                            "queue": queue})  # fmt: skip
+
+    def _start_current(self, job: InboxJob) -> None:
+        st = self._read_state(job)
+        item = next((v for v in (st.get("item_id"), st.get("partial_item")) if isinstance(v, str)),
+                    None)  # fmt: skip
+        if item is None and job.is_reconvert and is_valid_item_id(job.reconvert_of or ""):
+            item = job.reconvert_of
+        self._cur = {"inbox": job.name, "item": item, "title": None, "part": None,
+                     "partsTotal": None, "progress": 0.0, "etaSeconds": None}  # fmt: skip
+        self._weights = None
+        self._eta = RateEstimator()
+
+    def _plan_seen(self, info: Any) -> None:
+        """pipeline on_plan: the item is planned, so its id, title and size are known."""
+        if self._cur is None:
+            return
+        self._cur.update(item=info.item_id, title=info.title, partsTotal=info.parts_total)
+        w = list(info.weights)
+        self._weights = w if len(w) == info.parts_total and sum(w) > 0 else None
+        self._push_remote()
+
+    def _fraction(self, part: int, total: int, done: int, n: int) -> float:
+        within = done / n if n else 1.0
+        w = self._weights if self._weights and len(self._weights) == total else [1] * total
+        part = min(max(part, 1), total)
+        return (sum(w[: part - 1]) + w[part - 1] * within) / max(sum(w), 1)
+
     # ---- Drive connection ----------------------------------------------------------------------
     def _auth_problem(self, e: BaseException) -> None:
         msg = str(e) if "python -m anagnostes auth" in str(e) else f"{e}; {AUTH_HINT}"
@@ -311,7 +416,7 @@ class Service:
             log.error("Google Drive: %s", msg)
             self._auth_msg = msg
         self.drive = None
-        self.status.write("error", message=msg)
+        self._set_status("error", message=msg)
 
     def _drive_problem(self, what: str, e: BaseException, quiet: bool = False) -> None:
         if isinstance(e, AuthError) or _grant_refused(e):
@@ -323,7 +428,7 @@ class Service:
         log.warning("%s failed (%s: %s); retrying in %.0f s",
                     what, type(e).__name__, e, self.backoff)  # fmt: skip
         if not quiet:
-            self.status.write("error", message=f"Google Drive unreachable: {what}; will retry")
+            self._set_status("error", message=f"Google Drive unreachable: {what}; will retry")
 
     def _ensure_drive(self) -> DriveLike | None:
         if self.drive is None:
@@ -360,9 +465,10 @@ class Service:
             self.scanner.scan(None)
             return False
         res = self.scanner.scan(api)
+        before = self.scheduler.queued()
         if not self._cleaned and not quiet:
             self._cleaned = True
-            self._cleanup_orphans(res)
+            self._cleanup_orphans(res, drive)
         ready = {j.key: j for j in res.jobs}
         for key in self.scheduler.queued():
             # A local file that changed since it was queued (still changing, or replaced by
@@ -376,7 +482,7 @@ class Service:
                 log.info("%s changed in the local Inbox; it will be read again", key)
                 self.scheduler.remove(key)
         for job in res.jobs:
-            if job.key in self.scheduler or job.key in self._handled:
+            if job.key in self.scheduler or job.key in self._handled or job.key in self._dropped:
                 continue
             try:
                 prio = self._priority(drive, job)
@@ -392,31 +498,48 @@ class Service:
             seen_fully = res.api_ok if key.startswith("api:") else res.local_dir is not None
             if seen_fully:
                 log.info("%s left the Inbox; dropped from the queue", key)
-                self.scheduler.remove(key)
-                self._troubles.pop(key, None)
+                self._drop_job(drive, self.scheduler.job(key))
         self._handled &= res.present
+        if self.scheduler.queued() != before:
+            self._push_remote()  # the app shows the queue
         return True
 
-    def _cleanup_orphans(self, res: ScanResult) -> None:
+    def _cleanup_orphans(self, res: ScanResult, drive: DriveLike) -> None:
         """Remove work/inbox/<slug> and work/out/<id> folders that no Inbox file owns any more
-        (left by a crash, or by a file someone took out of the Inbox while the worker was off)."""
+        (left by a crash, or by a file someone took out of the Inbox while the worker was off),
+        and take down a "converting" manifest such a job left in the Library."""
         live = {slug_for_key(k) for k in res.present}
         keep_local = res.local_dir is None  # cannot see local jobs now: keep their folders
-        referenced: set[str] = set()
+        referenced: set[str] = set()  # finished output a live job still has to upload
+        owned: set[str] = set()  # items a live job is converting (or will upload) right now
         try:
             dirs = [d for d in self.inbox_root.iterdir() if d.is_dir()]
         except OSError:
             dirs = []
+
+        def state_of(d: Path) -> dict:
+            try:
+                st = json.loads((d / _JOB_FILE).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return st if isinstance(st, dict) else {}
+
+        leftovers = []
         for d in dirs:
             if d.name in live or (keep_local and d.name.startswith("local-")):
-                try:
-                    st = json.loads((d / _JOB_FILE).read_text(encoding="utf-8"))
-                    if isinstance(st, dict) and isinstance(st.get("item_id"), str):
-                        referenced.add(st["item_id"])
-                except (OSError, ValueError):
-                    pass
-                continue
+                st = state_of(d)
+                for k in ("item_id", "partial_item"):
+                    if isinstance(st.get(k), str):
+                        owned.add(st[k])
+                if isinstance(st.get("item_id"), str):
+                    referenced.add(st["item_id"])
+            else:
+                leftovers.append(d)
+        for d in leftovers:
             log.info("Removing leftover work folder %s", d.name)
+            item = state_of(d).get("partial_item")
+            if item and item not in owned:  # the same book re-added to the Inbox keeps it
+                self._retract(drive, item)
             shutil.rmtree(d, ignore_errors=True)
         try:
             outs = [d for d in self.out_root.iterdir() if d.is_dir()]
@@ -484,7 +607,11 @@ class Service:
         d.mkdir(parents=True, exist_ok=True)
         formats.atomic_write_json(d / _JOB_FILE, state)
 
-    def _finish(self, job: InboxJob, item_id: str | None) -> None:
+    def _finish(self, job: InboxJob, item_id: str | None, *, release: bool = False,
+                partial_item: Any = None) -> None:  # fmt: skip
+        """Forget a job that is done. `release`: it failed, so its work folder (and the
+        "converting" manifest of `partial_item`) are cleaned up behind any partial upload in
+        flight, on the side worker, instead of waiting for it here."""
         sha = None
         if job.origin == "api":
             fetched = job.dest(self._job_dir(job))
@@ -492,7 +619,12 @@ class Service:
                 sha = sha256_of(fetched) if fetched.is_file() else None
             except OSError:
                 sha = None
-        shutil.rmtree(self._job_dir(job), ignore_errors=True)
+        if release:
+            self._release(job, partial_item, remove_dir=True)
+        else:
+            self._stop_uploads(job)  # it may be reading files in the job folder
+            shutil.rmtree(self._job_dir(job), ignore_errors=True)
+            self._partial_off.discard(job.key)
         if item_id:
             shutil.rmtree(self.out_root / item_id, ignore_errors=True)
         self.scheduler.remove(job.key)
@@ -503,7 +635,8 @@ class Service:
     def _run_job(self, drive: DriveLike, job: InboxJob) -> Literal["ok", "trouble"]:
         """Run (or continue) one job. "trouble" when a Drive problem stopped it (job kept)."""
         self.scheduler.current = job.key
-        self.status.write("converting", item=job.name, progress=0.0)
+        self._start_current(job)
+        self._set_status("converting", item=job.name, progress=0.0)
         try:
             try:
                 self._advance(drive, job)
@@ -512,9 +645,7 @@ class Service:
                 self._fail(drive, job, error_text(job.name, f), self._known_source(job))
             except _Gone:
                 log.info("%s disappeared from the Inbox; dropping it", job.name)
-                shutil.rmtree(self._job_dir(job), ignore_errors=True)
-                self.scheduler.remove(job.key)
-                self._troubles.pop(job.key, None)
+                self._drop_job(drive, job)
         except _DriveTrouble as t:
             self._drive_problem(t.what, t.cause)
             n = self._troubles[job.key] = self._troubles.get(job.key, 0) + 1
@@ -523,6 +654,7 @@ class Service:
             return "trouble"
         finally:
             self.scheduler.current = None
+            self._cur = None
         self._troubles.pop(job.key, None)
         return "ok"
 
@@ -578,6 +710,9 @@ class Service:
                 if item_id is None:  # yielded, deferred, or failed and already reported
                     return
             src_dir = self.cfg.work_dir / item_id / "source"
+            # The complete upload follows; a partial one still waiting is obsolete and one in
+            # flight must finish first (it could otherwise land after the complete manifest).
+            self._stop_uploads(job)
             self._drive(
                 f"uploading {item_id}",
                 lambda: drive.upload_item(
@@ -660,9 +795,14 @@ class Service:
             if not m:
                 return
             part, total, done, n = (int(g) for g in m.groups())
-            frac = ((part - 1) + (done / n if n else 1.0)) / max(total, 1)
-            self.status.write("converting", item=job.name, part=f"{part}/{total}", progress=frac)
+            frac = self._fraction(part, total, done, n)
+            self._eta.observe(self._clock(), frac)
+            if self._cur is not None:
+                self._cur.update(part=part, partsTotal=total, progress=round(frac, 3),
+                                 etaSeconds=self._eta.eta())  # fmt: skip
+            self._set_status("converting", item=job.name, part=f"{part}/{total}", progress=frac)
 
+        partial = self.cfg.upload_partial and not job.is_reconvert
         self.out_root.mkdir(parents=True, exist_ok=True)
         return convert(
             source,
@@ -672,7 +812,113 @@ class Service:
             should_yield=self.scheduler.should_yield,
             progress=progress,
             title_hint=title,
+            on_plan=self._plan_seen,
+            on_partial=(lambda p: self._partial_ready(job, p)) if partial else None,
         )
+
+    # ---- listening while converting (§2.1 "Converting items") ---------------------------------
+    def _partial_ready(self, job: InboxJob, p: Any) -> None:
+        """pipeline on_partial (main thread): keep a copy of the finished files that the
+        pipeline may delete, then let the side worker upload them. Never raises."""
+        if job.key in self._partial_off or job.key in self._dropped:
+            return
+        mirror = self._job_dir(job) / _PARTIAL_DIR / hashlib.sha1(
+            p.conversion.encode("utf-8")).hexdigest()[:12]  # fmt: skip
+        try:
+            # Copies of an earlier conversion of this job: removed by the upload task below,
+            # which runs after any upload still reading them.
+            stale = [d for d in mirror.parent.glob("*") if d != mirror]
+            mirror.mkdir(parents=True, exist_ok=True)
+            files = []
+            for f in p.files:
+                dest = mirror / f.name
+                if not dest.is_file():  # same conversion, same name: same content
+                    _link_or_copy(f, mirror / f".{f.name}.tmp", dest)
+                files.append(dest)
+            if self._read_state(job).get("partial_item") != p.item_id:
+                self._write_state(job, partial_item=p.item_id)  # lets a failure retract it
+        except OSError as e:
+            log.info("Cannot keep the finished parts of %s for upload (%s)", job.name, e)
+            return
+        manifest = p.manifest
+
+        def run(drive: DriveLike) -> None:
+            for old in stale:
+                shutil.rmtree(old, ignore_errors=True)
+            self._upload_partial(drive, job, p.item_id, files, manifest)
+
+        self._uploads.submit(job.key, Task(run))
+
+    def _upload_partial(self, drive: DriveLike, job: InboxJob, item_id: str, files: list[Path],
+                        manifest: dict | None) -> None:  # fmt: skip
+        """Side worker: one partial upload. Failures never reach the conversion: a temporary
+        one waits for the next part (which re-sends what is missing), a permanent one stops
+        partial uploads for this job (the complete upload then reports it as usual)."""
+        listed = len(manifest["parts"]) if manifest else 0
+        try:
+            drive.upload_partial(item_id, files, manifest)
+        except Exception as e:
+            if isinstance(e, AuthError) or _grant_refused(e):
+                log.info("Partial upload of %s: Google Drive sign-in problem (%s)", item_id, e)
+            elif is_permanent_error(e):
+                self._partial_off.add(job.key)
+                log.warning("Drive refused the partial upload of %s (%s); the book will be "
+                            "uploaded when complete", item_id, e)  # fmt: skip
+            else:
+                log.info("Partial upload of %s failed (%s: %s); the next part retries",
+                         item_id, type(e).__name__, e)  # fmt: skip
+            raise  # the side worker drops its connection
+        log.info("%s: parts 1-%d can be played while the rest converts", job.name, listed)
+
+    def _stop_uploads(self, job: InboxJob) -> None:
+        """Forget this job's waiting partial upload and let the one in flight finish (before
+        the complete upload, which must land last)."""
+        self._uploads.discard(job.key)
+        if not self._uploads.wait_idle(job.key):
+            log.warning("The partial upload of %s ended with its thread", job.name)
+
+    def _retract(self, drive: DriveLike | None, item_id: Any) -> None:
+        if drive is None or not isinstance(item_id, str) or not is_valid_item_id(item_id):
+            return
+        try:
+            drive.retract_partial(item_id)
+        except Exception as e:  # noqa: BLE001 - best effort; never stops the loop
+            log.warning("Could not remove the partial manifest of %s: %s", item_id, e)
+
+    def _release(self, job: InboxJob, item_id: Any, *, remove_dir: bool) -> None:
+        """A job given up (failed, or its original gone): take its "converting" manifest down
+        (the part files may stay; without a manifest the app ignores them) and, if asked,
+        remove its work folder with the partial copies. Queued on the side worker under the
+        job's key, so it runs after a partial upload still in flight and the main thread never
+        waits for Drive; `_dropped` keeps any later partial (or a re-queue) from following it.
+        Without a live side thread nothing can be in flight: done here at once."""
+        key, jobdir = job.key, self._job_dir(job)
+        self._dropped.add(key)
+        self._uploads.discard(key)
+
+        def cleanup(drive: DriveLike | None) -> None:
+            try:
+                self._retract(drive, item_id)
+                if remove_dir:
+                    shutil.rmtree(jobdir, ignore_errors=True)
+            finally:
+                self._dropped.discard(key)
+                self._partial_off.discard(key)
+
+        if self._uploads.alive():
+            self._uploads.submit(key, Task(cleanup, lambda: cleanup(None)))
+        else:
+            cleanup(self.drive)
+
+    def _drop_job(self, drive: DriveLike | None, job: InboxJob | None) -> None:
+        """A job whose Inbox original is gone (removed mid-book, or before it ran): no Failed/
+        entry, just forget it, its work folder (partial copies included) and its partial item."""
+        if job is None:
+            return
+        item_id = self._read_state(job).get("partial_item")
+        self.scheduler.remove(job.key)
+        self._troubles.pop(job.key, None)
+        self._release(job, item_id, remove_dir=True)
 
     def _fail(self, drive: DriveLike, job: InboxJob, text: str, source: Path | None) -> None:
         src = str(source) if source else None
@@ -682,6 +928,7 @@ class Service:
     def _report_failure(self, drive: DriveLike, job: InboxJob, source: str | None,
                         text: str) -> None:  # fmt: skip
         src = Path(source) if source and Path(source).is_file() else None
+        partial_item = self._read_state(job).get("partial_item")
         try:
             self._drive(f"writing Failed/{job.name}",
                         lambda: drive.upload_failed(job.name, src, text))  # fmt: skip
@@ -691,10 +938,11 @@ class Service:
                       job.name, f, text)  # fmt: skip
             self._handled.add(job.key)
             self.scheduler.remove(job.key)
+            self._release(job, partial_item, remove_dir=False)
             return
         log.warning("%s moved to Failed/", job.name)
         self._remove_original(drive, job)
-        self._finish(job, None)
+        self._finish(job, None, release=True, partial_item=partial_item)
 
     # ---- reconversion --------------------------------------------------------------------------
     def _prepare_reconvert(self, drive: DriveLike, job: InboxJob,

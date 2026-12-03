@@ -645,3 +645,100 @@ def test_pdf_render_only_for_books(tmp_path, cfg, fake, monkeypatch):
     book = _pdf(tmp_path, ["Alpha Chapter", "Bravo Chapter", "Carol Chapter"], "book.pdf")
     pipeline.convert_item(book, ItemHints(engine="simple"), cfg, tmp_path / "out")
     assert len(calls) == 1
+
+
+# ---- listening while converting (ARCHITECTURE §2.1 "Converting items") ---------------------------
+def test_book_reports_each_unfinished_state(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+    seen, plans = [], []
+
+    def on_partial(p):
+        # The files exist now and are the finished parts (the caller copies them).
+        assert all(f.is_file() for f in p.files)
+        seen.append((p, sorted(f.name for f in p.files), fake.spoken[:]))
+
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out",
+                                on_plan=plans.append, on_partial=on_partial)  # fmt: skip
+    final = check_output(res, 3)
+    (info,) = plans
+    assert info.item_id == res.item_id and info.parts_total == 3 and info.type == "book"
+    assert len(info.weights) == 3 and all(w > 0 for w in info.weights)
+    assert [p.parts_done for p, _, _ in seen] == [1, 2]  # never for the finished book
+    p1, names1, spoken1 = seen[0]
+    assert names1 == ["part-001.json", "part-001.mp3"]
+    assert not any("Alpha" in t for t in spoken1)  # reported before part 2 was synthesized
+    m1 = p1.manifest
+    assert m1["status"] == "converting" and m1["partsTotal"] == 3
+    assert [p["index"] for p in m1["parts"]] == [1]
+    assert all(t["part"] <= 1 for t in m1["toc"]) and m1["toc"]
+    assert m1["totalDuration"] == round(m1["parts"][0]["duration"], 1)
+    assert m1["created"] == final["created"] and m1["color"] == final["color"]
+    assert m1["parts"][0] == final["parts"][0]  # the final manifest only extends it
+    m2 = seen[1][0].manifest
+    assert [p["index"] for p in m2["parts"]] == [1, 2] and m2["parts"] == final["parts"][:2]
+    assert seen[0][0].conversion == seen[1][0].conversion
+    assert "status" not in final and "partsTotal" not in final
+
+
+def test_article_is_never_partial(tmp_path, cfg, fake):
+    src = write(tmp_path, "note.txt", "A Short Note\n\nOne sentence here. Another one.\n")
+    seen = []
+    pipeline.convert_item(src, ItemHints(), cfg, tmp_path / "out", title_hint="A Short Note",
+                          on_partial=seen.append)  # fmt: skip
+    assert seen == []
+
+
+def test_resumed_book_reports_its_finished_parts_first(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    seen = []
+    fake.fail_on = "Alpha"  # part 2
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out, on_partial=seen.append)
+    assert [p.parts_done for p in seen] == [1]
+    fake.fail_on = None
+    fake.calls.clear()
+    pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out, on_partial=seen.append)
+    assert [p.parts_done for p in seen] == [1, 1, 2]  # the resume re-reports part 1 at once
+    assert seen[0].conversion == seen[2].conversion  # the same conversion, continued
+
+
+def test_partial_lists_finished_parts_but_manifest_only_the_prefix(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+    fake.fail_on = "Last chapter"  # part 3
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out")
+    work = next(cfg.work_dir.iterdir())
+    staging = work / "staging"
+    plan = formats.read_plan(work / "plan.json")
+    meta = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+    (staging / "part-001.mp3").unlink()  # as if part 2 had finished before part 1
+    p = pipeline._partial_item(plan, staging, work, meta, None, "#123456")
+    assert sorted(f.name for f in p.files) == ["part-002.json", "part-002.mp3"]
+    assert p.manifest is None and p.parts_done == 0 and p.parts_total == 3
+
+
+def test_observer_failure_never_fails_the_conversion(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+
+    def boom(_):
+        raise RuntimeError("observer broke")
+
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out",
+                                on_plan=boom, on_partial=boom)  # fmt: skip
+    assert res.status == "done"
+    check_output(res, 3)
+
+
+def test_a_broken_partial_item_never_fails_the_book(tmp_path, cfg, fake, monkeypatch):
+    src = write(tmp_path, "book.md", BOOK)
+    seen = []
+
+    def broken(*a, **k):
+        raise pipeline.PipelineError("cannot determine the duration of part 1")
+
+    monkeypatch.setattr(pipeline, "_partial_manifest", broken)
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out",
+                                on_partial=seen.append)  # fmt: skip
+    assert res.status == "done" and seen == []
+    check_output(res, 3)
