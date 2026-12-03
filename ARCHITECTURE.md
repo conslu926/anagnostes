@@ -112,6 +112,8 @@ Exactly the SPEC shape. Additional rules:
 - The app treats a Library folder as an item **only once `manifest.json` exists**; the worker uploads it last.
 - **Cover (added in Step 5, optional for readers):** `"cover": "cover.jpg"` names an image file in the item folder, and `"color": "#rrggbb"` is the item's muted tone (used for the cover fallback plate and to tint its player screen). The worker writes `cover` only when it found an image; it always writes `color`. Cover image: JPEG, sRGB, longest side ≤ 1000 px, quality ~82, ≤ 300 KB (PNG/WebP sources are converted). Sources: EPUB cover image (OPF `properties="cover-image"`, else `<meta name="cover">`, else a first spine page that is a single image); URL articles `og:image` / `twitter:image` (trafilatura metadata `image`), downloaded with the same polite fetch and a 5 MB cap; HTML files `og:image` if it is a local/data image, else the first `<img>` inside the article ≥ 300 px wide when sizes are known; PDF books render page 1 at ~1000 px tall (only for `type: book`; the pipeline does this after the book/article decision, so the PDF extractor leaves `Document.cover` empty); TXT/MD: none. Images smaller than 200×200 or extremely wide/tall (aspect > 3) are rejected. `color`: from the cover, the dominant hue pushed into the muted palette (HSL saturation 22–42%, lightness 18–26%), except a grey cover (no dominant hue), which gets exactly graphite `#2a2d34`; without a cover, one of the eight palette tones (burgundy `#5b1e2d`, mahogany `#5a2c1f`, navy `#1c2b4a`, bottle green `#1f3a2e`, plum `#3f2443`, deep teal `#1d3a42`, umber `#4a3a22`, graphite `#2a2d34`) chosen by the id hash.
 
+- **Converting items (added after Step 6; listen while the PC works):** a book is uploaded chapter by chapter. After each finished part the worker uploads that part's `part-NNN.mp3/json`, then (re)writes `manifest.json` with `"status": "converting"` and `"partsTotal": <N>`; `parts` lists only the finished parts, always a prefix `1..k` in order, `toc` only entries whose `part` ≤ k, `totalDuration` the sum of the listed parts. The finished manifest has no `status` (or `"status": "complete"`) and no `partsTotal`. Readers must treat a manifest whose `parts` extend the stored one (same `created`/`converted`, and every stored part identical in `audio` and `duration`) as **the same conversion growing**: keep the downloaded media and fetch only the new parts. `cover`/`color` are written with the first partial manifest. While converting, the Inbox original stays in the Inbox (deleted only after the complete manifest is uploaded); the app hides an Inbox entry once `state/worker-status.json` maps it to an `item` that exists in the Library. Articles (one part) are not affected.
+
 ### 2.2 `part-NNN.json`
 - `blocks` in reading order. Sentence blocks: `i` 0-based contiguous; `start < end`; `start[i+1] ≥ end[i]`; times in seconds from the start of this part's audio, 2 decimals.
 - A **heading is exactly one sentence block** (never split) and is spoken. The app styles a sentence as a heading when a `toc` entry points at it.
@@ -142,6 +144,40 @@ Drive v3 has no compare-and-swap (`If-Match` is not supported), so a single shar
 ```
 - `offset` = seconds into that part. `sentence` lets a position survive reconversion in another voice (re-seek by sentence when the item's `converted` differs from what the device last saw).
 - Merge rule: **per item, newest `updated` wins**; items are never deleted by a merge. Writing your own file is a plain overwrite: nobody else writes it, so nothing is lost.
+
+
+### 2.5 `state/shelves-<deviceId>.json` (custom shelves, synced)
+Shelves are collections. **Books** and **Articles** are built-in shelves (every item of that `type`, computed, never stored). Custom shelves are tags: an item can be on any number of them and stays on Books/Articles too. Same one-writer-per-device scheme as progress (§2.4): each device owns `state/shelves-<deviceId>.json`, readers merge all of them with the local copy, then write the merged result to their own file. Shape:
+```json
+{
+  "version": 1,
+  "shelves": {
+    "s-3fa9c1d2": { "name": "Sci-fi", "order": 1, "updated": "2026-12-03T02:15:03.120Z", "deleted": false }
+  },
+  "members": {
+    "s-3fa9c1d2/dark-age-3503e678": { "in": true, "updated": "2026-12-03T02:16:00.000Z" }
+  }
+}
+```
+- Shelf ids: `s-<8 hex>` random. `name` 1–60 chars, shown with `textContent` only. `order`: number, ascending; ties by name.
+- Merge rule: **per key (each shelf id, each `shelf/item` membership), newest `updated` wins.** Deleting a shelf sets `deleted: true` (a tombstone, kept so the delete wins over older copies); removing an item sets `in: false`. Items that no longer exist in the Library are ignored, not deleted.
+- The worker never reads or writes shelves.
+
+### 2.6 `state/worker-status.json` (PC → app, progress)
+Written only by the worker: on every state change and at most every 20 s while converting (skipped when nothing changed). The app reads it on each sync and every 30 s while the library is visible. Shape:
+```json
+{
+  "version": 1,
+  "state": "idle | converting | error",
+  "message": "",
+  "updated": "2026-12-03T02:15:03Z",
+  "current": { "inbox": "Dark Age.epub", "item": "dark-age-3503e678", "title": "Dark Age",
+               "part": 12, "partsTotal": 56, "progress": 0.21, "etaSeconds": 9800 },
+  "queue": [ { "inbox": "Short.txt", "kind": "article" } ]
+}
+```
+- `progress` 0–1 over the whole item; `etaSeconds` optional (from the running speed). `current` is null when idle. `queue` lists waiting jobs in the order they will run.
+- The app treats a file older than 3 minutes while `state` is `converting` as "PC not responding" (the PC is off or asleep), and shows the status otherwise.
 
 ---
 
