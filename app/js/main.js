@@ -34,6 +34,10 @@ import {
   invalidateToken,
   authStatus,
   preloadAuth,
+  renewalState,
+  renewQuietly,
+  shouldRenew,
+  needsSignInChip,
 } from './auth.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
 import { openStore } from './store.js';
@@ -175,6 +179,36 @@ function showSignIn(show, label = 'Sign in to sync') {
   }
 }
 
+/** The chip after a token problem: hidden while the next tap can still renew quietly. */
+function promptSignIn() {
+  showSignIn(needsSignInChip(authStatus()));
+}
+
+let lastRenewAt = null;
+
+// Taps that never start a quiet renewal: the player (controls, reader), sheets (Settings' Sign
+// in / Sign out, Upload: their own sign-in, or a sign-out the renewal must not undo), the chip
+// (an interactive sign-in), and the library's play buttons (audio starts in that tap).
+const NO_RENEW_TAPS = '#controls, #reader, #sheet-host, #btn-signin, button.lib-play';
+
+/**
+ * Capture-phase click on the whole page: a tap renews an expiring token quietly (prompt 'none',
+ * inside the gesture as iOS requires). Never preventDefault: the tap does its own job too.
+ * Skipped while audio plays (a popup could interrupt it) and offline (it would only show an
+ * error popup). Success emits from auth.js and the normal sync follows (onAuthChange); failure
+ * emits with renewFailed, which brings the chip back without a toast.
+ */
+function onAnyTap(e) {
+  const skip =
+    navigator.onLine === false ||
+    Boolean(app.session?.player?.playing) ||
+    Boolean(e.target?.closest?.(NO_RENEW_TAPS));
+  const now = Date.now();
+  if (!shouldRenew(renewalState(), now, lastRenewAt, skip)) return;
+  lastRenewAt = now;
+  renewQuietly();
+}
+
 function onSignInTap() {
   // Nothing may be awaited before this call: iOS opens the Google popup only inside the tap.
   getAccessToken({ interactive: true }).then((token) => {
@@ -194,7 +228,7 @@ function onSignInTap() {
 /** Sign-in and missing-folder errors get their own UI; returns true when handled. */
 function handleDriveError(e) {
   if (e?.auth) {
-    showSignIn(true);
+    promptSignIn();
     return true;
   }
   if (e?.code === 'no-layout') {
@@ -253,9 +287,10 @@ async function runSync() {
   app.syncing = (async () => {
     try {
       if (isDrive()) {
-        // Playback never needs a token; without one, show the chip and use what is stored.
+        // Playback never needs a token; without one, use what is stored. The chip shows only
+        // when the next tap cannot renew the token quietly (needsSignInChip).
         if (!(await getAccessToken({ interactive: false }))) {
-          showSignIn(true);
+          promptSignIn();
           return;
         }
         showSignIn(false);
@@ -286,7 +321,7 @@ async function runSync() {
       if (result.quotaExceeded) {
         toast('This device is out of storage. Finished items are removed after 7 days; free space to download more.', 8000);
       } else if (result.failed.some((f) => f.error?.auth)) {
-        showSignIn(true);
+        promptSignIn();
       } else if (result.failed.length) {
         console.warn('sync failures', result.failed);
         toast(`Could not download ${result.failed.length} item(s); will retry.`);
@@ -808,7 +843,7 @@ function scheduleProgressSync(session, delay) {
   session.syncTimer = setTimeout(() => {
     syncProgress(app.source, app.progress).catch((e) => {
       console.warn('progress sync failed', e);
-      if (e?.auth) showSignIn(true);
+      if (e?.auth) promptSignIn();
     });
   }, delay);
 }
@@ -903,11 +938,14 @@ function mountLibraryHeader() {
       email = s.email;
       if (s.signedIn) {
         showSignIn(false);
-        runSync(); // single-flight; covers a sign-in from Settings after the token expired
+        runSync(); // single-flight; covers a sign-in from Settings or a quiet renewal
       } else {
-        showSignIn(true);
+        promptSignIn();
       }
     });
+    document.addEventListener('click', onAnyTap, { capture: true });
+    // The token client must exist before the first tap for a quiet renewal to run in it.
+    if (account()) preloadAuth();
   }
 }
 
@@ -986,6 +1024,8 @@ async function boot() {
     else app.session?.save?.({ remote: 'now' });
   });
   window.addEventListener('pagehide', () => app.session?.save?.());
+  // Launched offline, the Google script failed to load; coming back online retries it.
+  window.addEventListener('online', () => runSync());
   route();
   runSync();
   startStatusPolling();

@@ -6,13 +6,22 @@
 //   loaded on demand, once) so that a tap can call requestAccessToken() synchronously;
 // - the token (about 1 h) is cached in localStorage `anagnostes.auth` as
 //   {token, expiresAt, email?, name?} and handed out only while it has >= 2 min left;
-// - the email (from Drive `about`, allowed under drive.file) is the next sign-in's login_hint.
+// - the email (from Drive `about`, allowed under drive.file) is the next sign-in's login_hint;
+// - renewal rides on the user's next tap (main.js calls renewQuietly() from a capture listener
+//   when shouldRenew() says so): a second token client asks with prompt 'none', so a
+//   still-granted account gets a token with no chooser. A failure only shows the chip.
 // Tokens are never logged.
 
 export const GIS_SRC = 'https://accounts.google.com/gsi/client';
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 /** A cached token is used only while it has at least this long to live. */
 export const MIN_TOKEN_LIFE_MS = 2 * 60 * 1000;
+/** A tap renews the token once it has less than this left (or none). */
+export const RENEW_BEFORE_MS = 10 * 60 * 1000;
+/** At most one quiet renewal per this long. */
+export const RENEW_INTERVAL_MS = 5 * 60 * 1000;
+/** A quiet request with no answer after this has failed (else the chip would never show). */
+export const QUIET_TIMEOUT_MS = 60 * 1000;
 const KEY = 'anagnostes.auth';
 const ABOUT_URL = `https://www.googleapis.com/drive/v3/about?fields=${encodeURIComponent('user(emailAddress,displayName)')}`;
 
@@ -26,10 +35,56 @@ const ABOUT_URL = `https://www.googleapis.com/drive/v3/about?fields=${encodeURIC
  * 'scope-denied'  signed in but Drive access was unticked
  * 'no-client'     no client id configured
  * 'signed-out'    signOut() ran while waiting
- * @typedef {'not-ready'|'load-failed'|'popup-closed'|'popup-blocked'|'denied'|'scope-denied'|'no-client'|'signed-out'|null} AuthReason
+ * 'quiet-failed'  a quiet renewal (prompt 'none') gave no token: show the chip, no message
+ * @typedef {'not-ready'|'load-failed'|'popup-closed'|'popup-blocked'|'denied'|'scope-denied'|'no-client'|'signed-out'|'quiet-failed'|null} AuthReason
  */
 
-/** @typedef {{signedIn:boolean, email:string|null, name:string|null, ready:boolean, reason:AuthReason}} AuthStatus */
+/**
+ * renewFailed: a quiet renewal failed since the last token, so only a sign-in tap can help.
+ * Kept in the stored record, so a revoked grant does not retry a failing popup every launch.
+ * @typedef {{signedIn:boolean, email:string|null, name:string|null, ready:boolean, reason:AuthReason,
+ *   renewFailed:boolean}} AuthStatus
+ */
+
+/**
+ * account: a remembered, not signed-out account (needed for login_hint); expiresAt: the cached
+ * token's expiry or null; ready: the token client exists; pending: a quiet renewal is out.
+ * @typedef {{account:boolean, expiresAt:number|null, ready:boolean, pending:boolean, failed:boolean}} RenewalState
+ */
+
+/**
+ * Should this tap start a quiet renewal? Pure, so the rules are testable.
+ * @param {RenewalState} state
+ * @param {number} now  ms
+ * @param {number|null} lastAttempt  ms of the last quiet attempt, null if none
+ * @param {boolean} targetExcluded  main.js skips this tap: player, reader, sheets, the
+ *   sign-in chip, play buttons, while audio plays, or offline (no popup may compete with them)
+ * @returns {boolean}
+ */
+export function shouldRenew(state, now, lastAttempt, targetExcluded) {
+  if (targetExcluded || !state?.account || !state.ready || state.pending || state.failed) return false;
+  if (Number.isFinite(lastAttempt) && now - lastAttempt < RENEW_INTERVAL_MS) return false;
+  const left = Number.isFinite(state.expiresAt) ? state.expiresAt - now : -Infinity;
+  return left < RENEW_BEFORE_MS;
+}
+
+/**
+ * Show "Sign in to sync"? Not for a known account whose token merely expired: the next tap
+ * renews it quietly. Only when no account is known (or it signed out), that renewal failed, or
+ * the Google script could not load (no renewal can run).
+ * @param {{signedIn:boolean, email:string|null, renewFailed?:boolean, reason?:AuthReason}} status
+ * @returns {boolean}
+ */
+export function needsSignInChip(status) {
+  if (!status || status.signedIn) return false;
+  // Offline, a failed script load is expected and says nothing about the sign-in.
+  const offline = globalThis.navigator?.onLine === false;
+  return (
+    !status.email ||
+    Boolean(status.renewFailed) ||
+    (status.reason === 'load-failed' && !offline)
+  );
+}
 
 let gisPromise = null;
 
@@ -72,20 +127,38 @@ export function loadGisScript(doc = globalThis.document) {
 export class Auth {
   /**
    * @param {{clientId: string, storage?: Storage, loadGis?: () => Promise<any>,
-   *   fetch?: typeof fetch, now?: () => number}} o
+   *   fetch?: typeof fetch, now?: () => number,
+   *   setTimer?: (fn: () => void, ms: number) => any, clearTimer?: (id: any) => void}} o
    */
-  constructor({ clientId, storage = safeLocalStorage(), loadGis = () => loadGisScript(), fetch = globalThis.fetch?.bind(globalThis), now = () => Date.now() }) {
+  constructor({
+    clientId,
+    storage = safeLocalStorage(),
+    loadGis = () => loadGisScript(),
+    fetch = globalThis.fetch?.bind(globalThis),
+    now = () => Date.now(),
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (id) => clearTimeout(id),
+  }) {
     this.clientId = clientId;
     this._storage = storage;
     this._loadGis = loadGis;
     this._fetch = fetch;
     this._now = now;
+    this._setTimer = setTimer;
+    this._clearTimer = clearTimer;
     this._google = null;
-    this._client = null;
+    this._client = null; // interactive (prompt '')
+    this._quietClient = null; // quiet renewal (prompt 'none'): its own callbacks and waiters
     this._loading = null;
     this._loadFailed = false;
     this._waiting = [];
     this._listeners = new Set();
+    /** @type {{epoch:number, waiters:Function[], timer:any}|null} the quiet renewal in flight */
+    this._quiet = null;
+    // signOut() bumps the epoch; an answer to a request made before it is ignored, so a
+    // renewal started by the Sign out tap itself cannot sign the user back in.
+    this._epoch = 0;
+    this._interactiveEpoch = -1;
     /** @type {AuthReason} */
     this.reason = null;
   }
@@ -123,20 +196,41 @@ export class Auth {
   // ---- state --------------------------------------------------------------------------------
   /** @returns {AuthStatus} */
   status() {
-    const rec = this._record();
+    const acct = this.account();
     return {
       signedIn: Boolean(this._validToken()),
-      email: rec?.email ?? null,
-      name: rec?.name ?? null,
+      email: acct?.email ?? null,
+      name: acct?.name ?? null,
       ready: Boolean(this._client),
       reason: this.reason,
+      renewFailed: this._renewFailed(),
     };
   }
 
-  /** @returns {{email:string, name:string|null}|null} the last signed-in account (kept after the token expires) */
+  _renewFailed() {
+    return Boolean(this._record()?.renewFailed);
+  }
+
+  /**
+   * The last signed-in account (kept after the token expires; null after signOut, although its
+   * email stays stored as the next sign-in's login_hint).
+   * @returns {{email:string, name:string|null}|null}
+   */
   account() {
     const rec = this._record();
-    return rec?.email ? { email: rec.email, name: rec.name ?? null } : null;
+    return rec?.email && !rec.signedOut ? { email: rec.email, name: rec.name ?? null } : null;
+  }
+
+  /** @returns {RenewalState} */
+  renewalState() {
+    const rec = this._record();
+    return {
+      account: Boolean(this.account()),
+      expiresAt: rec?.token && Number.isFinite(rec.expiresAt) ? rec.expiresAt : null,
+      ready: Boolean(this._quietClient),
+      pending: Boolean(this._quiet) || this._waiting.length > 0,
+      failed: this._renewFailed(),
+    };
   }
 
   /**
@@ -173,13 +267,18 @@ export class Auth {
         .then((google) => {
           this._init(google);
           this._loadFailed = false;
+          if (this.reason === 'load-failed') this.reason = null;
           this._emit();
           return true;
         })
         .catch((e) => {
           console.warn('Google sign-in unavailable:', e?.message ?? e);
+          const first = !this._loadFailed;
           this._loadFailed = true;
+          this.reason = 'load-failed';
           this._loading = null;
+          // Once per failure streak: the chip's own preload retries, and must not loop here.
+          if (first) this._emit();
           return false;
         });
     }
@@ -188,12 +287,18 @@ export class Auth {
 
   _init(google) {
     this._google = google;
+    const base = { client_id: this.clientId, scope: DRIVE_SCOPE };
     this._client = google.accounts.oauth2.initTokenClient({
-      client_id: this.clientId,
-      scope: DRIVE_SCOPE,
+      ...base,
       prompt: '',
       callback: (resp) => this._onToken(resp),
       error_callback: (err) => this._onError(err),
+    });
+    this._quietClient = google.accounts.oauth2.initTokenClient({
+      ...base,
+      prompt: 'none',
+      callback: (resp) => this._onQuietToken(resp),
+      error_callback: () => this._onQuietError(),
     });
   }
 
@@ -204,15 +309,15 @@ export class Auth {
     for (const resolve of waiting) resolve(token);
   }
 
-  _onToken(resp) {
-    if (!resp || resp.error || !resp.access_token) {
-      this._settle(null, 'denied');
-      return;
-    }
+  /**
+   * Check a token response and cache it (dropping renewFailed and signedOut).
+   * @returns {{token:string}|{reason:AuthReason}}
+   */
+  _accept(resp) {
+    if (!resp || resp.error || !resp.access_token) return { reason: 'denied' };
     const oauth2 = this._google?.accounts?.oauth2;
     if (typeof oauth2?.hasGrantedAllScopes === 'function' && !oauth2.hasGrantedAllScopes(resp, DRIVE_SCOPE)) {
-      this._settle(null, 'scope-denied');
-      return;
+      return { reason: 'scope-denied' };
     }
     const prev = this._record();
     const secs = Number(resp.expires_in);
@@ -223,14 +328,66 @@ export class Auth {
       name: prev?.name,
     };
     this._write(rec);
-    this._settle(rec.token, null);
+    return { token: rec.token };
+  }
+
+  _onToken(resp) {
+    if (this._interactiveEpoch !== this._epoch) return; // asked before a sign-out
+    const r = this._accept(resp);
+    if (!('token' in r)) {
+      this._settle(null, r.reason);
+      return;
+    }
+    this._settle(r.token, null);
     this._emit();
-    this._fetchAccount(rec.token);
+    this._fetchAccount(r.token);
   }
 
   _onError(err) {
+    if (this._interactiveEpoch !== this._epoch) return;
     const type = err?.type;
     this._settle(null, type === 'popup_closed' ? 'popup-closed' : type === 'popup_failed_to_open' ? 'popup-blocked' : 'denied');
+  }
+
+  _onQuietToken(resp) {
+    const q = this._quiet;
+    if (!q || q.epoch !== this._epoch) return; // timed out, superseded, or signed out since
+    const r = this._accept(resp);
+    this._endQuiet(q, 'token' in r ? r.token : null);
+  }
+
+  _onQuietError() {
+    const q = this._quiet;
+    if (q && q.epoch === this._epoch) this._endQuiet(q, null);
+  }
+
+  /**
+   * Finish a quiet renewal. A failure (incl. interaction_required, a popup error, or no answer
+   * in time) is silent: reason 'quiet-failed', renewFailed stored, and an emit so the chip shows.
+   */
+  _endQuiet(q, token) {
+    if (this._quiet !== q) return;
+    this._quiet = null;
+    this._clearTimer(q.timer);
+    if (token) {
+      this.reason = null;
+    } else {
+      this.reason = 'quiet-failed';
+      const rec = this._record();
+      if (rec?.email) this._write({ ...rec, renewFailed: true });
+    }
+    for (const resolve of q.waiters) resolve(token);
+    this._emit();
+    if (token) this._fetchAccount(token);
+  }
+
+  /** Forget the quiet request in flight without counting it as failed; its answer is ignored. */
+  _dropQuiet() {
+    const q = this._quiet;
+    if (!q) return;
+    this._quiet = null;
+    this._clearTimer(q.timer);
+    for (const resolve of q.waiters) resolve(null);
   }
 
   /** Email + name for the settings sheet and login_hint; a different account may have been picked. */
@@ -276,11 +433,38 @@ export class Auth {
       this.preload();
       return Promise.resolve(null);
     }
+    // The user asked for sign-in: this request supersedes a quiet one still out (they never
+    // share a tap: main.js does not renew on taps that can sign in, i.e. the chip and sheets).
+    this._dropQuiet();
     this.reason = null;
+    this._interactiveEpoch = this._epoch;
     const result = new Promise((resolve) => this._waiting.push(resolve));
-    const hint = this._record()?.email;
+    const hint = this._record()?.email; // kept after signOut too
     // Nothing is awaited before this line: the popup must open inside the user's tap.
     this._client.requestAccessToken(hint ? { prompt: '', login_hint: hint } : { prompt: '' });
+    return result;
+  }
+
+  /**
+   * Renew the token without a chooser, via a second token client with prompt 'none'. Must be
+   * called synchronously inside a tap (iOS opens popups only there); the caller decides when
+   * (shouldRenew). Resolves the new token, or null with reason 'quiet-failed' (never a toast);
+   * no answer within QUIET_TIMEOUT_MS counts as a failure.
+   * @returns {Promise<string|null>}
+   */
+  renewQuietly() {
+    const hint = this.account()?.email;
+    if (!hint || !this._quietClient || this._quiet) return Promise.resolve(null);
+    const q = { epoch: this._epoch, waiters: [], timer: null };
+    this._quiet = q;
+    const result = new Promise((resolve) => q.waiters.push(resolve));
+    q.timer = this._setTimer(() => this._endQuiet(q, null), QUIET_TIMEOUT_MS);
+    try {
+      this._quietClient.requestAccessToken({ prompt: 'none', login_hint: hint });
+    } catch (e) {
+      console.warn('quiet sign-in renewal failed', e?.message ?? e);
+      this._endQuiet(q, null);
+    }
     return result;
   }
 
@@ -297,10 +481,15 @@ export class Auth {
    * Forget the token on this device. Deliberately NOT revoked with Google: a revoke cancels the
    * owner's whole grant to the Cloud project, which also signs the PC worker out (its refresh
    * token dies with it). To remove access everywhere, use myaccount.google.com/permissions.
+   * The email stays stored (marked signedOut) only as the next sign-in's login_hint: account()
+   * is null and no quiet renewal runs until the user signs in again.
    */
   signOut() {
+    this._epoch++;
+    this._dropQuiet();
     this._settle(null, 'signed-out');
-    this._write(null);
+    const rec = this._record();
+    this._write(rec?.email ? { email: rec.email, name: rec.name ?? null, signedOut: true } : null);
     this._emit();
   }
 }
@@ -332,7 +521,7 @@ export function getAccessToken(o) {
   return current ? current.getAccessToken(o) : Promise.resolve(null);
 }
 
-/** Revoke and forget the token. */
+/** Forget the token on this device (not revoked; see Auth.signOut). */
 export function signOut() {
   current?.signOut();
 }
@@ -356,7 +545,19 @@ export function invalidateToken() {
 export function authStatus() {
   return current
     ? current.status()
-    : { signedIn: false, email: null, name: null, ready: false, reason: 'no-client' };
+    : { signedIn: false, email: null, name: null, ready: false, reason: 'no-client', renewFailed: false };
+}
+
+/** @returns {RenewalState} */
+export function renewalState() {
+  return current
+    ? current.renewalState()
+    : { account: false, expiresAt: null, ready: false, pending: false, failed: false };
+}
+
+/** Quiet renewal inside a tap (see Auth.renewQuietly). @returns {Promise<string|null>} */
+export function renewQuietly() {
+  return current ? current.renewQuietly() : Promise.resolve(null);
 }
 
 /** Load the Google script ahead of a sign-in tap. @returns {Promise<boolean>} */
