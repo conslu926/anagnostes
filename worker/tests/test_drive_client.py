@@ -369,3 +369,104 @@ def test_permanent_error_classification():
               _err(403, "rateLimitExceeded"), _err(403, "userRateLimitExceeded"),
               TransportError("offline"), OSError("reset")):  # fmt: skip
         assert not is_permanent_error(e)
+
+
+def test_raw_http_does_not_treat_308_as_a_redirect():
+    # Drive answers each chunk of a resumable upload with 308 "Resume Incomplete". If httplib2
+    # follows it as a redirect, every file larger than one chunk fails with
+    # RedirectMissingLocation (seen with a 1.5 h book in Step 6).
+    from anagnostes.drive.client import _raw_http
+
+    http = _raw_http()
+    assert 308 not in http.redirect_codes
+    assert 301 in http.redirect_codes and 302 in http.redirect_codes
+    assert http.timeout == 120
+
+
+def test_multi_chunk_upload_survives_308_resume_incomplete():
+    # End to end through httplib2's own redirect handling: a fake server that answers the
+    # first chunk with 308 (no Location) and the second with 200.
+    import http.server
+    import threading
+
+    import httplib2
+    from googleapiclient.http import HttpRequest, MediaInMemoryUpload
+
+    from anagnostes.drive.client import _raw_http
+
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):  # keep test output quiet
+            pass
+
+        def _body(self) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+
+        def do_POST(self):  # start of the resumable session
+            self._body()
+            hits.append("start")
+            self.send_response(200)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/session")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_PUT(self):
+            rng = self.headers.get("Content-Range", "")
+            self._body()
+            hits.append(rng)
+            if len(hits) == 2:  # "start", then the first chunk: more to come
+                self.send_response(308)
+                self.send_header("Range", "bytes=0-262143")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                body = b'{"id": "abc"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        media = MediaInMemoryUpload(b"x" * 524288, mimetype="audio/mpeg", chunksize=262144,
+                                    resumable=True)  # fmt: skip
+        req = HttpRequest(
+            _raw_http(timeout=10),
+            lambda resp, content: content,
+            f"http://127.0.0.1:{srv.server_port}/upload?uploadType=resumable",
+            method="POST",
+            body="{}",
+            headers={"content-type": "application/json"},
+            resumable=media,
+        )
+        resp = None
+        while resp is None:
+            _, resp = req.next_chunk()
+        assert b"abc" in resp
+        assert len([h for h in hits if h != "start"]) == 2
+
+        # The same upload through a plain httplib2.Http (308 counted as a redirect) fails.
+        import pytest
+
+        hits.clear()
+        media2 = MediaInMemoryUpload(b"x" * 524288, mimetype="audio/mpeg", chunksize=262144,
+                                     resumable=True)  # fmt: skip
+        req2 = HttpRequest(
+            httplib2.Http(timeout=10),
+            lambda resp, content: content,
+            f"http://127.0.0.1:{srv.server_port}/upload?uploadType=resumable",
+            method="POST",
+            body="{}",
+            headers={"content-type": "application/json"},
+            resumable=media2,
+        )
+        with pytest.raises(httplib2.RedirectMissingLocation):
+            while req2.next_chunk()[1] is None:
+                pass
+    finally:
+        srv.shutdown()

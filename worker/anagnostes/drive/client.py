@@ -74,6 +74,19 @@ class DriveFile:
         return self.mime_type == FOLDER_MIME
 
 
+def _raw_http(timeout: float = 120) -> Any:
+    """The httplib2 connection for Drive, set up like googleapiclient.http.build_http():
+    - an explicit timeout (httplib2's default waits forever on a dead connection);
+    - 308 is NOT a redirect. Drive answers every chunk of a resumable upload but the last with
+      308 "Resume Incomplete"; treated as a redirect it fails with RedirectMissingLocation, so
+      any file larger than one chunk (CHUNK) could never be uploaded."""
+    import httplib2
+
+    http = httplib2.Http(timeout=timeout)
+    http.redirect_codes = set(http.redirect_codes) - {308}
+    return http
+
+
 def _q(name: str) -> str:
     """Quote a value for a Drive query string."""
     return "'" + name.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -155,11 +168,9 @@ class Drive:
     def connect(cls, creds: Any, layout_cache: Path | None = None,
                 token_file: Path | None = None) -> Drive:  # fmt: skip
         import google_auth_httplib2
-        import httplib2
         from googleapiclient.discovery import build
 
-        # An explicit timeout: httplib2's default waits forever on a dead connection.
-        http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=120))
+        http = google_auth_httplib2.AuthorizedHttp(creds, http=_raw_http())
         svc = build("drive", "v3", http=http, cache_discovery=False)
         return cls(svc, layout_cache, creds=creds, token_file=token_file)
 
