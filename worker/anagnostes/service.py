@@ -58,6 +58,7 @@ from anagnostes.inputs import parse_hints
 from anagnostes.models import ItemHints
 from anagnostes.scheduler import ARTICLE, BOOK, Scheduler, guess_priority, pdf_page_count
 from anagnostes.status import STATUS_FILE, State, StatusWriter
+from anagnostes.text import app_pronounce
 from anagnostes.worker_status import RateEstimator, WorkerStatus
 
 log = logging.getLogger(__name__)
@@ -70,6 +71,10 @@ _PROGRESS = re.compile(r"part (\d+)/(\d+): (\d+)/(\d+) sentences")
 _JOB_FILE = "job.json"
 _RECENT_FILE = "recent.json"
 _PARTIAL_DIR = "partial"
+_FIXES_FILE = "pronunciations-app.json"  # the app's fixes as this job first saw them
+# A failure to reach Google this soon after start (the network is often not up yet after boot)
+# is logged but not shown as an error, unless Drive has answered since (ARCHITECTURE.md §2.6).
+STARTUP_GRACE_S = 120.0
 
 
 class DriveLike(Protocol):
@@ -84,6 +89,8 @@ class DriveLike(Protocol):
     def upload_partial(self, item_id: str, files: list[Path], manifest: dict | None) -> bool: ...
     def retract_partial(self, item_id: str) -> bool: ...
     def put_state_file(self, name: str, data: bytes) -> None: ...
+    def list_state_files(self, prefix: str) -> list[DriveFile]: ...
+    def read_file(self, file_id: str) -> bytes: ...
 
 
 class RequestError(Exception):
@@ -223,6 +230,76 @@ def _link_or_copy(src: Path, tmp: Path, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
+# ---- reusing unchanged parts on a reconversion (§2.3) --------------------------------------------
+def _md5_file(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class LibraryParts:
+    """pipeline.OldFiles over `Library/<id>/`: the published files of the item being
+    reconverted, checked by size and md5 against what Drive reports. Any Drive failure only
+    means "not available" (the part is synthesised), and after one the rest are not tried, so
+    an outage costs one round of retries, not one per part."""
+
+    def __init__(self, drive: DriveLike, item_id: str) -> None:
+        self._drive = drive
+        self._item_id = item_id
+        self._listing: dict[str, DriveFile] | None = None
+        self._broken = False
+
+    def _remote(self, name: str) -> DriveFile | None:
+        if self._broken:
+            return None
+        if self._listing is None:
+            try:
+                self._listing = {f.name: f for f in self._drive.item_files(self._item_id)}
+            except Exception as e:  # noqa: BLE001
+                self._give_up("listing", e)
+                return None
+        return self._listing.get(name)
+
+    def _give_up(self, what: str, e: BaseException) -> None:
+        self._broken = True
+        log.info("Library/%s: %s failed (%s: %s); unchanged parts are synthesized again",
+                 self._item_id, what, type(e).__name__, e)  # fmt: skip
+
+    @staticmethod
+    def _same(remote: DriveFile, path: Path) -> bool:
+        if remote.size is None or path.stat().st_size != remote.size:
+            return False
+        return remote.md5 is None or _md5_file(path) == remote.md5
+
+    def matches(self, name: str, path: Path) -> bool:
+        remote = self._remote(name)
+        try:
+            return remote is not None and self._same(remote, path)
+        except OSError:
+            return False
+
+    def fetch(self, name: str, dest: Path) -> bool:
+        remote = self._remote(name)
+        if remote is None:
+            return False
+        try:
+            self._drive.download(remote.id, dest)
+        except Exception as e:  # noqa: BLE001
+            self._give_up(f"downloading {name}", e)
+            return False
+        try:
+            if self._same(remote, dest):
+                return True
+        except OSError:
+            pass
+        log.info("Library/%s/%s does not match what Drive reports; synthesizing that part",
+                 self._item_id, name)  # fmt: skip
+        dest.unlink(missing_ok=True)
+        return False
+
+
 # ---- the service ---------------------------------------------------------------------------------
 class Service:
     def __init__(self, cfg: Config, connect: Callable[[], DriveLike] | None = None, *,
@@ -262,6 +339,8 @@ class Service:
         self._handled: set[str] = set()  # finished jobs whose original could not be removed
         self._auth_msg: str | None = None
         self._cleaned = False
+        self._started = clock()
+        self._drive_answered = False  # ends the start-up grace early
         # Drive work that must not hold up synthesis, each on its own connection when threaded.
         self._uploads = SideWorker("partial-uploads", self._connect, threaded=threaded,
                                    shared=lambda: self.drive)  # fmt: skip
@@ -427,8 +506,16 @@ class Service:
         self._bump_backoff()
         log.warning("%s failed (%s: %s); retrying in %.0f s",
                     what, type(e).__name__, e, self.backoff)  # fmt: skip
-        if not quiet:
-            self._set_status("error", message=f"Google Drive unreachable: {what}; will retry")
+        if quiet:
+            return
+        if self._in_grace():
+            # Just started (e.g. at logon, before the network is up): not an error yet.
+            self._set_status("idle")
+            return
+        self._set_status("error", message=f"Google Drive unreachable: {what}; will retry")
+
+    def _in_grace(self) -> bool:
+        return not self._drive_answered and self._clock() - self._started < STARTUP_GRACE_S
 
     def _ensure_drive(self) -> DriveLike | None:
         if self.drive is None:
@@ -444,6 +531,7 @@ class Service:
             self._drive_problem("checking the Drive folders", e)
             return None
         self._auth_msg = None
+        self._drive_answered = True
         return self.drive
 
     # ---- scanning ------------------------------------------------------------------------------
@@ -744,12 +832,15 @@ class Service:
 
         fetched = self._fetch(drive, job)
         try:
+            old_files = None
             if job.is_reconvert:
                 source, hints, title = self._prepare_reconvert(drive, job, fetched)
+                old_files = LibraryParts(drive, job.reconvert_of or "")
             else:
                 hints, clean = parse_hints(job.name)  # the Inbox name, not the local copy's
                 source, title = fetched, (Path(clean).stem.strip() or None)
-            result = self._call_convert(source, hints, title, job)
+            fixes = self._app_fixes(drive, job)
+            result = self._call_convert(source, hints, title, job, fixes, old_files)
         except (_DriveTrouble, _ItemFault, KeyboardInterrupt):
             raise
         except FetchError as e:
@@ -783,8 +874,53 @@ class Service:
         log.warning("%s: %s; try %d, next in %.0f min", job.name, e, attempts, delay / 60)
         return True
 
-    def _call_convert(self, source: Path, hints: ItemHints, title: str | None,
-                      job: InboxJob) -> Any:  # fmt: skip
+    # ---- pronunciation fixes from the app (§2.7) ------------------------------------------------
+    def _app_fixes(self, drive: DriveLike, job: InboxJob) -> app_pronounce.Entries:
+        """The app's fixes for this job: read from Drive when the job first converts and kept
+        in its folder, so a book paused for an article or a retry resumes with the same text
+        (a changed plan would start the book over). Never raises."""
+        snapshot = self._job_dir(job) / _FIXES_FILE
+        if snapshot.is_file():
+            return app_pronounce.load_cache(snapshot)
+        fixes = self._merge_app_fixes(drive)
+        try:
+            app_pronounce.save_cache(snapshot, fixes)
+        except OSError as e:
+            log.info("Cannot keep the pronunciation fixes for %s (%s)", job.name, e)
+        return fixes
+
+    def _merge_app_fixes(self, drive: DriveLike) -> app_pronounce.Entries:
+        """Every device's `state/pronunciations-*.json` merged with the last good merge (the
+        worker's local copy), which is saved again; just that copy when Drive cannot be read."""
+        cache = self.cfg.app_pronunciations
+        known = app_pronounce.load_cache(cache)
+        try:
+            found = []
+            for f in drive.list_state_files(app_pronounce.PREFIX):
+                if not f.name.endswith(".json"):
+                    continue
+                try:
+                    data = drive.read_file(f.id)
+                except Exception as e:
+                    if is_not_found(e):  # deleted since the listing
+                        continue
+                    raise
+                found.append(app_pronounce.parse_bytes(data, f"state/{f.name}"))
+        except Exception as e:  # noqa: BLE001 - fixes are an extra; never hold up a job
+            log.info("Could not read the app's pronunciation fixes (%s: %s); using the last "
+                     "ones read (%d)", type(e).__name__, e, len(known))  # fmt: skip
+            return known
+        merged = app_pronounce.merge(known, *found)
+        if cache is not None and merged != known:
+            try:
+                app_pronounce.save_cache(cache, merged)
+            except OSError as e:
+                log.warning("Cannot save %s (%s)", cache, e)
+        return merged
+
+    def _call_convert(self, source: Path, hints: ItemHints, title: str | None, job: InboxJob,
+                      fixes: app_pronounce.Entries | None = None,
+                      old_files: Any = None) -> Any:  # fmt: skip
         convert = self._convert_fn
         if convert is None:
             from anagnostes.pipeline import convert_item as convert
@@ -814,6 +950,8 @@ class Service:
             title_hint=title,
             on_plan=self._plan_seen,
             on_partial=(lambda p: self._partial_ready(job, p)) if partial else None,
+            app_pronunciations=fixes,
+            old_files=old_files,
         )
 
     # ---- listening while converting (§2.1 "Converting items") ---------------------------------

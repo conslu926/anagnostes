@@ -34,6 +34,7 @@ from .models import (
 TIME_DECIMALS = 2
 _COVER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.jpg$")
 _COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+_PART_HASH = re.compile(r"^[0-9a-f]{16}$")
 
 
 def part_filenames(index: int, total_parts: int) -> tuple[str, str]:
@@ -162,6 +163,7 @@ def manifest_dict(
                 "audio": part_filenames(p.index, total)[0],
                 "timing": part_filenames(p.index, total)[1],
                 "duration": round(p.duration, 1),
+                **({"hash": p.hash} if p.hash else {}),
             }
             for p in parts
         ],
@@ -230,6 +232,8 @@ def validate_manifest(obj: Any, sentence_counts: dict[int, int] | None = None) -
             total += d
         if not isinstance(p.get("title"), str):
             errs.append(f"part {n}: title must be a string")
+        if "hash" in p and not (isinstance(p["hash"], str) and _PART_HASH.match(p["hash"])):
+            errs.append(f"part {n}: hash must be 16 hex characters")
     td = obj.get("totalDuration")
     if not isinstance(td, (int, float)) or abs(td - total) > 0.05 * max(1, len(parts)) + 0.1:
         errs.append(f"'totalDuration' must equal the sum of part durations ({total:.1f})")

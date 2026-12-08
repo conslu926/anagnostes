@@ -168,8 +168,25 @@ class FakeDrive:
         self._call("item_files")
         folder = f"Library/{item_id}" + (f"/{subfolder}" if subfolder else "")
         return [
-            DriveFile(f.id, f.name, len(f.data)) for f in self.files.values() if f.folder == folder
+            DriveFile(f.id, f.name, len(f.data), md5=hashlib.md5(f.data).hexdigest())
+            for f in self.files.values()
+            if f.folder == folder
         ]
+
+    def list_state_files(self, prefix: str) -> list[DriveFile]:
+        self._call("list_state_files")
+        return [
+            DriveFile(f.id, f.name, len(f.data))
+            for f in self.files.values()
+            if f.folder == "state" and f.name.startswith(prefix)
+        ]
+
+    def read_file(self, file_id: str) -> bytes:
+        self._call("read_file")
+        f = self.files.get(file_id)
+        if f is None:
+            raise http_error(404)
+        return f.data
 
 
 def http_error(status: int, reason: str | None = None) -> HttpError:
@@ -210,7 +227,8 @@ class FakeConvert:
         return PartialItem(item_id, "c1", files, manifest if k else None, k, total)
 
     def __call__(self, source, hints, cfg, out_root, *, should_yield, progress, title_hint,
-                 on_plan=None, on_partial=None):  # fmt: skip
+                 on_plan=None, on_partial=None, app_pronunciations=None,
+                 old_files=None):  # fmt: skip
         source = Path(source)
         item_id = fake_item_id(source, title_hint)
         out = Path(out_root) / item_id
@@ -218,6 +236,7 @@ class FakeConvert:
             "name": source.name, "path": source, "hints": dataclasses.replace(hints),
             "title": title_hint,
             "id": item_id, "had_manifest": (out / "manifest.json").is_file(), "made": [],
+            "fixes": app_pronunciations, "old_files": old_files,
         })  # fmt: skip
         if source.name in self.errors:
             raise self.errors[source.name]
@@ -282,6 +301,7 @@ def env(tmp_path):
         local_inbox=local,
         poll_interval_s=30.0,
         gpu_unload_idle_s=600.0,
+        app_pronunciations=tmp_path / "state" / "pronunciations-app.json",
     )
     drive = FakeDrive()
     clock = Clock()
@@ -1293,3 +1313,193 @@ def test_startup_cleanup_never_takes_down_a_book_a_live_job_owns(env):
     assert not old.exists() and not stale.exists() and live.exists()
     assert env.drive.manifest("dark-age-3503e678") is not None  # owned by the live job
     assert env.drive.manifest("other-12345678") is None  # nobody owns it: taken down
+
+
+# ---- start-up grace (ARCHITECTURE §2.6) -----------------------------------------------------------
+def test_startup_grace_hides_an_unreachable_drive_for_two_minutes(env, caplog):
+    from google.auth.exceptions import TransportError
+
+    def connect():
+        raise TransportError("network is unreachable")
+
+    svc = env.make(connect)
+    with caplog.at_level("WARNING"):
+        svc.poll_once()
+    assert status(env)["state"] == "idle" and not status(env).get("message")
+    assert any("network is unreachable" in r.getMessage() for r in caplog.records)  # logged
+    env.clock.t += 119
+    svc.poll_once()
+    assert status(env)["state"] == "idle"
+    env.clock.t += 2  # 121 s after the start: the normal rule applies
+    svc.poll_once()
+    st = status(env)
+    assert st["state"] == "error" and "Google Drive unreachable" in st["message"]
+
+
+def test_startup_grace_never_publishes_error_for_a_folder_check(env):
+    from google.auth.exceptions import TransportError
+
+    env.drive.fail("ensure_layout", TransportError("timed out"), times=2)
+    svc = env.make()
+    svc.poll_once()
+    env.clock.t += 60
+    svc.poll_once()
+    assert all(d["state"] != "error" for d in env.drive.status_writes)
+    assert status(env)["state"] == "idle"
+    env.drive.add("Inbox", "Note.txt", b"Text.\n")
+    env.clock.t += 60
+    svc.poll_once()  # Drive answers: the job runs
+    assert len(env.conv.calls) == 1 and status(env)["state"] == "idle"
+
+
+def test_startup_grace_ends_once_drive_has_answered(env):
+    from google.auth.exceptions import TransportError
+
+    svc = env.make()
+    svc.poll_once()  # Drive answered
+    env.drive.fail("ensure_layout", TransportError("timed out"))
+    env.clock.t += 10
+    svc.poll_once()
+    assert status(env)["state"] == "error"
+    assert env.drive.status_writes[-1]["state"] == "error"
+
+
+def test_startup_grace_does_not_hide_a_sign_in_problem(env):
+    def connect():
+        raise AuthError("no Drive token; run `python -m anagnostes auth`")
+
+    env.make(connect).poll_once()
+    assert status(env)["state"] == "error"
+
+
+# ---- pronunciation fixes from the app (ARCHITECTURE §2.7) -----------------------------------------
+def _fixes_doc(**entries) -> bytes:
+    return json.dumps({"version": 1, "entries": entries}).encode("utf-8")
+
+
+def _fix(say, updated, deleted=False):
+    return {"say": say, "updated": updated, "deleted": deleted}
+
+
+def test_app_fixes_are_merged_cached_and_passed_to_the_job(env, caplog):
+    old, new = "2026-12-08T12:00:00.000Z", "2026-12-08T12:05:00.000Z"
+    env.drive.add("state", "pronunciations-iphone-1a2b3c4d.json", _fixes_doc(**{
+        "en:Mustang": _fix("old", old), "fr:Pléiade": _fix("play ad", old),
+        "en:gone": _fix("x", new, deleted=True),
+    }))  # fmt: skip
+    env.drive.add("state", "pronunciations-ipad-5e6f7a8b.json",
+                  _fixes_doc(**{"en:Mustang": _fix("new", new), "en:bad": "nope"}))  # fmt: skip
+    env.drive.add("state", "pronunciations-pc-00000000.json", b"{not json")
+    env.drive.add("state", "progress-iphone-1a2b3c4d.json", b"{}")  # not a fixes file
+    before = {f.id: f.data for f in env.drive.files.values() if f.folder == "state"}
+    env.drive.add("Inbox", "Note.txt", b"Text.\n")
+    with caplog.at_level("WARNING"):
+        env.make().poll_once()
+    expect = {
+        "en:Mustang": _fix("new", new),
+        "en:gone": _fix("x", new, deleted=True),
+        "fr:Pléiade": _fix("play ad", old),
+    }
+    (call,) = env.conv.calls
+    assert call["fixes"] == expect
+    cache = json.loads(env.cfg.app_pronunciations.read_text(encoding="utf-8"))
+    assert cache == {"version": 1, "entries": expect}
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "pronunciations-pc-00000000.json" in logged and "'en:bad'" in logged
+    after = {f.id: f.data for f in env.drive.files.values() if f.folder == "state"}
+    assert {k: v for k, v in after.items() if k in before} == before  # never written
+    assert {f.name for f in env.drive.files.values() if f.folder == "state"} - {
+        f.name for f in env.drive.files.values() if f.id in before
+    } == {"worker-status.json"}
+
+
+def test_app_fixes_fall_back_to_the_cache_when_drive_fails(env):
+    from google.auth.exceptions import TransportError
+
+    from anagnostes.text import app_pronounce
+
+    cached = {"en:Mustang": _fix("cached", "2026-12-08T12:00:00.000Z")}
+    app_pronounce.save_cache(env.cfg.app_pronunciations, cached)
+    env.drive.add("state", "pronunciations-a.json",
+                  _fixes_doc(**{"en:Rome": _fix("Roam", "2026-12-08T12:00:00.000Z")}))  # fmt: skip
+    env.drive.fail("list_state_files", TransportError("offline"))
+    env.drive.add("Inbox", "Note.txt", b"Text.\n")
+    svc = env.make()
+    svc.poll_once()
+    assert env.conv.calls[0]["fixes"] == cached  # the last good merge
+    env.drive.add("Inbox", "Other.txt", b"More.\n")
+    svc.poll_once()  # Drive answers again: merged with the cache, which is kept
+    assert env.conv.calls[1]["fixes"] == {**cached, **app_pronounce.parse_bytes(
+        env.drive.in_folder("state")["pronunciations-a.json"], "x")}  # fmt: skip
+    assert app_pronounce.load_cache(env.cfg.app_pronunciations) == env.conv.calls[1]["fixes"]
+
+
+def test_a_paused_book_keeps_the_fixes_it_started_with(env):
+    t1, t2 = "2026-12-08T12:00:00.000Z", "2026-12-08T12:05:00.000Z"
+    fid = env.drive.add("state", "pronunciations-a.json", _fixes_doc(**{"en:A": _fix("one", t1)}))
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+
+    def after_part(name, i):
+        if name == "Big Book.epub" and i == 1:
+            env.drive.files[fid].data = _fixes_doc(**{"en:A": _fix("two", t2)})
+            env.drive.add("Inbox", "Short.txt", b"Short article.\n")
+            env.clock.t += 31
+
+    env.conv.after_part = after_part
+    svc = env.make()
+    for _ in range(3):
+        svc.poll_once()
+    says = [(c["name"], c["fixes"]["en:A"]["say"]) for c in env.conv.calls]
+    assert says == [("Big Book.epub", "one"), ("Short.txt", "two"), ("Big Book.epub", "one")]
+
+
+# ---- reusing unchanged parts on a reconvert (ARCHITECTURE §2.3) ----------------------------------
+def test_reconvert_offers_the_library_files_for_reuse(env):
+    from anagnostes.service import LibraryParts
+
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    env.drive.add("Inbox", "Fresh.txt", b"New.\n")
+    env.make().poll_once()
+    env.make().poll_once()
+    by_name = {c["name"]: c for c in env.conv.calls}
+    assert isinstance(by_name["Note.txt"]["old_files"], LibraryParts)
+    assert by_name["Fresh.txt"]["old_files"] is None  # only a reconvert reuses
+
+
+def test_library_parts_fetch_verifies_against_drive(env, tmp_path):
+    from anagnostes.service import LibraryParts
+
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    old = LibraryParts(env.drive, item_id)
+    dest = tmp_path / "got.mp3"
+    assert old.fetch("part-001.mp3", dest) and dest.read_bytes() == b"old"
+    assert old.matches("part-001.mp3", dest)
+    other = tmp_path / "other.mp3"
+    other.write_bytes(b"new")  # same size, different bytes: the md5 tells them apart
+    assert not old.matches("part-001.mp3", other)
+    assert not old.fetch("part-009.mp3", tmp_path / "x.mp3")  # not published
+    assert env.drive.calls.count("item_files") == 1  # listed once
+
+    real = env.drive.download
+    env.drive.download = lambda fid, d: Path(d).write_bytes(b"bad") or Path(d)
+    assert not old.fetch("part-001.mp3", tmp_path / "bad.mp3")  # corrupt download
+    assert not (tmp_path / "bad.mp3").exists()
+    env.drive.download = real
+
+
+def test_library_parts_give_up_after_a_drive_failure(env, tmp_path):
+    from anagnostes.service import LibraryParts
+
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    old = LibraryParts(env.drive, item_id)
+    env.drive.fail("download", http_error(503))
+    assert not old.fetch("part-001.mp3", tmp_path / "a.mp3")
+    n = env.drive.calls.count("download")
+    assert not old.fetch("part-001.mp3", tmp_path / "b.mp3")  # no more retries this job
+    assert env.drive.calls.count("download") == n
+
+    broken = LibraryParts(env.drive, item_id)
+    env.drive.fail("item_files", http_error(500))
+    assert not broken.fetch("part-001.mp3", tmp_path / "c.mp3")
+    assert not broken.matches("part-001.mp3", tmp_path / "a.mp3")

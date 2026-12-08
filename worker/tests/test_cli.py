@@ -21,6 +21,7 @@ def env(tmp_path, monkeypatch):
         work_dir=tmp_path / "work",
         log_dir=tmp_path / "logs",
         pronunciations=pron,
+        app_pronunciations=tmp_path / "state" / "pronunciations-app.json",
     )
     monkeypatch.setattr(cli, "load_config", lambda: cfg)
     monkeypatch.setattr(cli, "_setup_logging", lambda cfg: None)

@@ -67,6 +67,8 @@ class Config:
     pronunciations: Path
     # Upload a book part by part while it converts (ARCHITECTURE.md §2.1 "Converting items").
     upload_partial: bool = True
+    # Last good merge of the app's pronunciation fixes (ARCHITECTURE.md §2.7); None = no app layer.
+    app_pronunciations: Path | None = None
 
 
 _ENGINES = ("simple", "expressive")
@@ -227,4 +229,5 @@ def load_config(repo_root: Path | None = None) -> Config:
         local_inbox=inbox,
         pronunciations=path("paths.pronunciations"),
         upload_partial=_bool(raw, "drive.upload_partial", True),
+        app_pronunciations=root / "worker" / "state" / "pronunciations-app.json",
     )

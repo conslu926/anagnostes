@@ -278,6 +278,7 @@ class ItemPlan:
 
 @dataclass
 class PartResult:  index: int; title: str; mp3: Path; timing: Path; duration: float
+                   hash: str | None = None     # manifest parts[].hash (§2.1), written when set
 ```
 
 ### 3.2 Module functions
@@ -325,6 +326,27 @@ class Pronouncer:
     def apply(self, text: str, lang: Lang, engine: EngineName) -> str  # whole-word; returns spoken text
     # Kokoro English gets misaki `[word](/phonemes/)` markup when an entry has `ipa`; French and the
     # expressive engine get the plain respelling (`say`). fingerprint() hashes the entries.
+    def with_app(self, fixes: dict[Lang, dict[str, str]]) -> "Pronouncer"
+    # the app's fixes (§2.7) layered over the TOML: a fix replaces the TOML entry with the same
+    # language and key (ignoring capitals); same matching rules; respelling only, no ipa.
+
+# text/app_pronounce.py — state/pronunciations-*.json (§2.7), pure + the local cache
+PREFIX = "pronunciations-"; Entries = dict[str, dict]     # "<lang>:<word>" -> {say, updated, deleted}
+def parse_bytes(data: bytes, where: str) -> Entries     # tolerant: bad file/entry logged, skipped
+def merge(*sources: Entries) -> Entries                 # per key newest wins; tie: deleted, then
+                                                        # the larger canonical JSON (keys sorted)
+def layer(entries: Entries) -> dict[Lang, dict[str, str]]  # live fixes; keys differing only in
+                                                        # capitals: the newest decides; deleted out
+def load_cache(path) -> Entries;  def save_cache(path, entries) -> None
+
+# parthash.py — parts[].hash (§2.1 "Part hash")
+ENGINE_REV: int                                         # bump when synthesis/assembly/encoding changes
+def part_hashes(plan: ItemPlan, cfg: Config) -> dict[int, str]   # 16 hex: SHA-256 of canonical JSON
+# of: ENGINE_REV, engine, model, voice, dialogue voice (+ sha256 of a cloned voice's .wav/.txt),
+# language, speed, max_chunk_chars, bitrate, all pauses/gaps, author and part title (MP3 tags),
+# and every unit as written and spoken (display, kind, paragraph, segments' spoken text + role,
+# footnotes). Not included: index/file names (not in the files), Kokoro `batch` and the
+# checkpoint block size (output equal within float rounding).
 
 # text/partition.py
 def plan_item(doc: Document, hints: ItemHints, cfg: Config, *,
@@ -355,8 +377,12 @@ def validate_timing(obj: dict) -> list[str]
 
 # pipeline.py
 def convert_item(source: Path, hints: ItemHints, cfg: Config, out_dir: Path,
-                 should_yield: Callable[[], bool] = lambda: False) -> ConvertResult
-# ConvertResult.status: "done" | "yielded" (paused between parts for a higher-priority item)
+                 should_yield: Callable[[], bool] = lambda: False, ...,
+                 app_pronunciations: Entries | None = None,   # None: read cfg.app_pronunciations
+                 old_files: OldFiles | None = None) -> ConvertResult
+# ConvertResult.status: "done" | "yielded" (paused between parts for a higher-priority item);
+# ConvertResult.parts_reused. OldFiles (protocol): matches(name, path) / fetch(name, dest) -> bool,
+# the published files of a reconverted item (the service's LibraryParts over Library/<id>/).
 
 # drive/*.py
 class Drive:  # client.py
@@ -366,6 +392,8 @@ class Drive:  # client.py
     def upload_item(self, item_dir: Path, item_id: str) -> None   # parts first, manifest last; idempotent
     def move_to_failed(self, ...) -> None
     def delete(self, file_id: str) -> None
+    def list_state_files(self, prefix: str) -> list[DriveFile]   # state/<prefix>*, oldest first
+    def read_file(self, file_id: str) -> bytes                   # a small file, in memory
 ```
 
 ### 3.3 TTS engine interface (`tts/base.py`)
@@ -392,6 +420,8 @@ Both engines feed the same `assemble_part` → `encode_mp3` path, so output form
 - Work dir: `work/<id>/` holds `plan.json` (serialized ItemPlan), `source/<original>`, finished `part-NNN.mp3/json`, and `part-NNN.chunks/NNNN.npy` checkpoints every ~50 sentences. On restart, finished parts are skipped and a partial part resumes from its last chunk.
 - A part counts as finished only after its MP3 and JSON are written to temp names and atomically renamed.
 - Upload is idempotent (skips files already in Drive with the same size); manifest last; then the Inbox file is deleted and `work/<id>/` is pruned except `source/`.
+- **Part hashes and reuse (§2.1, §2.3; after Step 6).** `convert_item` computes `parthash.part_hashes(plan, cfg)` once and writes each part's hash into every manifest it makes (partial ones too, via `PartResult.hash`). When `out/<id>/manifest.json` holds an earlier conversion (the CLI's library folder; the service downloads the Library manifest there for a reconvert), before synthesising part k it compares the new hash with that manifest's part k: if equal, the old `audio`/`timing` files are copied into `staging/` under this conversion's names (from `out/<id>/` when present and, with `old_files`, matching Drive by size + md5; else `old_files.fetch` downloads and verifies them), the timing is checked (valid, same sentence count), MP3 then JSON are renamed into place and the old `duration` goes into `meta.json`. The part is then simply finished, so resume, partial reports and the manifest work unchanged; a failed fetch or check only means the part is synthesised. Reused parts are reported as progress (`part k/N: n/n sentences (unchanged, reused)`), do not count for `should_yield`, and the run logs "reused R unchanged part(s), synthesized S". The service passes `LibraryParts(drive, id)` (`service.py`) for reconvert jobs only; it lists `Library/<id>/` once and stops trying Drive after its first failure. Upload's name + size + md5 skip then sends only the changed parts.
+- **Pronunciation fixes from the app (§2.7; after Step 6).** When a job first needs converting, `Service._app_fixes` lists `state/pronunciations-*.json` (`Drive.list_state_files`, `read_file`), parses them tolerantly, merges them with the last good merge in `worker/state/pronunciations-app.json` (`Config.app_pronunciations`; rewritten when it changes), and keeps that merge in the job folder (`work/inbox/<slug>/pronunciations-app.json`), so a book paused for an article or deferred by a Drive error resumes with the same text (a different plan would start it over). Drive unreachable ⇒ the cached merge. `convert_item(app_pronunciations=...)` layers it over `pronunciations.toml` with `Pronouncer.with_app`; the CLI (no argument) uses the cached merge. Nothing writes the device files.
 - **Scheduler:** queue ordered by (priority, arrival). Articles priority 0, books priority 1. Between parts, `should_yield()` returns true if a higher-priority item is waiting; the book's state stays in `work/` and it resumes afterwards.
 - **Errors:** any exception in one item ⇒ copy the source to `Failed/<name>/`, write `error.txt` (what failed, the stage, the short traceback, and a hint), remove from Inbox, continue.
 
@@ -411,10 +441,10 @@ Both engines feed the same `assemble_part` → `encode_mp3` path, so output form
 If an expressive model's dependencies conflict with Kokoro's, it runs in `.venv-<model>` as `python -m anagnostes.tts.subproc <module>`; `subproc.py` exposes the same `TTSEngine` protocol over stdin/stdout JSON lines with PCM in temp `.npy` files. Decided per model during Step 1.
 
 ### 3.7 Config (`config.toml`)
-Sections: `[paths]` (local inbox, work dir, log dir), `[poll]` (interval_s = 30), `[engines.simple]` (model, voice_en, voice_fr, speed, batch = 8), `[engines.expressive]` (model, default_voice, speed, languages), `[defaults]` (book_engine = "expressive", article_engine = "simple"), `[audio]` (bitrate = "64k", sentence_pause_s, paragraph_pause_s, heading_pause_s), `[parts]` (max_minutes = 45), `[gpu]` (unload_idle_s). `config.local.toml` overrides any key.
+Sections: `[paths]` (local inbox, work dir, log dir), `[poll]` (interval_s = 30), `[engines.simple]` (model, voice_en, voice_fr, speed, batch = 8), `[engines.expressive]` (model, default_voice, speed, languages), `[defaults]` (book_engine = "expressive", article_engine = "simple"), `[audio]` (bitrate = "64k", sentence_pause_s, paragraph_pause_s, heading_pause_s), `[parts]` (max_minutes = 45), `[gpu]` (unload_idle_s). `config.local.toml` overrides any key. Not configurable: `Config.app_pronunciations` = `worker/state/pronunciations-app.json` (§2.7 cache).
 
 ### 3.8 Autostart and status
-Task Scheduler entry "Anagnostes Worker" at logon, running `pythonw -m anagnostes run` from the repo (no console window). Installed per user, unelevated, by `scripts/install-autostart.ps1` (`-Uninstall`, `-Start`, `-WhatIf`); 30 s logon delay, no time limit, 3 retries a minute apart if the task fails to launch (Task Scheduler does not restart a program that exits or crashes), one instance. `anagnostes status` probes the lock and says "not running" when no worker holds it, since a killed worker leaves a stale `status.json`. **Single instance (decided in Step 5):** `run` holds an OS lock on `logs/worker.lock` for its lifetime (released by the OS when the process dies, so no stale locks); a second `run` logs "already running" and exits 0. Under pythonw, missing stdout/stderr are pointed at `os.devnull` after logging is set up. Logs to `logs/worker.log` (rotating). `logs/status.json` = `{state: idle|converting|error, item, part ("2/5"), progress, message, updated}`; optional tray icon (pystray) reads the same state. **`state/worker-status.json` (§2.6):** every local status write also feeds `worker_status.WorkerStatus` (one daemon thread, own Drive connection; `Drive.put_state_file` creates the file once in `state/` and then updates it in place by cached id, recreating it on 404). State, message, `current.inbox/item/title/partsTotal` and queue changes are written at once; progress-only changes (`part`, `progress`, `etaSeconds`) at most every 20 s; when every queued job is deferred (waiting to retry) the state is `idle` with message `waiting to retry`, `current` null and the queue still listed; unchanged status is skipped, except that while `converting` it is rewritten every 60 s so `updated` never looks older than 3 minutes during a long synthesis block. A failed write is logged at info (then debug) and retried after 20 s; on stop, `flush` waits until the file holds that last update (sequence numbers); it never touches conversion or backoff. `current.item` comes from `job.json` or `on_plan`; `progress` is weighted by characters per part; `etaSeconds` comes from the progress rate over at least 60 s of real work in this run (instant checkpoint restores are ignored) and is omitted until then. `queue` is the scheduler order minus the running job, `kind` from its priority.
+Task Scheduler entry "Anagnostes Worker" at logon, running `pythonw -m anagnostes run` from the repo (no console window). Installed per user, unelevated, by `scripts/install-autostart.ps1` (`-Uninstall`, `-Start`, `-WhatIf`); 30 s logon delay, no time limit, 3 retries a minute apart if the task fails to launch (Task Scheduler does not restart a program that exits or crashes), one instance. `anagnostes status` probes the lock and says "not running" when no worker holds it, since a killed worker leaves a stale `status.json`. **Single instance (decided in Step 5):** `run` holds an OS lock on `logs/worker.lock` for its lifetime (released by the OS when the process dies, so no stale locks); a second `run` logs "already running" and exits 0. Under pythonw, missing stdout/stderr are pointed at `os.devnull` after logging is set up. Logs to `logs/worker.log` (rotating). `logs/status.json` = `{state: idle|converting|error, item, part ("2/5"), progress, message, updated}`; optional tray icon (pystray) reads the same state. **`state/worker-status.json` (§2.6):** every local status write also feeds `worker_status.WorkerStatus` (one daemon thread, own Drive connection; `Drive.put_state_file` creates the file once in `state/` and then updates it in place by cached id, recreating it on 404). State, message, `current.inbox/item/title/partsTotal` and queue changes are written at once; progress-only changes (`part`, `progress`, `etaSeconds`) at most every 20 s; when every queued job is deferred (waiting to retry) the state is `idle` with message `waiting to retry`, `current` null and the queue still listed; unchanged status is skipped, except that while `converting` it is rewritten every 60 s so `updated` never looks older than 3 minutes during a long synthesis block. A failed write is logged at info (then debug) and retried after 20 s; on stop, `flush` waits until the file holds that last update (sequence numbers); it never touches conversion or backoff. `current.item` comes from `job.json` or `on_plan`; `progress` is weighted by characters per part; `etaSeconds` comes from the progress rate over at least 60 s of real work in this run (instant checkpoint restores are ignored) and is omitted until then. `queue` is the scheduler order minus the running job, `kind` from its priority. **Start-up grace (§2.6):** for `STARTUP_GRACE_S` (120 s, from `Service` creation, on its injectable clock) a Drive failure while connecting or checking the folders is logged as usual (and backs off as usual) but sets `idle` instead of `error` / "Google Drive unreachable"; the grace ends early once `_ensure_drive` succeeds. Sign-in problems (missing/revoked token) are not connectivity and still show `error` at once; a failed status write never publishes anything.
 
 ---
 

@@ -627,6 +627,23 @@ class Drive:
 
         self._with_layout(go)
 
+    def list_state_files(self, prefix: str) -> list[DriveFile]:
+        """Files in `state/` whose name starts with `prefix` (e.g. every device's
+        `pronunciations-<deviceId>.json`, ARCHITECTURE §2.7), oldest first."""
+
+        def go(lay: Layout) -> list[DriveFile]:
+            # `name contains` matches name prefixes; the exact check below is what counts.
+            q = f"name contains {_q(prefix)} and {_q(lay.state)} in parents and trashed=false"
+            files = [DriveFile.from_api(f) for f in self._list(q, order="createdTime")]
+            return [f for f in files if f.name.startswith(prefix) and not f.is_folder]
+
+        return self._with_layout(go)
+
+    def read_file(self, file_id: str) -> bytes:
+        """A small file's bytes, in memory (for state files; use `download` for media)."""
+        data = self._svc.files().get_media(fileId=file_id).execute(num_retries=RETRIES)
+        return data.encode("utf-8") if isinstance(data, str) else bytes(data)
+
     def item_files(self, item_id: str, subfolder: str | None = None) -> list[DriveFile]:
         """Files in `Library/<id>/` (or one of its subfolders); [] if the item does not exist."""
 

@@ -57,7 +57,11 @@ def cfg(tmp_path):
     voices = tmp_path / "voices"
     voices.mkdir()
     return dataclasses.replace(
-        load_config(), voices_dir=voices, work_dir=tmp_path / "work", log_dir=tmp_path / "logs"
+        load_config(),
+        voices_dir=voices,
+        work_dir=tmp_path / "work",
+        log_dir=tmp_path / "logs",
+        app_pronunciations=tmp_path / "state" / "pronunciations-app.json",
     )
 
 
@@ -252,7 +256,8 @@ def test_reconversion_keeps_created_and_sets_converted(tmp_path, cfg, fake):
     m2 = check_output(r2, 1)
     assert m2["id"] == m1["id"] and m2["created"] == m1["created"]
     assert m2["converted"].endswith("Z")
-    assert fake.calls  # it really re-synthesized
+    assert fake.calls == [] and r2.parts_reused == 1  # nothing changed: the part is reused
+    assert m2["parts"] == m1["parts"]
     assert cached.is_file()
 
 
@@ -742,3 +747,205 @@ def test_a_broken_partial_item_never_fails_the_book(tmp_path, cfg, fake, monkeyp
                                 on_partial=seen.append)  # fmt: skip
     assert res.status == "done" and seen == []
     check_output(res, 3)
+
+
+# ---- part hashes and reusing unchanged parts (ARCHITECTURE §2.1 "Part hash", §2.3) ------------
+def _plan(tmp_path, cfg, text=BOOK, fixes=None, **hint):
+    from anagnostes import extract as extract_mod
+    from anagnostes.text.partition import plan_item
+    from anagnostes.text.pronounce import Pronouncer
+
+    src = write(tmp_path, "book.md", text)
+    pron = Pronouncer.load(cfg.pronunciations).with_app(fixes or {})
+    doc = extract_mod.extract(src)
+    return plan_item(doc, ItemHints(engine="simple", **hint), cfg, source_name=src.name,
+                     source_sha256="0" * 64, pron=pron)  # fmt: skip
+
+
+def test_part_hash_is_stable_and_sensitive(tmp_path, cfg):
+    from anagnostes import parthash
+
+    h = parthash.part_hashes(_plan(tmp_path, cfg), cfg)
+    assert len(h) == 3 and all(len(v) == 16 and int(v, 16) >= 0 for v in h.values())
+    assert len(set(h.values())) == 3
+    assert parthash.part_hashes(_plan(tmp_path, cfg), cfg) == h  # same input, same hash
+    # a pronunciation fix for a word of chapter two changes only part 2
+    fixed = parthash.part_hashes(_plan(tmp_path, cfg, fixes={"en": {"Alpha": "Alfa"}}), cfg)
+    assert [fixed[i] == h[i] for i in (1, 2, 3)] == [True, False, True]
+    # display text alone (e.g. a footnote, which is never spoken) changes the timing JSON
+    other = BOOK.replace("A footnote that", "Another footnote that")
+    assert parthash.part_hashes(_plan(tmp_path, cfg, other), cfg)[1] != h[1]
+    # synthesis settings change every part; Kokoro's batch size does not
+    slower = dataclasses.replace(cfg, simple=dataclasses.replace(cfg.simple, speed=0.9))
+    assert set(parthash.part_hashes(_plan(tmp_path, cfg), slower).values()).isdisjoint(h.values())
+    pause = dataclasses.replace(cfg, audio=dataclasses.replace(cfg.audio, sentence_pause_s=0.5))
+    assert parthash.part_hashes(_plan(tmp_path, cfg), pause)[1] != h[1]
+    batch = dataclasses.replace(cfg, simple=dataclasses.replace(cfg.simple, batch=1))
+    assert parthash.part_hashes(_plan(tmp_path, cfg), batch) == h
+    assert parthash.part_hashes(_plan(tmp_path, cfg, language="fr"), cfg)[1] != h[1]
+
+
+def test_manifests_carry_part_hashes(tmp_path, cfg, fake):
+    from anagnostes import parthash
+
+    src = write(tmp_path, "book.md", BOOK)
+    seen = []
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, tmp_path / "out",
+                                on_partial=seen.append)  # fmt: skip
+    m = check_output(res, 3)
+    expect = parthash.part_hashes(_plan(tmp_path, cfg), cfg)
+    assert [p["hash"] for p in m["parts"]] == [expect[i] for i in (1, 2, 3)]
+    assert [p["hash"] for p in seen[-1].manifest["parts"]] == [expect[1], expect[2]]
+    bad = json.loads(json.dumps(m))
+    bad["parts"][0]["hash"] = "XYZ"
+    assert any("hash" in err for err in formats.validate_manifest(bad))
+
+
+def _fix(cfg, word, say, when="2026-12-08T12:00:00.000Z"):
+    from anagnostes.text import app_pronounce
+
+    entries = app_pronounce.load_cache(cfg.app_pronunciations)
+    entries[f"en:{word}"] = {"say": say, "updated": when, "deleted": False}
+    app_pronounce.save_cache(cfg.app_pronunciations, entries)
+
+
+def test_reconversion_reuses_unchanged_parts(tmp_path, cfg, fake, caplog):
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    m1 = json.loads(r1.manifest.read_text(encoding="utf-8"))
+    before = {p.name: p.read_bytes() for p in r1.out_dir.glob("part-*")}
+    cached = cfg.work_dir / r1.item_id / "source" / "book.md"
+
+    _fix(cfg, "Alpha", "Alfa")  # an app fix (the worker's cached merge) touching part 2 only
+    fake.calls.clear()
+    with caplog.at_level("INFO"):
+        r2 = pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out)
+    assert fake.spoken == ["Chapter Two", "Alfa beta gamma.", "Delta."]  # only part 2
+    assert r2.parts_reused == 2
+    assert any("reused 2 unchanged part(s), synthesized 1" in r.getMessage()
+               for r in caplog.records)  # fmt: skip
+    m2 = check_output(r2, 3)
+    after = {p.name: p.read_bytes() for p in r2.out_dir.glob("part-*")}
+    for name in ("part-001.mp3", "part-001.json", "part-003.mp3", "part-003.json"):
+        assert after[name] == before[name]  # byte for byte
+    assert after["part-002.mp3"] != before["part-002.mp3"]
+    assert m2["parts"][0] == m1["parts"][0] and m2["parts"][2] == m1["parts"][2]
+    assert m2["parts"][1]["hash"] != m1["parts"][1]["hash"]
+    assert m2["converted"] and m2["created"] == m1["created"]
+
+
+def test_manifest_without_hashes_reuses_nothing(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    m = json.loads(r1.manifest.read_text(encoding="utf-8"))
+    for p in m["parts"]:
+        del p["hash"]  # converted before hashes existed
+    r1.manifest.write_text(json.dumps(m), encoding="utf-8")
+    fake.calls.clear()
+    r2 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    assert r2.parts_reused == 0 and len(fake.calls) == 3
+
+
+class FakeOldFiles:
+    """The published files of an item, as the service would fetch them from Drive."""
+
+    def __init__(self, files: dict[str, bytes], fail: set[str] = frozenset()):
+        self.files = files
+        self.fail = set(fail)
+        self.fetched: list[str] = []
+        self.checked: list[str] = []
+
+    def matches(self, name, path):
+        self.checked.append(name)
+        return self.files.get(name) == Path(path).read_bytes()
+
+    def fetch(self, name, dest):
+        self.fetched.append(name)
+        if name in self.fail or name not in self.files:
+            return False
+        Path(dest).write_bytes(self.files[name])
+        return True
+
+
+def _published_then_cleared(tmp_path, cfg):
+    """Convert BOOK, then keep only the manifest locally (as the service does on a reconvert:
+    the part files are in Library/<id>/ on Drive). Returns (source copy, out, published)."""
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    published = {p.name: p.read_bytes() for p in r1.out_dir.glob("part-*")}
+    for p in r1.out_dir.glob("part-*"):
+        p.unlink()
+    return cfg.work_dir / r1.item_id / "source" / "book.md", out, published
+
+
+def test_reuse_fetches_old_files_when_not_local(tmp_path, cfg, fake):
+    cached, out, published = _published_then_cleared(tmp_path, cfg)
+    _fix(cfg, "Alpha", "Alfa")
+    old = FakeOldFiles(published)
+    fake.calls.clear()
+    res = pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out, old_files=old)
+    assert fake.spoken == ["Chapter Two", "Alfa beta gamma.", "Delta."]
+    assert sorted(old.fetched) == ["part-001.json", "part-001.mp3", "part-003.json",
+                                   "part-003.mp3"]  # fmt: skip
+    check_output(res, 3)
+    assert (res.out_dir / "part-003.mp3").read_bytes() == published["part-003.mp3"]
+
+
+def test_local_copy_that_does_not_match_drive_is_fetched(tmp_path, cfg, fake):
+    src = write(tmp_path, "book.md", BOOK)
+    out = tmp_path / "out"
+    r1 = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out)
+    published = {p.name: p.read_bytes() for p in r1.out_dir.glob("part-*")}
+    (r1.out_dir / "part-001.mp3").write_bytes(b"stale local copy")
+    old = FakeOldFiles(published)
+    fake.calls.clear()
+    res = pipeline.convert_item(src, ItemHints(engine="simple"), cfg, out, old_files=old)
+    assert fake.calls == [] and res.parts_reused == 3
+    assert old.fetched == ["part-001.mp3"]  # the others matched Drive
+    assert (res.out_dir / "part-001.mp3").read_bytes() == published["part-001.mp3"]
+
+
+def test_failed_download_falls_back_to_synthesis(tmp_path, cfg, fake):
+    cached, out, published = _published_then_cleared(tmp_path, cfg)
+    old = FakeOldFiles(published, fail={"part-001.json"})
+    fake.calls.clear()
+    res = pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out, old_files=old)
+    assert res.parts_reused == 2
+    assert any("First para" in t for t in fake.spoken)  # part 1 synthesized again
+    assert not any("Alpha" in t or "Last chapter" in t for t in fake.spoken)
+    check_output(res, 3)
+    staging = cfg.work_dir / res.item_id / "staging"
+    assert not staging.exists() or not list(staging.glob(".*.reuse"))  # no temp left behind
+
+
+def test_reused_timing_that_does_not_fit_is_synthesized(tmp_path, cfg, fake):
+    cached, out, published = _published_then_cleared(tmp_path, cfg)
+    published["part-003.json"] = b'{"blocks": []}'  # e.g. a damaged file on Drive
+    fake.calls.clear()
+    res = pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out,
+                                old_files=FakeOldFiles(published))  # fmt: skip
+    assert res.parts_reused == 2 and fake.spoken == ["Chapter Three", "Last chapter text here."]
+    check_output(res, 3)
+
+
+def test_reused_parts_survive_a_resume(tmp_path, cfg, fake):
+    cached, out, published = _published_then_cleared(tmp_path, cfg)
+    _fix(cfg, "Last", "Lahst")  # part 3 changes
+    old = FakeOldFiles(published)
+    fake.fail_on = "Lahst"
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out, old_files=old)
+    staging = cfg.work_dir / next(cfg.work_dir.iterdir()).name / "staging"
+    assert (staging / "part-001.json").is_file() and (staging / "part-002.json").is_file()
+    fake.fail_on = None
+    fake.calls.clear()
+    old.fetched.clear()
+    res = pipeline.convert_item(cached, ItemHints(engine="simple"), cfg, out, old_files=old)
+    assert old.fetched == [] and res.parts_reused == 0  # already staged: nothing fetched again
+    assert fake.spoken == ["Chapter Three", "Lahst chapter text here."]
+    m = check_output(res, 3)
+    assert (res.out_dir / "part-002.mp3").read_bytes() == published["part-002.mp3"]
+    assert m["parts"][2]["hash"] != m["parts"][1]["hash"]
