@@ -112,6 +112,7 @@ Exactly the SPEC shape. Additional rules:
 - `parts[].index` 1-based, contiguous; file names `part-%03d.mp3` / `part-%03d.json` (4 digits if > 999 parts).
 - `toc`: ordered by (part, sentence). `level` 0 is the top. Each part's first entry should point at sentence 0. Empty list ⇒ the app hides the TOC button.
 - The app treats a Library folder as an item **only once `manifest.json` exists**; the worker uploads it last.
+- **Part hash (added after Step 6, optional for readers):** `parts[].hash` is an opaque string (16 hex) the worker computes from everything that decides that part's audio and timing: engine, voice, language, the spoken text of every sentence after the pronunciation dictionary, and the synthesis settings (speed, pauses, model). Equal hash ⇒ the worker produced byte-identical `part-NNN.mp3` and `part-NNN.json` (it reuses the old files instead of re-synthesising). Items converted before this field existed have no `hash`; readers treat a missing hash as "different".
 - **Cover (added in Step 5, optional for readers):** `"cover": "cover.jpg"` names an image file in the item folder, and `"color": "#rrggbb"` is the item's muted tone (used for the cover fallback plate and to tint its player screen). The worker writes `cover` only when it found an image; it always writes `color`. Cover image: JPEG, sRGB, longest side ≤ 1000 px, quality ~82, ≤ 300 KB (PNG/WebP sources are converted). Sources: EPUB cover image (OPF `properties="cover-image"`, else `<meta name="cover">`, else a first spine page that is a single image); URL articles `og:image` / `twitter:image` (trafilatura metadata `image`), downloaded with the same polite fetch and a 5 MB cap; HTML files `og:image` if it is a local/data image, else the first `<img>` inside the article ≥ 300 px wide when sizes are known; PDF books render page 1 at ~1000 px tall (only for `type: book`; the pipeline does this after the book/article decision, so the PDF extractor leaves `Document.cover` empty); TXT/MD: none. Images smaller than 200×200 or extremely wide/tall (aspect > 3) are rejected. `color`: from the cover, the dominant hue pushed into the muted palette (HSL saturation 22–42%, lightness 18–26%), except a grey cover (no dominant hue), which gets exactly graphite `#2a2d34`; without a cover, one of the eight palette tones (burgundy `#5b1e2d`, mahogany `#5a2c1f`, navy `#1c2b4a`, bottle green `#1f3a2e`, plum `#3f2443`, deep teal `#1d3a42`, umber `#4a3a22`, graphite `#2a2d34`) chosen by the id hash.
 
 - **Converting items (added after Step 6; listen while the PC works):** a book is uploaded chapter by chapter. After each finished part the worker uploads that part's `part-NNN.mp3/json`, then (re)writes `manifest.json` with `"status": "converting"` and `"partsTotal": <N>`; `parts` lists only the finished parts, always a prefix `1..k` in order, `toc` only entries whose `part` ≤ k, `totalDuration` the sum of the listed parts. The finished manifest has no `status` (or `"status": "complete"`) and no `partsTotal`. Readers must treat a manifest whose `parts` extend the stored one (same `created`/`converted`, and every stored part identical in `audio` and `duration`) as **the same conversion growing**: keep the downloaded media and fetch only the new parts. `cover`/`color` are written with the first partial manifest. While converting, the Inbox original stays in the Inbox (deleted only after the complete manifest is uploaded); the app hides an Inbox entry once `state/worker-status.json` maps it to an `item` that exists in the Library. Articles (one part) are not affected.
@@ -127,6 +128,7 @@ Exactly the SPEC shape. Additional rules:
 - **Upload:** the original file, name optionally prefixed with tags: `[fr]`, `[en]`, `[simple]`, `[expressive]`, `[expressive:<voice>]`, `[nodialogue]`. Tags may be combined: `[fr][expressive] Title.epub`. The phone's voice picker writes the same prefixes.
 - **URL:** a `.url` file (`[InternetShortcut]\nURL=https://…`) or a `.txt` whose only non-blank line is a URL.
 - **Reconvert:** `Inbox/<id>.reconvert.json` = `{"action":"reconvert","id":"<id>","engine":"simple|expressive","voice":"optional"}`. The worker re-runs the item from its cached source (`Library/<id>/source/<original name>` in Drive, also cached locally) and replaces the item in place.
+  - **Reusing unchanged parts (added after Step 6):** on a reconvert, a part whose new `hash` equals the old manifest's `hash` for the same index is not synthesised again: the worker reuses the old part files (local cache, else downloaded from `Library/<id>/`), so only the parts a pronunciation fix (or other change) touches are re-read. The new manifest gets a new `converted` as before. **App rule:** when `converted` changes, the app keeps a stored part's audio and timing only if the old and new part both have a `hash`, the hashes are equal, and `audio`, `timing` and `duration` are equal; every other part is deleted locally and downloaded again.
 
 ### 2.4 `state/progress-<deviceId>.json` (decided in Step 5)
 Drive v3 has no compare-and-swap (`If-Match` is not supported), so a single shared file would lose updates when two devices write at once. Instead **each device owns one file**, `state/progress-<deviceId>.json`, and is the only writer of it. `deviceId` is a random id made once per browser (`<kind>-<8 hex>`, e.g. `iphone-3fa9c1d2`, kept in localStorage). Readers list `state/progress-*.json`, parse each (tolerantly), and merge them all with the local copy; a device then writes the merged result to its own file. The worker never reads or writes progress. Each file has this shape:
@@ -146,6 +148,7 @@ Drive v3 has no compare-and-swap (`If-Match` is not supported), so a single shar
 ```
 - `offset` = seconds into that part. `sentence` lets a position survive reconversion in another voice (re-seek by sentence when the item's `converted` differs from what the device last saw).
 - Merge rule: **per item, newest `updated` wins**; items are never deleted by a merge. Writing your own file is a plain overwrite: nobody else writes it, so nothing is lost.
+- **Removed items (added after Step 6):** an item entry may carry `"removed": "<ISO>"` (absent or null = not removed). A device that deletes an item **everywhere** (Library folder deleted from Drive) writes its entry with `removed` = now and `updated` = now; the normal merge spreads it. Every device whose merged entry has `removed` deletes its local copy of that item (manifest, media, cover) and hides it, **unless** the item's manifest in the Library has `converted` (or `created`) later than `removed`: the same file added again gets the same id, and a newer conversion means it is wanted again (the device then writes the entry with `removed: null`). Removing from *this device only* does not touch progress: it deletes local media, keeps the manifest, and the item re-downloads when opened.
 
 
 ### 2.5 `state/shelves-<deviceId>.json` (custom shelves, synced)
@@ -185,6 +188,24 @@ Written only by the worker: on every state change and at most every 20 s while c
 ```
 - `progress` 0–1 over the whole item; `etaSeconds` optional (from the running speed). `current` is null when idle. `queue` lists waiting jobs in the order they will run.
 - The app treats a file older than 3 minutes while `state` is `converting` as "PC not responding" (the PC is off or asleep), and shows the status otherwise.
+- **Start-up grace (added after Step 6):** for the first 2 minutes after the worker starts, a failure to reach Google (network not up yet after boot) is logged but not published as `error`; the status shows `idle` (or the job) until Drive answers or the 2 minutes pass.
+
+### 2.7 `state/pronunciations-<deviceId>.json` (pronunciation fixes from the app, added after Step 6)
+The app's word fixes. Same one-writer-per-device scheme as §2.4/§2.5: each device owns its file; readers merge all of them with the local copy. Shape:
+```json
+{
+  "version": 1,
+  "entries": {
+    "en:Mustang": { "say": "mustang", "updated": "2026-12-08T12:00:00.000Z", "deleted": false },
+    "fr:Pléiade": { "say": "play ad", "updated": "2026-12-08T12:01:00.000Z", "deleted": false }
+  }
+}
+```
+- Key: `<lang>:<written form>`, `lang` `en` or `fr`, written form 1–60 chars as the user typed it (a word or a short phrase). Matching follows `pronunciations.toml` exactly: whole words, ignoring capitals, except acronyms and capitalised abbreviations ending in a full stop, which match exactly. Two keys that differ only in capitals are the same entry for matching; the newest wins.
+- `say`: 1–200 chars, a respelling in plain words, used by every engine (the app never writes `ipa`).
+- Merge per key: newest `updated` wins; on a tie, `deleted: true` wins, then the larger canonical JSON (keys sorted). Deleting sets `deleted: true` (a tombstone; the same key can be written again later with a newer `updated`).
+- **Worker:** reads and merges every `state/pronunciations-*.json` at the start of each job (never mid-job), keeps the last good merge in `worker/state/pronunciations-app.json` for when Drive is unreachable, and layers it over `pronunciations.toml`: a live app entry replaces the TOML entry with the same language and key (matched ignoring capitals); a deleted app entry only removes the app layer. The worker never writes these files.
+- **Re-reading with fixes:** the app sends a normal reconvert request (§2.3) with the item's current engine and voice; unchanged parts are reused by hash, so only the chapters containing a fixed word are synthesised again.
 
 ---
 
