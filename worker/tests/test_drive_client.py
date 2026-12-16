@@ -712,3 +712,20 @@ def test_md5_cache_is_bounded(tmp_path, monkeypatch):
         p.write_bytes(bytes([i]))
         drive._md5_of(p)
     assert len(drive._md5s) <= 8
+
+
+def test_list_state_files_by_prefix_and_read_one(tmp_path):
+    listed = [
+        {"id": "a", "name": "pronunciations-iphone-1.json", "size": "40"},
+        {"id": "b", "name": "my pronunciations-x.json", "size": "2"},  # a word inside the name
+        {"id": "c", "name": "pronunciations-dir", "mimeType": "application/vnd.google-apps.folder"},
+    ]
+    responses = [ok({"id": "R"}), ok({"files": listed}), ({"status": "200"}, b'{"version": 1}')]
+    drive, http = make(responses, cached(tmp_path))
+    files = drive.list_state_files("pronunciations-")
+    assert [f.id for f in files] == ["a"]
+    q = query(http.requests[1][1])["q"]
+    assert "name contains 'pronunciations-'" in q and "'S' in parents" in q
+    assert "trashed=false" in q
+    assert drive.read_file("a") == b'{"version": 1}'
+    assert "alt=media" in http.requests[2][1] and "/files/a" in http.requests[2][1]

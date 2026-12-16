@@ -80,6 +80,14 @@ def reconvert_id(name: str) -> str | None:
     return None
 
 
+def request_version(f: DriveFile) -> str | None:
+    """Which version of an Inbox file this is (modifiedTime and md5): the app rewrites a
+    reconvert request in place, under the same file id, when the user asks again."""
+    if not f.modified and not f.md5:
+        return None
+    return f"{f.modified}|{f.md5 or f.size}"
+
+
 def is_valid_item_id(item_id: str) -> bool:
     return bool(ITEM_ID.match(item_id))
 

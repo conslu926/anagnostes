@@ -168,6 +168,18 @@ class Pronouncer:
                 raise PronounceError(f"{path}: {exc}") from exc
         return cls(entries)
 
+    def with_app(self, fixes: dict[Lang, dict[str, str]]) -> Pronouncer:
+        """This dictionary with the app's fixes layered over it (ARCHITECTURE §2.7): a fix
+        replaces the TOML entry for the same language and key, compared ignoring capitals, and
+        otherwise matches exactly like a TOML entry (it only has a respelling, no ipa)."""
+        entries: dict[Lang, list[Entry]] = {}
+        for lang in _LANGS:
+            app = {k: v for k, v in (fixes.get(lang) or {}).items() if k.strip() and v.strip()}
+            mine = {" ".join(k.split()).lower() for k in app}
+            kept = [e for e in self._entries[lang] if e.key.lower() not in mine]
+            entries[lang] = kept + [Entry(" ".join(k.split()), v.strip()) for k, v in app.items()]
+        return Pronouncer(entries)
+
     def __len__(self) -> int:
         return sum(len(v) for v in self._entries.values())
 

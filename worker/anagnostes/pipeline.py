@@ -12,6 +12,13 @@ Listening while converting (ARCHITECTURE.md §2.1 "Converting items"): a book re
 finished part through `on_partial` (a PartialItem: the finished part files, the cover, and a
 `status: "converting"` manifest for the contiguous prefix 1..k), once after each part and once
 at the start of a resumed run. The caller uploads it; the pipeline itself never touches Drive.
+
+Reusing unchanged parts (ARCHITECTURE.md §2.1 "Part hash", §2.3): every part gets a hash of
+everything that decides its files (parthash.py). When the output dir holds an earlier manifest
+(a reconversion), a part whose hash equals the old part's is not synthesised: its old files are
+copied into staging (from the output dir, else fetched through the caller's `old_files`) and
+the part counts as finished, so checkpoints, resume and partial reports work as for any part.
+If the old files cannot be had, the part is simply synthesised.
 """
 
 from __future__ import annotations
@@ -26,17 +33,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
 from anagnostes import cover as cover_mod
 from anagnostes import extract as extract_mod
-from anagnostes import formats, ids, scheduler
+from anagnostes import formats, ids, parthash, scheduler
 from anagnostes.audio import assemble
 from anagnostes.audio.encode import encode_mp3
 from anagnostes.config import Config
 from anagnostes.models import Document, ItemHints, ItemPlan, PartPlan, PartResult, SentenceUnit
+from anagnostes.text import app_pronounce
 from anagnostes.text.chunking import chunk_for_synthesis
 from anagnostes.text.partition import plan_item
 from anagnostes.text.pronounce import Pronouncer
@@ -59,6 +67,26 @@ class ConvertResult:
     manifest: Path | None
     seconds_audio: float  # audio produced by the parts finished in this call
     seconds_compute: float  # wall time spent converting in this call
+    parts_reused: int = 0  # unchanged parts copied from the earlier conversion in this call
+
+
+class OldFiles(Protocol):
+    """The published item being reconverted, as the caller sees it (the service: `Library/<id>/`
+    on Drive). It is the authority for what may be reused: the local output dir may hold a
+    newer, unpublished conversion (a crash after publishing it locally). No method raises."""
+
+    def part(self, index: int, part_hash: str) -> dict | None:
+        """The published manifest's entry for part `index` (audio, timing, duration) when it
+        has exactly this hash; else None."""
+        ...
+
+    def matches(self, name: str, path: Path) -> bool:
+        """True when the local file `path` holds the published bytes of `name`."""
+        ...
+
+    def fetch(self, name: str, dest: Path) -> bool:
+        """Download the published `name` to `dest`, verified (size, md5)."""
+        ...
 
 
 @dataclass
@@ -122,20 +150,35 @@ def _wipe(work: Path, keep: tuple[str, ...] = ("source",)) -> None:
             child.unlink(missing_ok=True)
 
 
-def _prepare_work(plan: ItemPlan, source: Path, work: Path, out: Path) -> dict:
+def _prepare_work(plan: ItemPlan, source: Path, work: Path, out: Path, settings: str) -> dict:
     """Reuse a matching work dir (resume) or start fresh. Returns the meta dict.
 
+    A work dir is resumed only when both the plan and the synthesis settings (`settings`, the
+    parthash.settings_digest) are the same, so a finished part's audio always fits its hash.
     Nothing in the output dir is touched here: a re-conversion keeps the old item intact until
     the new one is complete (see _publish)."""
     plan_path, meta_path = work / "plan.json", work / "meta.json"
     old = _read_json(plan_path)
     meta = _read_json(meta_path)
     if old is not None and meta is not None and old == formats.plan_to_dict(plan):
-        log.info("Resuming %s", plan.id)
-        return meta
+        if meta.get("settings") == settings:
+            log.info("Resuming %s", plan.id)
+            return meta
+        if "settings" not in meta:
+            # Started before settings were recorded: resume (its finished parts get no hash).
+            # The part that was mid-synthesis has checkpoints made under unknown settings: drop
+            # them, or that part would finish from them and be recorded with today's hash.
+            for chunks in work.glob("part-*.chunks"):
+                shutil.rmtree(chunks, ignore_errors=True)
+            log.info("Resuming %s", plan.id)
+            meta["settings"] = settings
+            formats.atomic_write_json(meta_path, meta)
+            return meta
+        log.info("Synthesis settings of %s changed; starting it over", plan.id)
 
     _wipe(work)  # keep source/: it may hold the file we are converting from
-    meta = {"created": _now(), "converted": None, "durations": {}}
+    meta = {"created": _now(), "converted": None, "durations": {}, "hashes": {},
+            "settings": settings}  # fmt: skip
     old_manifest = _read_json(out / "manifest.json")
     if old_manifest is not None:  # re-conversion: keep the original creation time
         created = old_manifest.get("created")
@@ -372,6 +415,57 @@ def _is_finished(out: Path, index: int, total: int) -> bool:
     return (out / mp3).is_file() and (out / js).is_file()
 
 
+# ---- reusing unchanged parts ---------------------------------------------------------------------
+def _old_parts(out: Path) -> dict[int, dict]:
+    """Parts of the earlier conversion in `out` that carry a hash: {index: manifest part}."""
+    return parthash.reusable_parts(_read_json(out / "manifest.json"))
+
+
+def _recorded_hashes(meta: dict) -> dict[int, str]:
+    """The hash recorded for each part when it finished (meta.json), which is what its files
+    were made from; a part finished before hashes were recorded has none."""
+    got = meta.get("hashes")
+    if not isinstance(got, dict):
+        return {}
+    return {int(k): v for k, v in got.items() if k.isdigit() and isinstance(v, str)}
+
+
+def _reuse_part(
+    part: PartPlan, total: int, old: dict, out: Path, staging: Path, old_files: OldFiles | None
+) -> float | None:
+    """Copy an unchanged part's earlier files into staging under this conversion's names.
+    Returns its duration, or None when they cannot be had (the part is then synthesised)."""
+    names = list(zip((old["audio"], old["timing"]), formats.part_filenames(part.index, total)))
+    tmps = [staging / f".{new}.reuse" for _, new in names]
+    try:
+        staging.mkdir(parents=True, exist_ok=True)
+        for (old_name, _), tmp in zip(names, tmps):
+            local = out / old_name
+            if local.is_file() and (old_files is None or old_files.matches(old_name, local)):
+                shutil.copyfile(local, tmp)
+            elif old_files is None or not old_files.fetch(old_name, tmp):
+                return None
+        timing = _read_json(tmps[1])
+        if timing is None or formats.validate_timing(timing):
+            log.info("The earlier timing of part %d is not valid; synthesizing it", part.index)
+            return None
+        n = sum(1 for b in timing["blocks"] if b.get("type") == "sentence")
+        if n != len(part.sentences):
+            log.info("The earlier part %d has %d sentences, not %d; synthesizing it",
+                     part.index, n, len(part.sentences))  # fmt: skip
+            return None
+        for tmp, (_, new) in zip(tmps, names):  # MP3 first: the JSON marks the part finished
+            os.replace(tmp, staging / new)
+        return float(old["duration"])
+    except Exception as e:  # noqa: BLE001 - reuse is an optimisation; synthesis still works
+        log.info("Cannot reuse part %d (%s: %s); synthesizing it", part.index,
+                 type(e).__name__, e)  # fmt: skip
+        return None
+    finally:
+        for tmp in tmps:
+            tmp.unlink(missing_ok=True)
+
+
 def _recorded_duration(out: Path, meta: dict, index: int, total: int) -> float:
     d = meta.get("durations", {}).get(str(index))
     if isinstance(d, (int, float)) and d > 0:
@@ -386,8 +480,9 @@ def _recorded_duration(out: Path, meta: dict, index: int, total: int) -> float:
 
 # ---- partial items (listen while converting) ----------------------------------------------------
 def _partial_manifest(
-    plan: ItemPlan, staging: Path, meta: dict, k: int, cover_name: str | None, color: str
-) -> dict | None:
+    plan: ItemPlan, staging: Path, meta: dict, k: int, cover_name: str | None, color: str,
+    hashes: dict[int, str] | None = None,
+) -> dict | None:  # fmt: skip
     """The §2.1 "converting" manifest for finished parts 1..k (file names use the full part
     count, so a > 999-part book keeps its 4-digit names)."""
     total = len(plan.parts)
@@ -398,6 +493,7 @@ def _partial_manifest(
             mp3=staging / formats.part_filenames(p.index, total)[0],
             timing=staging / formats.part_filenames(p.index, total)[1],
             duration=_recorded_duration(staging, meta, p.index, total),
+            hash=(hashes or {}).get(p.index),
         )
         for p in plan.parts[:k]
     ]
@@ -419,8 +515,9 @@ def _partial_manifest(
 
 
 def _partial_item(
-    plan: ItemPlan, staging: Path, work: Path, meta: dict, cover_name: str | None, color: str
-) -> PartialItem:
+    plan: ItemPlan, staging: Path, work: Path, meta: dict, cover_name: str | None, color: str,
+    hashes: dict[int, str] | None = None,
+) -> PartialItem:  # fmt: skip
     total = len(plan.parts)
     done = {p.index for p in plan.parts if _is_finished(staging, p.index, total)}
     files: list[Path] = []
@@ -432,7 +529,7 @@ def _partial_item(
     k = 0
     while k + 1 in done:
         k += 1
-    manifest = _partial_manifest(plan, staging, meta, k, cover_name, color) if k else None
+    manifest = _partial_manifest(plan, staging, meta, k, cover_name, color, hashes) if k else None
     conversion = f"{meta['created']}|{meta.get('converted') or ''}"
     return PartialItem(plan.id, conversion, files, manifest, k, total)
 
@@ -449,15 +546,27 @@ def convert_item(
     title_hint: str | None = None,
     on_plan: Callable[[ItemInfo], None] | None = None,
     on_partial: Callable[[PartialItem], None] | None = None,
+    app_pronunciations: app_pronounce.Entries | None = None,
+    old_files: OldFiles | None = None,
 ) -> ConvertResult:
     """Convert `source` into `out_root/<id>/`. `on_plan` hears about the item once it is
     planned; `on_partial` (books only) after each finished part that leaves the book unfinished,
-    and at the start of a resumed run. Observer exceptions are logged, never raised."""
+    and at the start of a resumed run. Observer exceptions are logged, never raised.
+
+    `app_pronunciations`: the merged app fixes (§2.7) to layer over pronunciations.toml; None
+    reads the worker's last good merge (`cfg.app_pronunciations`). `old_files`: where the
+    earlier conversion's files can be fetched when they are not in `out_root/<id>/`."""
     t0 = time.perf_counter()
     source = Path(source)
     sha = ids.sha256_file(source)
     doc = extract_mod.extract(source, title_hint=title_hint)
     pron = Pronouncer.load(cfg.pronunciations)
+    if app_pronunciations is None:
+        app_pronunciations = app_pronounce.load_cache(cfg.app_pronunciations)
+    fixes = app_pronounce.layer(app_pronunciations)
+    if any(fixes.values()):
+        log.info("Using %d pronunciation fix(es) from the app", sum(map(len, fixes.values())))
+        pron = pron.with_app(fixes)
     plan = plan_item(
         doc,
         hints,
@@ -471,7 +580,9 @@ def convert_item(
     work = cfg.work_dir / plan.id
     out = Path(out_root) / plan.id
     work.mkdir(parents=True, exist_ok=True)
-    meta = _prepare_work(plan, source, work, out)
+    settings = parthash.item_settings(plan, cfg)
+    hashes = parthash.part_hashes(plan, cfg, settings)
+    meta = _prepare_work(plan, source, work, out, parthash.settings_digest(settings))
     cover = _prepare_cover(doc, plan, source, work, out)  # after _prepare_work, which wipes
     staging = work / "staging"  # new parts live here until the whole item is complete
 
@@ -479,6 +590,21 @@ def convert_item(
     color = _item_color(plan, cover)
     cover_name = cover_mod.COVER_NAME if cover else None
     weights = [sum(len(s.display) for s in p.sentences) for p in plan.parts]
+    # The earlier conversion of a reconversion, if any. With old_files the caller's published
+    # item decides; the output dir's manifest may be a newer one that was never published.
+    old_parts = _old_parts(out) if old_files is None else {}
+    reconverting = bool(old_parts) or old_files is not None
+
+    def earlier(index: int) -> dict | None:
+        if old_files is not None:
+            return old_files.part(index, hashes[index])
+        old = old_parts.get(index)
+        return old if old is not None and old["hash"] == hashes[index] else None
+
+    def finished(index: int) -> None:
+        meta.setdefault("hashes", {})[str(index)] = hashes[index]  # what its files came from
+        _save_meta(work, meta)
+
     _notify(on_plan, ItemInfo(plan.id, plan.title, plan.type, total, weights))
 
     def report_partial() -> None:
@@ -490,7 +616,8 @@ def convert_item(
             # timing file, an invalid manifest...) must not fail the book either.
             if all(_is_finished(staging, p.index, total) for p in plan.parts):
                 return  # the complete item follows at once
-            on_partial(_partial_item(plan, staging, work, meta, cover_name, color))
+            on_partial(_partial_item(plan, staging, work, meta, cover_name, color,
+                                     _recorded_hashes(meta)))  # fmt: skip
 
         _notify(build_and_send, None)
 
@@ -498,14 +625,28 @@ def convert_item(
         report_partial()  # a resumed run: let the caller re-send whatever is missing
     seconds_audio = 0.0
     done_this_call = 0
+    reused = 0
     engine = None
     for part in plan.parts:
         if _is_finished(staging, part.index, total):
             continue
+        old = earlier(part.index)
+        if old is not None:
+            duration = _reuse_part(part, total, old, out, staging, old_files)
+            if duration is not None:
+                meta.setdefault("durations", {})[str(part.index)] = duration
+                finished(part.index)
+                reused += 1
+                if progress:
+                    n = len(part.sentences)
+                    progress(f"part {part.index}/{total}: {n}/{n} sentences (unchanged, reused)")
+                report_partial()
+                continue
         if done_this_call and should_yield():
             log.info("Yielding %s after %d part(s)", plan.id, done_this_call)
+            _log_reuse(plan.id, reconverting, reused, done_this_call)
             return ConvertResult(
-                "yielded", plan.id, out, None, seconds_audio, time.perf_counter() - t0
+                "yielded", plan.id, out, None, seconds_audio, time.perf_counter() - t0, reused
             )
         if engine is None:
             registry.unload_others(plan.engine)
@@ -513,7 +654,7 @@ def convert_item(
             engine.load()
         duration = _convert_part(engine, plan, part, total, cfg, work, staging, progress)
         meta.setdefault("durations", {})[str(part.index)] = round(duration, 3)
-        _save_meta(work, meta)
+        finished(part.index)
         seconds_audio += duration
         done_this_call += 1
         report_partial()
@@ -525,9 +666,11 @@ def convert_item(
             mp3=out / formats.part_filenames(p.index, total)[0],
             timing=out / formats.part_filenames(p.index, total)[1],
             duration=_recorded_duration(staging, meta, p.index, total),
+            hash=_recorded_hashes(meta).get(p.index),
         )
         for p in plan.parts
     ]
+    _log_reuse(plan.id, reconverting, reused, done_this_call)
     created, converted = meta["created"], meta.get("converted")
     obj = formats.manifest_dict(plan, results, created, converted, cover=cover_name, color=color)
     counts = {p.index: len(p.sentences) for p in plan.parts}
@@ -543,4 +686,11 @@ def convert_item(
     )
 
     _wipe(work)  # keep source/ for re-conversion
-    return ConvertResult("done", plan.id, out, manifest, seconds_audio, time.perf_counter() - t0)
+    return ConvertResult(
+        "done", plan.id, out, manifest, seconds_audio, time.perf_counter() - t0, reused
+    )
+
+
+def _log_reuse(item_id: str, reconverting: bool, reused: int, synthesized: int) -> None:
+    if reconverting:  # a reconversion: say how much of it was spared
+        log.info("%s: reused %d unchanged part(s), synthesized %d", item_id, reused, synthesized)

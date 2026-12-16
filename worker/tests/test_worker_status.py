@@ -190,3 +190,11 @@ def test_threaded_flush_waits_for_the_last_update():
     assert st.flush(timeout=5) is True
     st.close()
     assert drive.writes[-1]["message"] == "stopped"
+
+
+def test_rate_estimator_rebase_is_not_counted_as_speed():
+    r = RateEstimator()
+    r.observe(0.0, 0.0)
+    r.rebase(100.0, 0.5)  # half the book reused from the earlier conversion in 100 s
+    r.observe(160.0, 0.6)  # then 10 % synthesized in 60 s
+    assert r.eta() == 240  # 40 % left at 10 % per minute; the reused half says nothing

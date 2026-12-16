@@ -129,3 +129,4 @@ class PartResult:
     mp3: Path
     timing: Path
     duration: float  # seconds, from sample counts
+    hash: str | None = None  # manifest parts[].hash (ARCHITECTURE §2.1 "Part hash")
