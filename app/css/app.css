@@ -679,6 +679,21 @@ a {
   transition: transform 0.28s var(--ease), visibility 0s linear 0.28s;
 }
 
+/* Nothing in a sheet is text to select: a long press there would only start an iOS selection
+   that takes the next taps. Fields stay editable. */
+.sheet {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.sheet input,
+.sheet textarea {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
 .sheet.is-open {
   visibility: visible;
   transform: translateY(0);

@@ -196,6 +196,30 @@ test('long press (paused) on a word asks to fix it; the click that ends it does 
   w.reader.destroy();
 });
 
+test('paused, no text selection may start; the word under the finger is still read', async () => {
+  const w = readerWorld();
+  let classDuringCaret = null;
+  w.doc.caretRangeFromPoint = () => {
+    classDuringCaret = w.article.classList.contains('is-fixable');
+    return { startContainer: { nodeType: 3, data: 'A game of Quidditch.', parent: w.article.children[0], parentElement: w.article.children[0] }, startOffset: 13 };
+  };
+  let prevented = 0;
+  w.press('selectstart', { preventDefault: () => prevented++ });
+  assert.equal(prevented, 1, 'paused: selection blocked');
+  w.press('pointerdown');
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, ['Quidditch']);
+  assert.equal(classDuringCaret, false, 'text selectable again while the caret is read');
+  assert.ok(w.article.classList.contains('is-fixable'), 'and locked again after');
+  await wait(400);
+  assert.equal(w.sel().removed, 2, 'the selection is cleared again once the finger lifts');
+  w.player.playing = true;
+  w.player.dispatchEvent(new Event('statechange'));
+  w.press('selectstart', { preventDefault: () => prevented++ });
+  assert.equal(prevented, 1, 'playing: selection left to the browser');
+  w.reader.destroy();
+});
+
 test('a short tap seeks; a press that moves (scroll) or lifts early is no long press', async () => {
   const w = readerWorld();
   w.press('pointerdown');

@@ -521,7 +521,8 @@ export function createReader(
 
   // ---- long press on a sentence (paused only) ---------------------------------------------------
   // While playing nothing is done with a press, so the browser's own long press (text selection)
-  // is untouched; the iOS callout is suppressed on the text only while a long press is ours.
+  // is untouched; while paused a long press is ours, and the text is not selectable at all (iOS
+  // would otherwise select the page under the finger and over the sheet that opens).
   let press = null;
   let suppressClick = false;
   const pressable = typeof onSentencePress === 'function' || typeof onWordPress === 'function';
@@ -536,6 +537,10 @@ export function createReader(
   function wordUnder(x, y) {
     let node = null;
     let offset = 0;
+    // WebKit puts no caret in user-select: none text, so the text is selectable again for the
+    // length of this call only (synchronous: nothing is drawn, iOS cannot start a selection).
+    const locked = article.classList.contains('is-fixable');
+    if (locked) article.classList.remove('is-fixable');
     try {
       if (typeof doc.caretPositionFromPoint === 'function') {
         const p = doc.caretPositionFromPoint(x, y);
@@ -548,6 +553,8 @@ export function createReader(
       }
     } catch {
       return '';
+    } finally {
+      if (locked) markFixable();
     }
     if (!node || node.nodeType !== 3 || !article.contains(node)) return '';
     if (!node.parentElement?.closest?.('.reader__s')) return '';
@@ -571,8 +578,11 @@ export function createReader(
     const sentence = typeof onSentencePress === 'function' && Number.isInteger(part) && Number.isInteger(i);
     if (!word && !sentence) return;
     suppressClick = true; // the click that ends this press; cleared by the next press
-    // The sheet is modal: a selection left behind it would only confuse.
-    win?.getSelection?.()?.removeAllRanges?.();
+    // The sheet is modal: a selection left behind it would cover it and take its taps. iOS may
+    // still set one as the finger lifts, so clear again just after.
+    const clearSelection = () => win?.getSelection?.()?.removeAllRanges?.();
+    clearSelection();
+    setTimeout(clearSelection, 350);
     if (sentence) onSentencePress({ part, i, text: timeline.timing?.(part)?.sentences?.[i]?.text ?? span.textContent ?? '', word });
     else onWordPress(word);
   }
@@ -596,6 +606,11 @@ export function createReader(
     if (press && now() - press.at >= NATIVE_PRESS_MS && selectedWord()) firePress(press.x, press.y, { native: true, span: press.span });
     else cancelPress();
   };
+  // Paused, a long press is ours: no text selection may start in the text (CSS does the same
+  // through .is-fixable; this covers browsers that ignore user-select on a long press).
+  const onSelectStart = (e) => {
+    if (fixable()) e.preventDefault();
+  };
   const onStateChange = () => {
     if (player.playing) cancelPress();
     markFixable();
@@ -616,6 +631,7 @@ export function createReader(
     article.addEventListener('pointermove', onPressMove);
     article.addEventListener('pointerup', cancelPress);
     article.addEventListener('pointercancel', onPressCancel);
+    article.addEventListener('selectstart', onSelectStart);
     player.addEventListener('statechange', onStateChange);
     markFixable();
   }
@@ -645,6 +661,7 @@ export function createReader(
       article.removeEventListener('pointermove', onPressMove);
       article.removeEventListener('pointerup', cancelPress);
       article.removeEventListener('pointercancel', onPressCancel);
+      article.removeEventListener('selectstart', onSelectStart);
       player.removeEventListener('statechange', onStateChange);
       scroller.remove();
       back.remove();
