@@ -211,6 +211,23 @@ The app's word fixes. Same one-writer-per-device scheme as §2.4/§2.5: each dev
 - **Worker:** reads and merges every `state/pronunciations-*.json` at the start of each job (never mid-job), keeps the last good merge in `worker/state/pronunciations-app.json` for when Drive is unreachable, and layers it over `pronunciations.toml`: a live app entry replaces the TOML entry with the same language and key (matched ignoring capitals); a deleted app entry only removes the app layer. The worker never writes these files.
 - **Re-reading with fixes:** the app sends a normal reconvert request (§2.3) with the item's current engine and voice; unchanged parts are reused by hash, so only the chapters containing a fixed word are synthesised again.
 
+### 2.8 `state/bookmarks-<deviceId>.json` (bookmarks and highlights, added after Step 6)
+Bookmarks the listener makes in the app: a highlighted sentence with a colour and an optional note. Same one-writer-per-device scheme as §2.4/§2.5/§2.7. Shape:
+```json
+{
+  "version": 1,
+  "bookmarks": {
+    "b-3fa9c1d2": { "item": "dark-age-3503e678", "part": 12, "sentence": 41, "color": "amber",
+                    "note": "", "text": "First words of the sentence…",
+                    "created": "2026-12-16T13:00:00.000Z", "updated": "2026-12-16T13:00:00.000Z", "deleted": false }
+  }
+}
+```
+- Ids `b-<8 hex>`, random, never reused. `part` 1-based, `sentence` the sentence `i` in that part (§2.2): the same in every voice version (§2.1), so a bookmark shows in all of them. `color` one of `amber`, `green`, `blue`, `rose`, `violet` (the app maps them to theme colours; an unknown value shows as `amber`). `note` 0–2000 chars, plain text shown with `textContent`. `text` the first ≤ 120 characters of the sentence, kept so a list can show the bookmark without loading the part.
+- Merge per id: newest `updated` wins; on a tie `deleted: true` wins, then the larger canonical JSON (keys sorted). Deleting sets `deleted: true`.
+- Bookmarks of items that are not in the Library are kept but not shown; an item deleted everywhere (§2.4) takes its bookmarks with it on the device that deletes it (it writes them as deleted).
+- The worker never reads or writes bookmarks.
+
 ---
 
 ## 3. PC worker
