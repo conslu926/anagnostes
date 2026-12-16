@@ -9,7 +9,10 @@ dictionary) and role, and footnotes. Left out on purpose: Kokoro's batch size an
 checkpoint block size, which only change how many pieces run per forward pass (the output
 matches within float rounding), and the part's index and file names, which are not in the files.
 
-Bump ENGINE_REV whenever synthesis, assembly or encoding code changes what it produces.
+Bump ENGINE_REV whenever synthesis, assembly or encoding code changes what it produces. The versions
+of ffmpeg/LAME, Kokoro, misaki and the TTS models' code are NOT in the hash: after upgrading one of
+those, a reused part keeps the old encoder's or model's bytes (the same audio and timing, just not
+byte-identical with a fresh run); bump ENGINE_REV if that matters.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +31,7 @@ log = logging.getLogger(__name__)
 
 ENGINE_REV = 1
 LENGTH = 16  # hex characters
+_PART_FILE = re.compile(r"^part-\d{3,4}\.(mp3|json)$")
 
 
 def _file_digest(path: Path) -> str | None:
@@ -85,7 +90,41 @@ def part_hash(settings: dict[str, Any], part: PartPlan) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:LENGTH]
 
 
-def part_hashes(plan: ItemPlan, cfg: Config) -> dict[int, str]:
-    """{part index: hash} for every part of the plan."""
-    settings = item_settings(plan, cfg)
+def part_hashes(
+    plan: ItemPlan, cfg: Config, settings: dict[str, Any] | None = None
+) -> dict[int, str]:
+    """{part index: hash} for every part of the plan (`settings`: item_settings, if known)."""
+    if settings is None:
+        settings = item_settings(plan, cfg)
     return {p.index: part_hash(settings, p) for p in plan.parts}
+
+
+def settings_digest(settings: dict[str, Any]) -> str:
+    """A digest of `item_settings`: a work dir made under other settings, another ENGINE_REV or
+    other voice files is not resumed (its finished parts would not match their new hashes)."""
+    blob = json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def reusable_parts(manifest: Any) -> dict[int, dict]:
+    """The parts of a published manifest that carry a hash and well-formed file names and
+    duration: {index: manifest part}. Anything else in it is ignored."""
+    parts = manifest.get("parts") if isinstance(manifest, dict) else None
+    if not isinstance(parts, list):
+        return {}
+    found: dict[int, dict] = {}
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        index, h, d = p.get("index"), p.get("hash"), p.get("duration")
+        names = (p.get("audio"), p.get("timing"))
+        if (
+            isinstance(index, int)
+            and isinstance(h, str)
+            and isinstance(d, (int, float))
+            and not isinstance(d, bool)
+            and d > 0
+            and all(isinstance(n, str) and _PART_FILE.match(n) for n in names)
+        ):
+            found[index] = p
+    return found

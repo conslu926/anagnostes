@@ -149,3 +149,12 @@ def test_cache_round_trip_and_bad_cache(tmp_path, caplog):
     path.write_text("{broken", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
         assert ap.load_cache(path) == {}
+
+
+def test_newest_spelling_decides_even_when_it_is_a_tombstone(tmp_path):
+    base = toml(tmp_path, '[en]\n"mustang" = "toml"\n')
+    merged = {"en:mustang": e("app", T1), "en:Mustang": e("", T2, deleted=True)}
+    assert ap.layer(merged)["en"] == {}  # no app fix for the word at all
+    assert base.with_app(ap.layer(merged)).apply("a mustang", "en") == "a toml"
+    merged["en:MUSTANG"] = e("again", T3)  # a newer live spelling brings it back
+    assert ap.layer(merged)["en"] == {"MUSTANG": "again"}

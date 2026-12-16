@@ -71,7 +71,9 @@ class FakeDrive:
     def list_inbox(self) -> list[DriveFile]:
         self._call("list_inbox")
         return [
-            DriveFile(f.id, f.name, len(f.data)) for f in self.files.values() if f.folder == "Inbox"
+            DriveFile(f.id, f.name, len(f.data), md5=hashlib.md5(f.data).hexdigest())
+            for f in self.files.values()
+            if f.folder == "Inbox"
         ]
 
     def download(self, file_id: str, dest: Path) -> Path:
@@ -237,6 +239,8 @@ class FakeConvert:
             "title": title_hint,
             "id": item_id, "had_manifest": (out / "manifest.json").is_file(), "made": [],
             "fixes": app_pronunciations, "old_files": old_files,
+            "manifest": (out / "manifest.json").read_text(encoding="utf-8")
+            if (out / "manifest.json").is_file() else None,
         })  # fmt: skip
         if source.name in self.errors:
             raise self.errors[source.name]
@@ -308,11 +312,11 @@ def env(tmp_path):
     conv = FakeConvert(cfg)
     unloads: list[int] = []
 
-    def make(connect=None, threaded=False) -> Service:
+    def make(connect=None, threaded=False, convert=conv, sleep=None) -> Service:
         return Service(
             cfg,
             connect or (lambda: drive),
-            convert=conv,
+            convert=convert,
             scanner=InboxScanner(
                 local,
                 detect=lambda: None,
@@ -322,7 +326,7 @@ def env(tmp_path):
             ),
             clock=clock,
             wall=clock,
-            sleep=lambda s: None,
+            sleep=sleep or (lambda s: None),
             page_count=lambda p: 5,
             unload=lambda: unloads.append(1),
             threaded=threaded,
@@ -1471,7 +1475,7 @@ def test_library_parts_fetch_verifies_against_drive(env, tmp_path):
     from anagnostes.service import LibraryParts
 
     item_id = _library_item(env, "Note.txt", b"Body.\n")
-    old = LibraryParts(env.drive, item_id)
+    old = LibraryParts.load(env.drive, item_id)
     dest = tmp_path / "got.mp3"
     assert old.fetch("part-001.mp3", dest) and dest.read_bytes() == b"old"
     assert old.matches("part-001.mp3", dest)
@@ -1480,6 +1484,7 @@ def test_library_parts_fetch_verifies_against_drive(env, tmp_path):
     assert not old.matches("part-001.mp3", other)
     assert not old.fetch("part-009.mp3", tmp_path / "x.mp3")  # not published
     assert env.drive.calls.count("item_files") == 1  # listed once
+    assert old.part(1, "0123456789abcdef") is None  # this manifest lists no hashed parts
 
     real = env.drive.download
     env.drive.download = lambda fid, d: Path(d).write_bytes(b"bad") or Path(d)
@@ -1492,14 +1497,145 @@ def test_library_parts_give_up_after_a_drive_failure(env, tmp_path):
     from anagnostes.service import LibraryParts
 
     item_id = _library_item(env, "Note.txt", b"Body.\n")
-    old = LibraryParts(env.drive, item_id)
+    old = LibraryParts.load(env.drive, item_id)
     env.drive.fail("download", http_error(503))
     assert not old.fetch("part-001.mp3", tmp_path / "a.mp3")
     n = env.drive.calls.count("download")
     assert not old.fetch("part-001.mp3", tmp_path / "b.mp3")  # no more retries this job
     assert env.drive.calls.count("download") == n
 
-    broken = LibraryParts(env.drive, item_id)
-    env.drive.fail("item_files", http_error(500))
-    assert not broken.fetch("part-001.mp3", tmp_path / "c.mp3")
-    assert not broken.matches("part-001.mp3", tmp_path / "a.mp3")
+
+def test_startup_grace_sleep_never_runs_past_its_end(env):
+    from google.auth.exceptions import TransportError
+
+    def connect():
+        raise TransportError("network is unreachable")
+
+    slept, states = [], []
+
+    def sleep(s):
+        slept.append(s)
+        env.clock.t += s
+        states.append(status(env)["state"])
+        if states[-1] == "error":
+            raise KeyboardInterrupt
+
+    svc = env.make(connect, sleep=sleep)
+    svc.run_forever()
+    # 30 + 60 s of backoff, then only up to the end of the grace instead of a 120 s wait, so
+    # the poll that shows "error" runs about 2 minutes after the start (not ~210 s).
+    first_error = states.index("error")  # recorded in the sleep after that poll
+    assert slept[:2] == [30.0, 60.0] and first_error == 3
+    assert sum(slept[:first_error]) == pytest.approx(120.5)
+
+
+# ---- review fixes: Library manifest, rewritten requests, fixes fallback ---------------------------
+def test_reconvert_always_reads_the_library_manifest_again(env):
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    stale = env.cfg.work_dir / "out" / item_id / "manifest.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text('{"created": "local, never uploaded"}', encoding="utf-8")
+    env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    env.make().poll_once()
+    (call,) = env.conv.calls
+    assert json.loads(call["manifest"])["created"] == "2026-01-01T00:00:00Z"  # the Library's
+
+
+def test_request_sent_again_while_converting_is_run_again_not_deleted(env):
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    fid = env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    env.drive.add("state", "pronunciations-a.json", _fixes_doc(**{
+        "en:A": _fix("one", "2026-12-08T12:00:00.000Z")}))  # fmt: skip
+
+    def after_part(name, i):
+        if len(env.conv.calls) == 1:  # the user taps "re-read" again: same file, new bytes
+            env.drive.files[fid].data = b'{"engine": "simple", "again": 1}'
+            env.drive.add("state", "pronunciations-b.json", _fixes_doc(**{
+                "en:A": _fix("two", "2026-12-08T12:05:00.000Z")}))  # fmt: skip
+
+    env.conv.after_part = after_part
+    svc = env.make()
+    svc.poll_once()
+    assert fid in env.drive.files  # modified after it was read: never deleted
+    assert len(env.conv.calls) == 1
+    svc.poll_once()  # read again from the start, with the new fixes
+    assert len(env.conv.calls) == 2
+    assert env.conv.calls[1]["fixes"]["en:A"]["say"] == "two"
+    assert fid not in env.drive.files and env.drive.in_folder("Inbox") == {}
+
+
+def test_request_sent_again_while_queued_starts_over(env):
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    fid = env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    svc = env.make()
+    # It was read once and then deferred (Drive trouble while uploading).
+    env.drive.fail("upload_item", http_error(503))
+    svc.poll_once()
+    job_dir = next(d for d in (env.cfg.work_dir / "inbox").iterdir() if d.is_dir())
+    assert json.loads((job_dir / "job.json").read_text(encoding="utf-8"))["request_version"]
+    env.drive.files[fid].data = b'{"engine": "expressive", "voice": "me"}'
+    env.clock.t += 600
+    svc.poll_once()
+    assert [c["hints"].engine for c in env.conv.calls] == ["simple", "expressive"]
+    assert env.drive.in_folder("Inbox") == {}
+
+
+def test_unreadable_fixes_are_not_kept_for_the_job(env):
+    from google.auth.exceptions import TransportError
+
+    env.drive.fail("list_state_files", TransportError("offline"))
+    env.drive.add("Inbox", "Big Book.epub", b"PK epub bytes")
+    seen = []
+    env.conv.after_part = lambda name, i: seen.append(
+        sorted(p.name for p in (env.cfg.work_dir / "inbox").rglob("pronunciations-app.json"))
+    )
+    env.make().poll_once()
+    assert len(env.conv.calls) == 1 and seen and seen[0] == []  # no snapshot of the fallback
+
+
+def test_reconvert_waits_when_the_fixes_cannot_be_read(env):
+    from google.auth.exceptions import TransportError
+
+    item_id = _library_item(env, "Note.txt", b"Body.\n")
+    env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    env.drive.fail("list_state_files", TransportError("offline"))
+    svc = env.make()
+    svc.poll_once()
+    assert env.conv.calls == [] and len(env.drive.in_folder("Inbox")) == 1  # deferred
+    env.clock.t += 600
+    svc.poll_once()
+    assert len(env.conv.calls) == 1
+
+
+def test_reconvert_with_an_app_fix_synthesizes_only_the_changed_part(env, monkeypatch):
+    from test_pipeline import BOOK, FakeEngine
+
+    from anagnostes.tts import registry
+
+    eng = FakeEngine()
+    monkeypatch.setattr(registry, "get_engine", lambda name, cfg: eng)
+    monkeypatch.setattr(registry, "unload_others", lambda keep: None)
+    env.drive.add("Inbox", "[simple] Book.md", BOOK.encode("utf-8"))
+    svc = env.make(convert=None)  # the real pipeline
+    svc.poll_once()
+    (item_id,) = {f.folder.split("/")[1] for f in env.drive.files.values()
+                  if f.folder.startswith("Library/")}  # fmt: skip
+    first = env.drive.in_folder(f"Library/{item_id}")
+    assert len(eng.calls) == 3
+
+    env.drive.add("state", "pronunciations-iphone-1a2b3c4d.json", _fixes_doc(**{
+        "en:Alpha": _fix("Alfa", "2026-12-08T12:00:00.000Z")}))  # fmt: skip
+    env.drive.add("Inbox", f"{item_id}.reconvert.json", b'{"engine": "simple"}')
+    eng.calls.clear()
+    sent = len(env.drive.uploads)
+    svc.poll_once()
+    assert eng.spoken == ["Chapter Two", "Alfa beta gamma.", "Delta."]  # part 2 only
+    lib = env.drive.in_folder(f"Library/{item_id}")
+    assert {n: lib[n] for n in ("part-001.mp3", "part-001.json", "part-003.mp3")} == {
+        n: first[n] for n in ("part-001.mp3", "part-001.json", "part-003.mp3")}  # fmt: skip
+    assert lib["part-002.mp3"] != first["part-002.mp3"]
+    assert {n for _, n in env.drive.uploads[sent:]} == {
+        "part-002.mp3", "part-002.json", "manifest.json"}  # fmt: skip
+    m = json.loads(lib["manifest.json"])
+    assert m["converted"] and "status" not in m
+    assert env.drive.in_folder("Inbox") == {}

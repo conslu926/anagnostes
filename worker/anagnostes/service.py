@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from anagnostes import formats
+from anagnostes import formats, parthash
 from anagnostes.background import SideWorker, Task
 from anagnostes.config import Config
 from anagnostes.drive.auth import AUTH_HINT, AuthError
@@ -50,6 +50,7 @@ from anagnostes.drive.inbox import (
     InboxScanner,
     ScanResult,
     is_valid_item_id,
+    request_version,
     safe_filename,
     sha256_of,
     slug_for_key,
@@ -240,27 +241,39 @@ def _md5_file(path: Path) -> str:
 
 
 class LibraryParts:
-    """pipeline.OldFiles over `Library/<id>/`: the published files of the item being
-    reconverted, checked by size and md5 against what Drive reports. Any Drive failure only
-    means "not available" (the part is synthesised), and after one the rest are not tried, so
-    an outage costs one round of retries, not one per part."""
+    """pipeline.OldFiles over `Library/<id>/`: the published item being reconverted. Its
+    manifest decides which parts may be reused (by hash), and its files are checked by size and
+    md5 against what Drive reports. Any Drive failure only means "not available" (the part is
+    synthesised), and after one the rest are not tried, so an outage costs one round of
+    retries, not one per part."""
 
-    def __init__(self, drive: DriveLike, item_id: str) -> None:
+    def __init__(self, drive: DriveLike, item_id: str, files: list[DriveFile],
+                 manifest: Any) -> None:  # fmt: skip
         self._drive = drive
         self._item_id = item_id
-        self._listing: dict[str, DriveFile] | None = None
+        self._listing = {f.name: f for f in files if not f.is_folder}
+        self._parts = parthash.reusable_parts(manifest)
         self._broken = False
 
-    def _remote(self, name: str) -> DriveFile | None:
-        if self._broken:
-            return None
-        if self._listing is None:
+    @classmethod
+    def load(cls, drive: DriveLike, item_id: str) -> LibraryParts:
+        """List `Library/<id>/` and read its manifest (raises on a Drive failure)."""
+        files = drive.item_files(item_id)
+        m = next((f for f in files if f.name == "manifest.json"), None)
+        manifest = None
+        if m is not None:
             try:
-                self._listing = {f.name: f for f in self._drive.item_files(self._item_id)}
-            except Exception as e:  # noqa: BLE001
-                self._give_up("listing", e)
-                return None
-        return self._listing.get(name)
+                manifest = json.loads(drive.read_file(m.id))
+            except ValueError:
+                manifest = None
+        return cls(drive, item_id, files, manifest)
+
+    def part(self, index: int, part_hash: str) -> dict | None:
+        p = self._parts.get(index)
+        return p if p is not None and p["hash"] == part_hash else None
+
+    def _remote(self, name: str) -> DriveFile | None:
+        return None if self._broken else self._listing.get(name)
 
     def _give_up(self, what: str, e: BaseException) -> None:
         self._broken = True
@@ -341,6 +354,9 @@ class Service:
         self._cleaned = False
         self._started = clock()
         self._drive_answered = False  # ends the start-up grace early
+        # Inbox file versions (modifiedTime|md5) from the last listing: the app rewrites a
+        # reconvert request in place (same file id) when the user asks again.
+        self._inbox_versions: dict[str, str | None] = {}
         # Drive work that must not hold up synthesis, each on its own connection when threaded.
         self._uploads = SideWorker("partial-uploads", self._connect, threaded=threaded,
                                    shared=lambda: self.drive)  # fmt: skip
@@ -362,7 +378,7 @@ class Service:
             while True:
                 more = self.poll_once()
                 if not more:
-                    self._sleep(max(self.cfg.poll_interval_s, self.backoff))
+                    self._sleep(self._pause())
         except KeyboardInterrupt:
             log.info("Anagnostes worker stopped")
             self._cur = None
@@ -371,6 +387,15 @@ class Service:
             self.remote.close()
             self._uploads.close(timeout=1.0)
             return 0
+
+    def _pause(self) -> float:
+        """How long to sleep after a poll: the poll interval or the backoff, but never past the
+        end of the start-up grace, so a Drive that is still unreachable then shows as an error
+        about STARTUP_GRACE_S after the start rather than a whole backoff later."""
+        wait = max(self.cfg.poll_interval_s, self.backoff)
+        if self._in_grace():
+            wait = min(wait, self._started + STARTUP_GRACE_S - self._clock() + 0.5)
+        return max(wait, 0.0)
 
     def poll_once(self) -> bool:
         """One iteration. True when more work can run now and the loop should not sleep."""
@@ -553,6 +578,11 @@ class Service:
             self.scanner.scan(None)
             return False
         res = self.scanner.scan(api)
+        self._inbox_versions = {f"api:{f.id}": request_version(f) for f in api}
+        for key in self.scheduler.queued():
+            queued = self.scheduler.job(key)
+            if key != self.scheduler.current and queued is not None and self._rewritten(queued):
+                self._restart_request(queued)  # queued again below, as it is now
         before = self.scheduler.queued()
         if not self._cleaned and not quiet:
             self._cleaned = True
@@ -809,6 +839,9 @@ class Service:
             )
             self._write_state(job, stage="uploaded", item_id=item_id)
             log.info("Uploaded %s to Library/%s", job.name, item_id)
+        if self._request_rewritten(drive, job):
+            self._restart_request(job)  # never delete a request sent again since we read it
+            return
         self._remove_original(drive, job)
         self._finish(job, item_id)
 
@@ -831,11 +864,11 @@ class Service:
         from anagnostes.extract import FetchError
 
         fetched = self._fetch(drive, job)
+        self._note_request_version(job)
         try:
             old_files = None
             if job.is_reconvert:
-                source, hints, title = self._prepare_reconvert(drive, job, fetched)
-                old_files = LibraryParts(drive, job.reconvert_of or "")
+                source, hints, title, old_files = self._prepare_reconvert(drive, job, fetched)
             else:
                 hints, clean = parse_hints(job.name)  # the Inbox name, not the local copy's
                 source, title = fetched, (Path(clean).stem.strip() or None)
@@ -874,24 +907,70 @@ class Service:
         log.warning("%s: %s; try %d, next in %.0f min", job.name, e, attempts, delay / 60)
         return True
 
+    # ---- a reconvert request sent again (same file, rewritten in place) ------------------------
+    def _note_request_version(self, job: InboxJob) -> None:
+        """Remember which version of an app reconvert request this job read."""
+        if job.origin != "api" or not job.is_reconvert:
+            return
+        if "request_version" not in self._read_state(job):
+            self._write_state(job, request_version=self._inbox_versions.get(job.key))
+
+    def _rewritten(self, job: InboxJob, now: str | None = None) -> bool:
+        if job.origin != "api" or not job.is_reconvert:
+            return False
+        fetched = self._read_state(job).get("request_version")
+        now = now if now is not None else self._inbox_versions.get(job.key)
+        return bool(fetched) and bool(now) and now != fetched
+
+    def _request_rewritten(self, drive: DriveLike, job: InboxJob) -> bool:
+        """At the end of a reconvert: has the request been rewritten since it was read? Asks
+        Drive now (a short job may finish between two scans)."""
+        if job.origin != "api" or not job.is_reconvert:
+            return False
+        if not self._read_state(job).get("request_version"):
+            return False
+        files = self._drive(f"checking {job.name} in the Inbox", drive.list_inbox)
+        cur = next((f for f in files if f.id == job.file_id), None)
+        return cur is not None and self._rewritten(job, request_version(cur))
+
+    def _restart_request(self, job: InboxJob) -> None:
+        """The user asked again (e.g. after another pronunciation fix): forget what this job
+        read (request copy, fixes, stage) and run it from the start with the new request.
+        Unchanged parts are reused, so this is cheap."""
+        log.info("%s was sent again; reading it again from the start", job.name)
+        shutil.rmtree(self._job_dir(job), ignore_errors=True)
+        self.scheduler.remove(job.key)
+        self._troubles.pop(job.key, None)
+
     # ---- pronunciation fixes from the app (§2.7) ------------------------------------------------
     def _app_fixes(self, drive: DriveLike, job: InboxJob) -> app_pronounce.Entries:
         """The app's fixes for this job: read from Drive when the job first converts and kept
         in its folder, so a book paused for an article or a retry resumes with the same text
-        (a changed plan would start the book over). Never raises."""
+        (a changed plan would start the book over).
+
+        When Drive cannot be read, the last good merge is used and NOT kept for the job (the
+        next attempt reads Drive again); a reconvert, which is usually sent because of a new
+        fix, is deferred instead (_DriveTrouble) rather than read with possibly stale fixes."""
         snapshot = self._job_dir(job) / _FIXES_FILE
         if snapshot.is_file():
             return app_pronounce.load_cache(snapshot)
-        fixes = self._merge_app_fixes(drive)
+        fixes, problem = self._merge_app_fixes(drive)
+        if problem is not None:
+            if job.is_reconvert:
+                raise _DriveTrouble("reading the pronunciation fixes", problem)
+            return fixes
         try:
             app_pronounce.save_cache(snapshot, fixes)
         except OSError as e:
             log.info("Cannot keep the pronunciation fixes for %s (%s)", job.name, e)
         return fixes
 
-    def _merge_app_fixes(self, drive: DriveLike) -> app_pronounce.Entries:
+    def _merge_app_fixes(
+        self, drive: DriveLike
+    ) -> tuple[app_pronounce.Entries, BaseException | None]:
         """Every device's `state/pronunciations-*.json` merged with the last good merge (the
-        worker's local copy), which is saved again; just that copy when Drive cannot be read."""
+        worker's local copy), which is saved again; just that copy (and the error) when Drive
+        cannot be read."""
         cache = self.cfg.app_pronunciations
         known = app_pronounce.load_cache(cache)
         try:
@@ -909,14 +988,14 @@ class Service:
         except Exception as e:  # noqa: BLE001 - fixes are an extra; never hold up a job
             log.info("Could not read the app's pronunciation fixes (%s: %s); using the last "
                      "ones read (%d)", type(e).__name__, e, len(known))  # fmt: skip
-            return known
+            return known, e
         merged = app_pronounce.merge(known, *found)
         if cache is not None and merged != known:
             try:
                 app_pronounce.save_cache(cache, merged)
             except OSError as e:
                 log.warning("Cannot save %s (%s)", cache, e)
-        return merged
+        return merged, None
 
     def _call_convert(self, source: Path, hints: ItemHints, title: str | None, job: InboxJob,
                       fixes: app_pronounce.Entries | None = None,
@@ -932,7 +1011,10 @@ class Service:
                 return
             part, total, done, n = (int(g) for g in m.groups())
             frac = self._fraction(part, total, done, n)
-            self._eta.observe(self._clock(), frac)
+            if "(unchanged, reused)" in msg:  # copied, not synthesized: says nothing of speed
+                self._eta.rebase(self._clock(), frac)
+            else:
+                self._eta.observe(self._clock(), frac)
             if self._cur is not None:
                 self._cur.update(part=part, partsTotal=total, progress=round(frac, 3),
                                  etaSeconds=self._eta.eta())  # fmt: skip
@@ -1084,7 +1166,8 @@ class Service:
 
     # ---- reconversion --------------------------------------------------------------------------
     def _prepare_reconvert(self, drive: DriveLike, job: InboxJob,
-                           request: Path) -> tuple[Path, ItemHints, str | None]:  # fmt: skip
+                           request: Path) -> tuple[Path, ItemHints, str | None,
+                                                LibraryParts]:  # fmt: skip
         item_id = job.reconvert_of or ""
         if not is_valid_item_id(item_id):
             raise RequestError(f"{job.name}: {item_id!r} is not an item id")
@@ -1105,11 +1188,18 @@ class Service:
 
         remote = self._drive(f"looking up Library/{item_id}", lambda: drive.item_files(item_id))
         old_manifest = next((f for f in remote if f.name == "manifest.json"), None)
+        published = None
         if old_manifest is not None:  # lets the pipeline keep the item's original `created`
+            # Always the Library's copy, also on a retry: work/out/<id>/ may hold a newer
+            # conversion that was published locally but never uploaded (a crash in between).
             dest = self.out_root / item_id / "manifest.json"
-            if not dest.is_file():
-                self._drive(f"downloading Library/{item_id}/manifest.json",
-                            lambda: drive.download(old_manifest.id, dest))  # fmt: skip
+            self._drive(f"downloading Library/{item_id}/manifest.json",
+                        lambda: drive.download(old_manifest.id, dest))  # fmt: skip
+            try:
+                published = json.loads(dest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                published = None  # nothing reusable; the conversion itself is still fine
+        old_files = LibraryParts(drive, item_id, remote, published)
 
         source = self._cached_source(item_id)
         hint_name = source.name if source else ""
@@ -1133,4 +1223,4 @@ class Service:
             hints.voice = voice
         elif engine == "simple":
             hints.voice = None
-        return source, hints, Path(clean).stem.strip() or None
+        return source, hints, Path(clean).stem.strip() or None, old_files

@@ -198,6 +198,11 @@ class RateEstimator:
                 self._gained += df
         self._last = (t, fraction)
 
+    def rebase(self, t: float, fraction: float) -> None:
+        """Progress that was not work (a part reused from the earlier conversion, however long
+        its download took): move the baseline without counting it as speed."""
+        self._last = (t, fraction)
+
     def eta(self) -> int | None:
         if self._last is None or self._span < self.MIN_SPAN_S or self._gained <= 0:
             return None
