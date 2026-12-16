@@ -1035,6 +1035,28 @@ def test_work_dir_from_before_settings_were_recorded_still_resumes(tmp_path, cfg
     assert "hash" not in m["parts"][0] and "hash" in m["parts"][1]  # unknown: none claimed
 
 
+def test_legacy_resume_drops_checkpoints_of_the_unfinished_part(tmp_path, cfg, fake, monkeypatch):
+    # Checkpoints from before settings were recorded were made under unknown settings: the part
+    # that was mid-synthesis is read again from its start, so its recorded hash is honest.
+    monkeypatch.setattr(pipeline, "BLOCK_SENTENCES", 3)
+    text = "\n\n".join(f"Sentence number {i} is here." for i in range(8))
+    src = write(tmp_path, "many.txt", "Many\n\n" + text + "\n")
+    out = tmp_path / "out"
+    fake.fail_on = "number 6"
+    with pytest.raises(RuntimeError):
+        pipeline.convert_item(src, ItemHints(), cfg, out, title_hint="Many")
+    work = next(cfg.work_dir.iterdir())
+    assert list(work.glob("part-001.chunks/*.npz"))
+    meta = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+    del meta["settings"], meta["hashes"]  # as an older worker wrote it
+    (work / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    fake.fail_on = None
+    fake.calls.clear()
+    res = pipeline.convert_item(src, ItemHints(), cfg, out, title_hint="Many")
+    assert "Sentence number 0 is here." in fake.spoken  # not resumed from old checkpoints
+    assert "hash" in check_output(res, 1)["parts"][0]
+
+
 def test_part_hash_covers_tags_voices_bitrate_and_engine_rev(tmp_path, cfg, monkeypatch):
     from anagnostes import parthash
 

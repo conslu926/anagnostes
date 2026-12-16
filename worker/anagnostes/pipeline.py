@@ -166,6 +166,10 @@ def _prepare_work(plan: ItemPlan, source: Path, work: Path, out: Path, settings:
             return meta
         if "settings" not in meta:
             # Started before settings were recorded: resume (its finished parts get no hash).
+            # The part that was mid-synthesis has checkpoints made under unknown settings: drop
+            # them, or that part would finish from them and be recorded with today's hash.
+            for chunks in work.glob("part-*.chunks"):
+                shutil.rmtree(chunks, ignore_errors=True)
             log.info("Resuming %s", plan.id)
             meta["settings"] = settings
             formats.atomic_write_json(meta_path, meta)

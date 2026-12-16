@@ -929,7 +929,12 @@ class Service:
             return False
         if not self._read_state(job).get("request_version"):
             return False
-        files = self._drive(f"checking {job.name} in the Inbox", drive.list_inbox)
+        try:
+            files = drive.list_inbox()
+        except Exception as e:
+            # Never an item fault (the conversion succeeded): keep the request and let the next
+            # attempt look again, like any other Drive trouble.
+            raise _DriveTrouble(f"checking {job.name} in the Inbox", e) from e
         cur = next((f for f in files if f.id == job.file_id), None)
         return cur is not None and self._rewritten(job, request_version(cur))
 
