@@ -212,7 +212,7 @@ The app's word fixes. Same one-writer-per-device scheme as §2.4/§2.5: each dev
 - **Re-reading with fixes:** the app sends a normal reconvert request (§2.3) with the item's current engine and voice; unchanged parts are reused by hash, so only the chapters containing a fixed word are synthesised again.
 
 ### 2.8 `state/bookmarks-<deviceId>.json` (bookmarks and highlights, added after Step 6)
-Bookmarks the listener makes in the app: a highlighted sentence with a colour and an optional note. Same one-writer-per-device scheme as §2.4/§2.5/§2.7. Shape:
+Bookmarks the listener makes in the app: a highlighted sentence, or a chosen word, phrase or passage within one part, with a colour and an optional note. Same one-writer-per-device scheme as §2.4/§2.5/§2.7. Shape:
 ```json
 {
   "version": 1,
@@ -224,6 +224,8 @@ Bookmarks the listener makes in the app: a highlighted sentence with a colour an
 }
 ```
 - Ids `b-<8 hex>`, random, never reused. `part` 1-based, `sentence` the sentence `i` in that part (§2.2): the same in every voice version (§2.1), so a bookmark shows in all of them. `color` one of `amber`, `green`, `blue`, `rose`, `violet` (the app maps them to theme colours; an unknown value shows as `amber`). `note` 0–2000 chars, plain text shown with `textContent`. `text` the first ≤ 120 characters of the sentence, kept so a list can show the bookmark without loading the part.
+- **Ranges** (a word, a phrase or a passage). Optional fields, all three or none:
+  `"from": 12, "endSentence": 43, "to": 57`. The bookmark covers the text from character `from` of sentence `sentence` up to, not including, character `to` of sentence `endSentence`, all in the same `part`. Offsets count UTF-16 code units (JavaScript string indices) in that sentence's `text` from `part-NNN.json` (§2.2), the same text the reader shows. Rules: `sentence ≤ endSentence`; `0 ≤ from ≤ len(start text)`, `0 ≤ to ≤ len(end text)`; when `sentence == endSentence`, `from < to`. A bookmark without them covers the whole sentence `sentence` (every bookmark made before ranges, and the dock button's). A reader that does not know ranges shows the bookmark on its start sentence, which is still right. Ranges may overlap other bookmarks; where they do, the newer `created` is drawn on top. With a range, `text` is the first ≤ 120 characters of the covered text (not of the sentence). An app that finds the fields malformed or out of bounds for the loaded part ignores them and shows the whole start sentence.
 - Merge per id: newest `updated` wins; on a tie `deleted: true` wins, then the larger canonical JSON (keys sorted). Deleting sets `deleted: true`.
 - Bookmarks of items that are not in the Library are kept but not shown; an item deleted everywhere (§2.4) takes its bookmarks with it on the device that deletes it (it writes them as deleted).
 - The worker never reads or writes bookmarks.
