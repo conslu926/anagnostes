@@ -1,0 +1,248 @@
+/* Bookmarks (js/ui/bookmarks.js, docs/design.md "Bookmarks"): the bookmark sheet (colour swatches,
+   note), the sentence actions, bookmark rows (contents sheet tab and the list from Settings) and
+   the note marker in the text. Tokens from css/app.css only; the five bookmark colours are the
+   --bm-* tokens there. */
+
+.bm-amber { --bm: var(--bm-amber); }
+.bm-green { --bm: var(--bm-green); }
+.bm-blue { --bm: var(--bm-blue); }
+.bm-rose { --bm: var(--bm-rose); }
+.bm-violet { --bm: var(--bm-violet); }
+
+/* ---- the sheet */
+.bm-form,
+.bm-all {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+/* The sentence the bookmark is on: Literata, muted, at most three lines. */
+.bm-sentence {
+  margin: 0 0 var(--space);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-family: var(--font-text);
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.bm-sentence:empty {
+  display: none;
+}
+
+.bm-label {
+  margin: calc(var(--space) * 0.5) 0 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.bm-swatches {
+  display: flex;
+  gap: calc(var(--space) * 1.5);
+}
+
+/* A 32 px dot inside a 44 px target; the chosen one gets a ring in --fg. */
+.bm-swatch {
+  position: relative;
+  flex: none;
+  width: var(--tap);
+  height: var(--tap);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.bm-swatch::before {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border-radius: 50%;
+  background: var(--bm);
+}
+
+.bm-swatch[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border: 2px solid var(--fg);
+  border-radius: 50%;
+}
+
+.bm-swatch:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.bm-note-input {
+  min-height: calc(var(--tap) * 2);
+  padding: var(--space) calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px; /* 16 px or more: iOS does not zoom into the field */
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.bm-note-input:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 0;
+}
+
+.bm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space);
+  margin-top: var(--space);
+}
+
+.bm-delete {
+  margin-right: auto;
+}
+
+/* ---- rows */
+.bm-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bm-li + .bm-li {
+  border-top: 1px solid var(--border);
+}
+
+.bm-row {
+  display: grid;
+  grid-template-columns: 12px 1fr;
+  align-items: start;
+  gap: calc(var(--space) * 1.25);
+  width: 100%;
+  min-height: var(--tap);
+  padding: calc(var(--space) * 1.25) var(--space) calc(var(--space) * 1.25) 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.bm-row:active {
+  background: var(--surface-2);
+}
+
+.bm-row:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+.bm-dot {
+  width: 10px;
+  height: 10px;
+  margin-top: 6px;
+  justify-self: center;
+  border-radius: 50%;
+  background: var(--bm);
+}
+
+.bm-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bm-row-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-family: var(--font-text);
+  font-size: 15px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.bm-row-note,
+.bm-row-chapter {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.bm-row-note {
+  color: var(--fg);
+}
+
+.bm-group + .bm-group {
+  margin-top: calc(var(--space) * 2);
+}
+
+.bm-group-title {
+  margin: 0 0 calc(var(--space) * 0.5);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-text);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.bm-empty {
+  margin: 0;
+  padding: var(--space) 0;
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ---- the note marker after a bookmarked sentence (reader) */
+.bm-note-mark {
+  position: relative;
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  margin: 0 6px 0 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--bm);
+  color: var(--bg);
+  vertical-align: -2px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* A 28 px target, kept inside the mark's own margins (and half a line up and down): a bigger
+   one would sit over the neighbouring words and take their taps (seek) and long presses. */
+.bm-note-mark::after {
+  content: "";
+  position: absolute;
+  inset: -5px -6px -5px -8px;
+}
+
+.bm-note-mark svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 2px;
+}
+
+.bm-note-mark:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}

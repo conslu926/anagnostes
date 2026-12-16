@@ -170,3 +170,25 @@ h4.reader__h {
     scroll-behavior: auto;
   }
 }
+
+/* A bookmarked sentence (§2.8): a soft tint of its colour, its text in --fg so it stays AA on
+   every tint in both themes. Distinct from the playing sentence's tone band; when both apply
+   the band wins and the bookmark keeps a 2 px line of its colour underneath. */
+.reader__s.is-bm {
+  --bm: var(--bm-amber);
+  background: color-mix(in srgb, var(--bm) var(--bm-mix), transparent);
+  color: var(--fg);
+  padding: 1px 3px;
+  margin: 0 -3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.reader__s.is-bm[data-bm="green"] { --bm: var(--bm-green); }
+.reader__s.is-bm[data-bm="blue"] { --bm: var(--bm-blue); }
+.reader__s.is-bm[data-bm="rose"] { --bm: var(--bm-rose); }
+.reader__s.is-bm[data-bm="violet"] { --bm: var(--bm-violet); }
+
+.reader__s.is-bm.is-current {
+  background: var(--highlight);
+  box-shadow: inset 0 -2px 0 var(--bm);
+}

@@ -3,14 +3,23 @@
 // reads the worker's Drive tree through drive.js (ARCHITECTURE §4.5) with the same methods.
 //
 // A static server cannot list folders, so a local Library carries `index.json`:
-//   {"items": [{"id": "<id>", "updated": "<ISO time the manifest was written>"}]}
-// written by scripts/make-testlib.py.
+//   {"items": [{"id": "<id>", "updated": "<ISO time the manifest was written>",
+//               "voices": [{"variant": "<vkey>", "updated": "<ISO>"}]}]}
+// written by scripts/make-testlib.py (`voices` optional: the item's voice versions, §2.1, in
+// `<id>/voices/<vkey>/`).
+//
+// Voice versions (§2.1): every method that reads an item (getManifest, getTiming, getAudio,
+// getCover) also takes a version's media key `<id>~<vkey>` (voices.js mediaKey) and then reads
+// `Library/<id>/voices/<vkey>/`. listItems() gives each item's versions as `versions`.
 
 import { parseManifest, parseTiming, parseProgress, parseWorkerStatus } from './formats.js';
 import { mergeProgress } from './progress.js';
 import { parseShelves, mergeShelves, emptyShelves } from './shelves.js';
 import { parsePronunciations, mergePronunciations, emptyPronunciations } from './pronunciations.js';
+import { parseBookmarks, mergeBookmarks, emptyBookmarks } from './bookmarks.js';
 import { quote, FOLDER_MIME } from './drive.js';
+import { VKEY_RE, mediaKey, splitMediaKey, voiceRequestDisplay } from './voices.js';
+import { VOICE_VERSIONS } from './config.js';
 
 export class SourceError extends Error {
   constructor(message, { status, code } = {}) {
@@ -40,6 +49,12 @@ export class LocalFolderSource {
     return new URL(parts.map(encodeURIComponent).join('/'), new URL(this.base, globalThis.location?.href)).href;
   }
 
+  /** The URL of a file in an item's (or a version's) folder. */
+  _fileUrl(key, name) {
+    const { id, variant } = splitMediaKey(key);
+    return variant ? this._url(id, 'voices', variant, name) : this._url(id, name);
+  }
+
   async _get(url) {
     let res;
     try {
@@ -51,7 +66,10 @@ export class LocalFolderSource {
     return res;
   }
 
-  /** @returns {Promise<{id:string, manifestUpdated:string}[]>} */
+  /**
+   * @returns {Promise<{id:string, manifestUpdated:string,
+   *   versions:{variant:string, manifestUpdated:string}[]}[]>}
+   */
   async listItems() {
     const res = await this._get(this._url('index.json'));
     let data;
@@ -63,12 +81,18 @@ export class LocalFolderSource {
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
       .filter((x) => x && typeof x.id === 'string' && x.id)
-      .map((x) => ({ id: x.id, manifestUpdated: typeof x.updated === 'string' ? x.updated : '' }));
+      .map((x) => ({
+        id: x.id,
+        manifestUpdated: typeof x.updated === 'string' ? x.updated : '',
+        versions: (Array.isArray(x.voices) ? x.voices : [])
+          .filter((v) => v && VKEY_RE.test(v.variant ?? ''))
+          .map((v) => ({ variant: v.variant, manifestUpdated: typeof v.updated === 'string' ? v.updated : '' })),
+      }));
   }
 
   /** @returns {Promise<import('./formats.js').Manifest>} */
   async getManifest(id) {
-    const res = await this._get(this._url(id, 'manifest.json'));
+    const res = await this._get(this._fileUrl(id, 'manifest.json'));
     const m = parseManifest(await res.text());
     this._manifests.set(id, m);
     return m;
@@ -83,7 +107,7 @@ export class LocalFolderSource {
     const m = await this._manifest(id);
     const p = m.parts[part - 1];
     if (!p) throw new SourceError(`${id}: no part ${part}`);
-    const res = await this._get(this._url(id, p.timing));
+    const res = await this._get(this._fileUrl(id, p.timing));
     return parseTiming(await res.text());
   }
 
@@ -92,7 +116,7 @@ export class LocalFolderSource {
     const m = await this._manifest(id);
     const p = m.parts[part - 1];
     if (!p) throw new SourceError(`${id}: no part ${part}`);
-    const res = await this._get(this._url(id, p.audio));
+    const res = await this._get(this._fileUrl(id, p.audio));
     return res.blob();
   }
 
@@ -104,7 +128,7 @@ export class LocalFolderSource {
   async getCover(id) {
     const m = await this._manifest(id);
     if (!m.cover) return null;
-    const res = await this._get(this._url(id, m.cover));
+    const res = await this._get(this._fileUrl(id, m.cover));
     return res.blob();
   }
 
@@ -167,8 +191,31 @@ export class LocalFolderSource {
     }
   }
 
+  // Bookmarks for a local Library also live on this device only.
+  /** @returns {Promise<import('./bookmarks.js').BookmarksFile>} */
+  async readBookmarks() {
+    try {
+      return parseBookmarks(this._storage?.getItem('anagnostes.localsource.bookmarks') ?? null);
+    } catch {
+      return emptyBookmarks();
+    }
+  }
+
+  async writeBookmarks(file) {
+    const current = await this.readBookmarks();
+    try {
+      this._storage?.setItem('anagnostes.localsource.bookmarks', JSON.stringify(mergeBookmarks(file, current)));
+    } catch {
+      /* storage blocked */
+    }
+  }
+
   /** Not possible: the test library is static files. The app does not offer it (canDeleteItems). */
   async deleteItem() {
+    throw new SourceError('Deleting needs Google Drive; the local test library is read-only.', { code: 'unsupported' });
+  }
+
+  async deleteVersion() {
     throw new SourceError('Deleting needs Google Drive; the local test library is read-only.', { code: 'unsupported' });
   }
 
@@ -198,6 +245,10 @@ export class LocalFolderSource {
   async requestReconvert() {
     throw new SourceError('Reconverting needs Google Drive (Step 5).');
   }
+
+  async requestVoice() {
+    throw new SourceError('Adding a voice needs Google Drive.', { code: 'unsupported' });
+  }
 }
 
 // ---- Google Drive ------------------------------------------------------------------------------
@@ -207,6 +258,8 @@ const LAYOUT_KEY = 'anagnostes.drive.layout';
 const PROGRESS_NAME = /^progress-[A-Za-z0-9_-]+\.json$/;
 const SHELVES_NAME = /^shelves-[A-Za-z0-9_-]+\.json$/;
 const PRONUNCIATIONS_NAME = /^pronunciations-[A-Za-z0-9_-]+\.json$/;
+const BOOKMARKS_NAME = /^bookmarks-[A-Za-z0-9_-]+\.json$/;
+const VOICE_NAME = /^(.+)\.voice\.json$/;
 const WORKER_STATUS = 'worker-status.json';
 const RECONVERT_NAME = /^(.+)\.reconvert\.json$/;
 const ENGINES = new Set(['simple', 'expressive']);
@@ -403,6 +456,8 @@ export function mimeFor(name) {
 export function inboxDisplayName(name) {
   const m = RECONVERT_NAME.exec(String(name ?? ''));
   if (m) return `${m[1]} (new voice)`;
+  const v = VOICE_NAME.exec(String(name ?? ''));
+  if (v) return voiceRequestDisplay(v[1]);
   return stripInboxTags(name);
 }
 
@@ -417,10 +472,13 @@ export function inboxDisplayName(name) {
 export class DriveSource {
   /**
    * @param {{drive: import('./drive.js').Drive, storage?: Storage, deviceId?: string,
-   *   deviceKind?: string}} o
+   *   deviceKind?: string, voiceVersions?: boolean}} o
+   *   `voiceVersions` (default config.js VOICE_VERSIONS): list `voices/` folders, send `variant`
+   *   in reconvert requests and allow `<id>.voice.json`. Off, none of these happen.
    */
-  constructor({ drive, storage = globalThis.localStorage, deviceId, deviceKind = 'device' }) {
+  constructor({ drive, storage = globalThis.localStorage, deviceId, deviceKind = 'device', voiceVersions = VOICE_VERSIONS }) {
     this.drive = drive;
+    this.voiceVersions = Boolean(voiceVersions);
     this._storage = storage;
     this.deviceKind = deviceKind;
     this.deviceId = deviceId || makeDeviceId(deviceKind, storage);
@@ -436,6 +494,8 @@ export class DriveSource {
     this._shelfWrites = Promise.resolve(); // shelves writes, one at a time
     this._pronunciationsFileId = null;
     this._pronunciationWrites = Promise.resolve(); // pronunciation writes, one at a time
+    this._bookmarksFileId = null;
+    this._bookmarkWrites = Promise.resolve(); // bookmark writes, one at a time
     this.canDeleteItems = true;
     this._statusFileId = null;
     this._gen = 0; // bumped by clearCache(); late answers from before it are dropped
@@ -473,6 +533,7 @@ export class DriveSource {
     this._ownFileId = null;
     this._shelvesFileId = null;
     this._pronunciationsFileId = null;
+    this._bookmarksFileId = null;
     this._statusFileId = null;
     try {
       this._storage?.removeItem(LAYOUT_KEY);
@@ -560,38 +621,89 @@ export class DriveSource {
 
   /**
    * Items = Library folders holding a manifest.json; the folder name is the item id and the
-   * manifest's modifiedTime is `manifestUpdated`.
-   * @returns {Promise<{id:string, manifestUpdated:string}[]>}
+   * manifest's modifiedTime is `manifestUpdated`. Each item's voice versions (§2.1) are the
+   * folders `Library/<id>/voices/<vkey>/` holding a manifest.json, found in the same listing of
+   * every folder (drive.file shows only the worker's), so this stays three calls however many
+   * items there are.
+   * @returns {Promise<{id:string, manifestUpdated:string,
+   *   versions:{variant:string, manifestUpdated:string}[]}[]>}
    */
   async listItems() {
     return this._withLayout(async (L) => {
-      const [folders, manifests] = await Promise.all([
+      const [folders, manifests, allFolders] = await Promise.all([
         this.drive.list(`${quote(L.library)} in parents and mimeType='${FOLDER_MIME}' and trashed=false`, 'files(id,name)'),
         this.drive.list(`name='manifest.json' and trashed=false`, 'files(id,parents,modifiedTime)'),
+        // Only needed to find voices/ folders; skipped while voice versions are off.
+        this.voiceVersions ? this.drive.list(`mimeType='${FOLDER_MIME}' and trashed=false`, 'files(id,name,parents)') : [],
       ]);
       const folderName = new Map(folders.map((f) => [f.id, f.name]));
+      // voices/ folder id -> item id; version folder id -> {id, variant}
+      const voicesOf = new Map();
+      for (const f of allFolders) {
+        const item = (f.parents ?? []).map((p) => folderName.get(p)).find(Boolean);
+        if (f.name === 'voices' && item) voicesOf.set(f.id, item);
+      }
+      const versionFolder = new Map();
+      for (const f of allFolders) {
+        const item = (f.parents ?? []).map((p) => voicesOf.get(p)).find(Boolean);
+        if (item && VKEY_RE.test(f.name ?? '')) versionFolder.set(f.id, { id: item, variant: f.name });
+      }
       const found = new Map();
+      const keep = (key, info) => {
+        const prev = found.get(key);
+        if (prev && String(prev.modifiedTime ?? '') >= String(info.modifiedTime ?? '')) return;
+        found.set(key, info);
+      };
       for (const m of manifests) {
+        const info = { fileId: m.id, modifiedTime: m.modifiedTime ?? '' };
         const folderId = (m.parents ?? []).find((p) => folderName.has(p));
-        if (!folderId) continue; // a manifest elsewhere (not in Library/<id>/)
-        const id = folderName.get(folderId);
-        const prev = found.get(id);
-        if (prev && String(prev.modifiedTime ?? '') >= String(m.modifiedTime ?? '')) continue;
-        found.set(id, { folderId, fileId: m.id, modifiedTime: m.modifiedTime ?? '' });
+        if (folderId) {
+          keep(folderName.get(folderId), { ...info, folderId });
+          continue;
+        }
+        const vf = (m.parents ?? []).find((p) => versionFolder.has(p));
+        if (!vf) continue; // a manifest elsewhere (not in Library/<id>/ or a voice version)
+        const { id, variant } = versionFolder.get(vf);
+        keep(mediaKey(id, variant), { ...info, folderId: vf });
       }
-      for (const [id, info] of found) {
-        const known = this._items.get(id);
+      for (const [key, info] of found) {
+        const known = this._items.get(key);
         // A new manifest means a reconversion: part files may have changed.
-        if (known && (known.modifiedTime !== info.modifiedTime || known.folderId !== info.folderId)) this._dropItem(id);
-        this._items.set(id, info);
+        if (known && (known.modifiedTime !== info.modifiedTime || known.folderId !== info.folderId)) this._dropItem(key);
+        this._items.set(key, info);
       }
-      return [...found].map(([id, info]) => ({ id, manifestUpdated: info.modifiedTime }));
+      const out = new Map();
+      for (const [key, info] of found) {
+        const { id, variant } = splitMediaKey(key);
+        if (!variant) out.set(id, { id, manifestUpdated: info.modifiedTime, versions: [] });
+      }
+      for (const [key, info] of found) {
+        const { id, variant } = splitMediaKey(key);
+        if (variant) out.get(id)?.versions.push({ variant, manifestUpdated: info.modifiedTime });
+      }
+      return [...out.values()];
     });
   }
 
   async _folderId(id) {
     const known = this._items.get(id);
     if (known) return known.folderId;
+    const { id: item, variant } = splitMediaKey(id);
+    if (variant) {
+      // Library/<id>/voices/<vkey>/, looked up by name.
+      const parent = await this._folderId(item);
+      const child = async (inside, name) => {
+        const hits = await this.drive.list(
+          `name=${quote(name)} and ${quote(inside)} in parents and mimeType='${FOLDER_MIME}' and trashed=false`,
+          'files(id,name)',
+        );
+        if (!hits.length) throw new SourceError(`${id}: not in the Drive Library`, { status: 404 });
+        return hits[0].id;
+      };
+      const folderId = await child(await child(parent, 'voices'), variant);
+      this._items.set(id, { folderId });
+      return folderId;
+    }
     return this._withLayout(async (L) => {
       const hits = await this.drive.list(
         `name=${quote(id)} and ${quote(L.library)} in parents and mimeType='${FOLDER_MIME}' and trashed=false`,
@@ -827,6 +939,30 @@ export class DriveSource {
     return run;
   }
 
+  // ---- bookmarks (§2.8: one file per device) -------------------------------------------------
+  get _bookmarksName() {
+    return `bookmarks-${this.deviceId}.json`;
+  }
+
+  /**
+   * Every device's `state/bookmarks-*.json`, merged per id (§2.8). A file that cannot be read as
+   * bookmarks counts as empty.
+   * @returns {Promise<import('./bookmarks.js').BookmarksFile>}
+   */
+  readBookmarks() {
+    return this._readStateFiles(BOOKMARKS_NAME, this._bookmarksName, '_bookmarksFileId', parseBookmarks, mergeBookmarks, emptyBookmarks());
+  }
+
+  /**
+   * Overwrite this device's own bookmarks file (created on first write); one write at a time.
+   * @param {import('./bookmarks.js').BookmarksFile} file
+   */
+  writeBookmarks(file) {
+    const run = this._bookmarkWrites.then(() => this._writeOwnState(this._bookmarksName, JSON.stringify(file), '_bookmarksFileId'));
+    this._bookmarkWrites = run.catch(() => {});
+    return run;
+  }
+
   /** Create or overwrite `state/<name>`; `idKey` caches its file id on this object. */
   async _writeOwnState(name, body, idKey) {
     await this._withLayout(async (L) => {
@@ -930,6 +1066,53 @@ export class DriveSource {
     });
     this._items.delete(id);
     this._dropItem(id);
+    for (const key of [...this._items.keys()]) {
+      if (splitMediaKey(key).id === id) {
+        this._items.delete(key);
+        this._dropItem(key);
+      }
+    }
+    return { alreadyGone: deleted === 0, serverTime };
+  }
+
+  /**
+   * Permanently delete one voice version everywhere (§2.1): `Library/<id>/voices/<vkey>/`, in
+   * every Library folder of that name. Gone already (404, or not found) counts as deleted.
+   * @param {string} id
+   * @param {string} variant
+   * @returns {Promise<{alreadyGone:boolean, serverTime:string|null}>}
+   */
+  async deleteVersion(id, variant) {
+    if (typeof id !== 'string' || !ITEM_ID.test(id)) throw new SourceError(`not an item id: ${String(id).slice(0, 60)}`);
+    if (typeof variant !== 'string' || !VKEY_RE.test(variant)) throw new SourceError(`not a voice version: ${String(variant).slice(0, 60)}`);
+    let serverTime = null;
+    let deleted = 0;
+    const folders = async (name, parent) =>
+      (
+        await this.drive.list(
+          `name=${quote(name)} and ${quote(parent)} in parents and mimeType='${FOLDER_MIME}' and trashed=false`,
+          'files(id,name,parents)',
+        )
+      ).filter((f) => f.name === name && (!f.parents || f.parents.includes(parent)));
+    await this._withLayout(async (L) => {
+      deleted = 0;
+      for (const item of await folders(id, L.library)) {
+        for (const voices of await folders('voices', item.id)) {
+          for (const v of await folders(variant, voices.id)) {
+            try {
+              const r = await this.drive.deleteFile(v.id);
+              if (r?.serverTime) serverTime = r.serverTime;
+              deleted += 1;
+            } catch (e) {
+              if (e?.status !== 404) throw e;
+            }
+          }
+        }
+      }
+    });
+    const key = mediaKey(id, variant);
+    this._items.delete(key);
+    this._dropItem(key);
     return { alreadyGone: deleted === 0, serverTime };
   }
 
@@ -975,21 +1158,69 @@ export class DriveSource {
   }
 
   /**
-   * Ask the PC to convert an item again in another voice: `Inbox/<id>.reconvert.json` (§2.3).
+   * Ask the PC to convert an item again: `Inbox/<id>.reconvert.json` (§2.3). With `variant`, only
+   * that voice version is re-read; without, the main version.
    * @param {string} id
    * @param {'simple'|'expressive'} engine
    * @param {string} [voice]
+   * @param {string|null} [variant]
    */
-  async requestReconvert(id, engine, voice) {
+  async requestReconvert(id, engine, voice, variant = null) {
     if (!ENGINES.has(engine)) throw new SourceError(`unknown engine ${engine}`);
+    if (variant && !VKEY_RE.test(variant)) throw new SourceError(`not a voice version: ${String(variant).slice(0, 60)}`);
     const name = `${id}.reconvert.json`;
     const req = { action: 'reconvert', id, engine };
     if (voice) req.voice = voice;
+    // The PC worker understands `variant` only once voice versions are on (config.js).
+    if (variant && this.voiceVersions) req.variant = variant;
     const body = JSON.stringify(req);
     await this._withLayout(async (L) => {
       const hits = await this.drive.list(`name=${quote(name)} and ${quote(L.inbox)} in parents and trashed=false`, 'files(id,name)');
       if (hits.length) await this.drive.updateMedia(hits[0].id, body, 'application/json');
       else await this.drive.uploadMultipart(L.inbox, name, body, 'application/json');
+    });
+  }
+
+  /**
+   * Ask the PC to make the item in another voice: `Inbox/<id>.voice.json` (§2.3 "Add a voice").
+   * One request per item waits at a time (the file name is per item): a waiting request for
+   * another voice is not overwritten (SourceError `code: 'busy'`); the same voice again is fine.
+   * @param {string} id
+   * @param {'simple'|'expressive'} engine
+   * @param {string} voice
+   */
+  async requestVoice(id, engine, voice) {
+    if (!this.voiceVersions) throw new SourceError('Adding a voice is not available yet.', { code: 'unsupported' });
+    if (typeof id !== 'string' || !ITEM_ID.test(id)) throw new SourceError(`not an item id: ${String(id).slice(0, 60)}`);
+    if (!ENGINES.has(engine)) throw new SourceError(`unknown engine ${engine}`);
+    if (typeof voice !== 'string' || !voice.trim()) throw new SourceError('no voice given');
+    const name = `${id}.voice.json`;
+    const body = JSON.stringify({ action: 'voice', id, engine, voice });
+    await this._withLayout(async (L) => {
+      const hits = (await this.drive.list(`name=${quote(name)} and ${quote(L.inbox)} in parents and trashed=false`, 'files(id,name)')).filter(
+        (f) => f.name === name,
+      );
+      if (!hits.length) {
+        await this.drive.uploadMultipart(L.inbox, name, body, 'application/json');
+        return;
+      }
+      let waiting = null;
+      try {
+        waiting = JSON.parse(await this.drive.getMedia(hits[0].id, 'text'));
+      } catch (e) {
+        if (e?.status === 404) {
+          await this.drive.uploadMultipart(L.inbox, name, body, 'application/json'); // taken by the PC meanwhile
+          return;
+        }
+        if (e?.auth || e?.status) throw e;
+        waiting = null; // unreadable: replace it
+      }
+      if (waiting && (waiting.engine !== engine || waiting.voice !== voice)) {
+        throw new SourceError('Another voice for this item is already waiting for the PC. Try this one again once the PC has made that one.', {
+          code: 'busy',
+        });
+      }
+      await this.drive.updateMedia(hits[0].id, body, 'application/json');
     });
   }
 }

@@ -182,3 +182,15 @@ test('openItemMenu: "Remove…" only when wired', () => {
   names[1].click();
   assert.equal(removed, 1);
 });
+
+test('openItemMenu: "Voices…" only when wired, before "Remove…"', () => {
+  const doc = sheetDoc();
+  const host = doc.createElement('div');
+  const shelves = { read: () => emptyShelves(), update() {} };
+  let opened = 0;
+  openItemMenu(host, { itemId: 'a', itemTitle: 'A', shelves, onRemove: () => {}, onVoices: () => opened++ });
+  const names = host.all('shelf-option-name');
+  assert.deepEqual(names.map((n) => n.textContent), ['Add to shelf…', 'Voices…', 'Remove…']);
+  names[1].click();
+  assert.equal(opened, 1);
+});

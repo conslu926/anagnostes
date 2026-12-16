@@ -6,7 +6,16 @@
 //   audio    key [id, part] Blob
 //   covers   key id         Blob (the item's cover image; added in version 2)
 //   meta     key string     any structured-clonable value ("shelves": the shelves copy, §2.5;
-//                           "pronunciations": the pronunciation fixes copy, §2.7)
+//                           "pronunciations": the pronunciation fixes copy, §2.7; "bookmarks":
+//                           the bookmarks copy, §2.8)
+//   versions keyPath "id"   StoredVersion = StoredItem of an extra voice version (§2.1) whose id
+//                           is its media key `<item id>~<vkey>`, plus { item, variant }
+//                           (added in version 3)
+//
+// Every method that takes an item id also takes a version's media key (voices.js mediaKey):
+// items and versions share the timings, audio and covers stores, keyed by that key, and
+// getItem/putItem/deleteMedia/deleteParts/deleteItem go to the `versions` store for a version
+// key. listItems() lists main versions only; listVersions() the extra ones.
 //
 // Timings and audio use out-of-line array keys so the values are stored as-is, and one key
 // range [id, 0]..[id, Infinity] covers every part of one item (and nothing of another id,
@@ -15,13 +24,20 @@
 // The IndexedDB factory, IDBKeyRange and navigator.storage are injectable so node tests can
 // run this exact code against an in-memory fake.
 
-// Version 2 adds `covers`. Upgrades only create what is missing, so existing data stays.
-const DB_VERSION = 2;
+import { isVersionKey, mediaKey } from './voices.js';
+
+// Version 2 adds `covers`, version 3 `versions`. Upgrades only create what is missing, so
+// existing data stays.
+const DB_VERSION = 3;
 // Errors after which a fresh connection usually works: a closed connection, or iOS Safari's
 // "Connection to Indexed Database server lost" after the app was suspended.
 const RETRYABLE = new Set(['InvalidStateError', 'UnknownError']);
 
 /** @typedef {{id:string, manifest:import('./formats.js').Manifest, manifestUpdated:string, addedAt:string, complete:boolean, offloaded?:boolean}} StoredItem */
+/** @typedef {StoredItem & {item:string, variant:string}} StoredVersion */
+
+/** The object store a record lives in: `versions` for a version's media key. */
+const recordStore = (key) => (isVersionKey(key) ? 'versions' : 'items');
 
 function requestPromise(req) {
   return new Promise((resolve, reject) => {
@@ -39,6 +55,7 @@ function openDb(idb, name, onLost) {
       for (const s of ['timings', 'audio', 'meta', 'covers']) {
         if (!db.objectStoreNames.contains(s)) db.createObjectStore(s);
       }
+      if (!db.objectStoreNames.contains('versions')) db.createObjectStore('versions', { keyPath: 'id' });
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -136,19 +153,41 @@ export class Store {
     return this._range.bound([id, 0], [id, Infinity]);
   }
 
-  /** @returns {Promise<StoredItem[]>} */
+  // Every version key of an item sorts between `<id>~` and `<id>~\uffff`.
+  _versionKeys(id) {
+    return this._range.bound(mediaKey(id, ' '), mediaKey(id, '\uffff'));
+  }
+
+  _versionMedia(id) {
+    return this._range.bound([mediaKey(id, ' '), 0], [mediaKey(id, '\uffff'), Infinity]);
+  }
+
+  /** Main versions only. @returns {Promise<StoredItem[]>} */
   listItems() {
     return this._tx('items', 'readonly', (tx) => tx.objectStore('items').getAll());
   }
 
-  /** @returns {Promise<StoredItem|undefined>} */
-  getItem(id) {
-    return this._tx('items', 'readonly', (tx) => tx.objectStore('items').get(id));
+  /**
+   * The extra voice versions on this device, of one item or of all.
+   * @param {string} [id]
+   * @returns {Promise<StoredVersion[]>}
+   */
+  listVersions(id) {
+    return this._tx('versions', 'readonly', (tx) =>
+      id === undefined ? tx.objectStore('versions').getAll() : tx.objectStore('versions').getAll(this._versionKeys(id)),
+    );
   }
 
-  /** Replaces the record. @param {StoredItem} item */
+  /** An item (its id) or a version (its media key). @returns {Promise<StoredItem|StoredVersion|undefined>} */
+  getItem(id) {
+    const s = recordStore(id);
+    return this._tx(s, 'readonly', (tx) => tx.objectStore(s).get(id));
+  }
+
+  /** Replaces the record (a version when `item.id` is a version key). @param {StoredItem} item */
   async putItem(item) {
-    await this._tx('items', 'readwrite', (tx) => tx.objectStore('items').put(item));
+    const s = recordStore(item?.id);
+    await this._tx(s, 'readwrite', (tx) => tx.objectStore(s).put(item));
   }
 
   /** @returns {Promise<import('./formats.js').Timing|undefined>} */
@@ -200,10 +239,11 @@ export class Store {
    */
   async deleteMedia(id) {
     const range = this._itemRange(id);
-    await this._tx(['items', 'timings', 'audio'], 'readwrite', (tx) => {
+    const s = recordStore(id);
+    await this._tx([s, 'timings', 'audio'], 'readwrite', (tx) => {
       tx.objectStore('timings').delete(range);
       tx.objectStore('audio').delete(range);
-      const items = tx.objectStore('items');
+      const items = tx.objectStore(s);
       const get = items.get(id);
       get.onsuccess = () => {
         if (get.result) items.put({ ...get.result, complete: false });
@@ -218,12 +258,13 @@ export class Store {
    * @param {number[]} parts
    */
   async deleteParts(id, parts) {
-    await this._tx(['items', 'timings', 'audio'], 'readwrite', (tx) => {
+    const s = recordStore(id);
+    await this._tx([s, 'timings', 'audio'], 'readwrite', (tx) => {
       for (const part of parts) {
         tx.objectStore('timings').delete([id, part]);
         tx.objectStore('audio').delete([id, part]);
       }
-      const items = tx.objectStore('items');
+      const items = tx.objectStore(s);
       const get = items.get(id);
       get.onsuccess = () => {
         if (get.result) items.put({ ...get.result, complete: false });
@@ -240,13 +281,29 @@ export class Store {
     return (blobs ?? []).reduce((n, b) => n + (Number.isFinite(b?.size) ? b.size : 0), 0);
   }
 
-  /** Remove an item with its media and cover. */
+  /**
+   * Remove an item with its media and cover, and every voice version of it; given a version's
+   * media key, only that version. Atomic.
+   */
   async deleteItem(id) {
     const range = this._itemRange(id);
-    await this._tx(['items', 'timings', 'audio', 'covers'], 'readwrite', (tx) => {
-      tx.objectStore('timings').delete(range);
-      tx.objectStore('audio').delete(range);
+    if (isVersionKey(id)) {
+      await this._tx(['versions', 'timings', 'audio', 'covers'], 'readwrite', (tx) => {
+        tx.objectStore('timings').delete(range);
+        tx.objectStore('audio').delete(range);
+        tx.objectStore('covers').delete(id);
+        tx.objectStore('versions').delete(id);
+      });
+      return;
+    }
+    await this._tx(['items', 'versions', 'timings', 'audio', 'covers'], 'readwrite', (tx) => {
+      for (const r of [range, this._versionMedia(id)]) {
+        tx.objectStore('timings').delete(r);
+        tx.objectStore('audio').delete(r);
+      }
       tx.objectStore('covers').delete(id);
+      tx.objectStore('covers').delete(this._versionKeys(id));
+      tx.objectStore('versions').delete(this._versionKeys(id));
       tx.objectStore('items').delete(id);
     });
   }
@@ -283,6 +340,19 @@ export class Store {
   /** @param {import('./pronunciations.js').PronunciationsFile} file */
   putPronunciations(file) {
     return this.setMeta('pronunciations', file);
+  }
+
+  /**
+   * This device's copy of the bookmarks (§2.8), kept in `meta` under "bookmarks".
+   * @returns {Promise<import('./bookmarks.js').BookmarksFile|undefined>}
+   */
+  getBookmarks() {
+    return this.getMeta('bookmarks');
+  }
+
+  /** @param {import('./bookmarks.js').BookmarksFile} file */
+  putBookmarks(file) {
+    return this.setMeta('bookmarks', file);
   }
 
   /** @returns {Promise<{usage:number, quota:number}|null>} */

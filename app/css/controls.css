@@ -481,3 +481,23 @@
     transition: none;
   }
 }
+
+/* Utility row groups: speed + voice at the left, bookmark + sleep at the right. */
+.ctl-extras-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* The voice playing (a tap opens the Voices sheet); long labels are cut. */
+.ctl-voice {
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: inline-block;
+  line-height: var(--tap, 44px);
+  font-weight: 500 !important;
+}

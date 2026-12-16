@@ -94,6 +94,15 @@
      keep its constants in step). On --bg itself both reach at least 5.1:1. */
   --highlight-mix: 70%;
   --tint-mix: 50%;
+  /* Bookmark colours (§2.8): the listener's own marks, the one colour besides the item tone.
+     Swatches and dots use them as they are; a bookmarked sentence gets --bm-mix of its colour
+     as a tint, with its text in --fg (AA+ on every tint, in both themes). */
+  --bm-amber: #e2b04f;
+  --bm-green: #79c79a;
+  --bm-blue: #7fa8ea;
+  --bm-rose: #e8899f;
+  --bm-violet: #b59cf0;
+  --bm-mix: 26%;
 }
 
 :root {
@@ -128,6 +137,12 @@
     --shadow: 0 10px 40px rgba(18, 18, 20, 0.14);
     --highlight-mix: 18%;
     --tint-mix: 7%;
+    --bm-amber: #a86f00;
+    --bm-green: #2b7a4b;
+    --bm-blue: #2a64b8;
+    --bm-rose: #b8395f;
+    --bm-violet: #6f4fc0;
+    --bm-mix: 20%;
   }
 }
 
@@ -147,6 +162,12 @@
   --shadow: 0 10px 40px rgba(18, 18, 20, 0.14);
   --highlight-mix: 18%;
   --tint-mix: 7%;
+  --bm-amber: #a86f00;
+  --bm-green: #2b7a4b;
+  --bm-blue: #2a64b8;
+  --bm-rose: #b8395f;
+  --bm-violet: #6f4fc0;
+  --bm-mix: 20%;
 }
 
 /* Tokens built from --tone are recomputed wherever a tone is set, since a custom property

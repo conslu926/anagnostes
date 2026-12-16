@@ -24,6 +24,7 @@ import {
   waitingRows,
   rememberInboxItem,
   pruneInboxItems,
+  voicesLabel,
 } from '../js/ui/library.js';
 import { createShelf, setMember, emptyShelves, customShelves, itemShelves } from '../js/shelves.js';
 import { parseManifest } from '../js/formats.js';
@@ -754,4 +755,11 @@ test('createLibrary: with onRemove, a tile ⋯ and a long press open the item me
   await new Promise((r) => setTimeout(r, 600));
   assert.equal(host.all('sheet-title')[0].textContent, 'Zed', 'the long press opens the same menu');
   lib.destroy();
+});
+
+test('buildShelves counts the voice versions of each item ("2 voices", §2.1)', () => {
+  const items = [stored('one', {}), stored('two', {})];
+  const { books } = buildShelves(items, { version: 1, items: {} }, new Set(), () => false, new Map([['two', 2]]));
+  assert.deepEqual(books.map((c) => [c.id, c.voices]).sort(), [['one', 1], ['two', 2]]);
+  assert.equal(voicesLabel(2), '2 voices');
 });

@@ -639,3 +639,8 @@
   padding-left: max(calc(var(--safe-left) + var(--space) * 2), calc((100% - 52rem) / 2));
   padding-right: max(calc(var(--safe-right) + var(--space)), calc((100% - 52rem) / 2 - 10px));
 }
+
+/* "2 voices": an item with voice versions (§2.1), in the cover badge row. */
+.lib-cover-badges .lib-voices {
+  white-space: nowrap;
+}

@@ -1,11 +1,13 @@
 // Settings sheet (SPEC §5, ARCHITECTURE §1 ui/settings.js): Google account, storage used on this
-// device, pronunciation fixes (§2.7), theme, app version. Pure helpers first (node --test); DOM
+// device, bookmarks (§2.8: a summary and the list of all of them), pronunciation fixes (§2.7),
+// theme, app version. Pure helpers first (node --test); DOM
 // only inside createSettings.
 
 import { openSheet, h } from './controls.js';
 import { APP_VERSION } from '../config.js';
 import { listPronunciations } from '../pronunciations.js';
 import { openPronunciationSheet } from './pronounce.js';
+import { bookmarksSummary } from './bookmarks.js';
 
 const THEME_KEY = 'anagnostes.theme';
 
@@ -110,15 +112,17 @@ export const CLEANUP_NOTE = 'Items finished more than 7 days ago are removed fro
  *     onAuthChange: (fn: Function) => () => void},
  *   applyTheme: () => void, storage?: Storage, version?: string,
  *   pronunciations?: {read: () => import('../pronunciations.js').PronunciationsFile,
- *     update: (fn: Function) => void}}} deps
+ *     update: (fn: Function) => void},
+ *   bookmarks?: {summary: () => Promise<{count:number, items:number}>, open: () => void}|null}} deps
  *   `auth` is null when the app uses the local test library. `pronunciations` (main.js keeps,
  *   stores and syncs them) adds the Pronunciations list: tap a row to edit or delete it.
+ *   `bookmarks` adds the Bookmarks section: a count and "Show bookmarks" (the list by item).
  * @returns {{open(): void, close(): void, destroy(): void}}
  */
 export function createSettings(
   button,
   host,
-  { store, auth, applyTheme, storage = safeLocalStorage(), version = APP_VERSION, pronunciations = null },
+  { store, auth, applyTheme, storage = safeLocalStorage(), version = APP_VERSION, pronunciations = null, bookmarks = null },
 ) {
   const doc = button.ownerDocument;
   const ac = new AbortController();
@@ -232,9 +236,30 @@ export function createSettings(
       ]);
     }
 
+    // -- bookmarks
+    let bmSection = null;
+    if (bookmarks) {
+      const line = h(doc, 'p', { class: 'settings-note', text: 'Checking…' });
+      const show = h(doc, 'button', { type: 'button', class: 'btn', text: 'Show bookmarks' });
+      show.addEventListener('click', () => bookmarks.open());
+      Promise.resolve()
+        .then(() => bookmarks.summary())
+        .then(
+          ({ count, items }) => {
+            line.textContent = bookmarksSummary(count, items);
+            show.hidden = !(count > 0);
+          },
+          () => {
+            line.textContent = '';
+          },
+        );
+      bmSection = section('Bookmarks', [line, h(doc, 'div', { class: 'settings-actions' }, [show])]);
+    }
+
     const content = h(doc, 'div', { class: 'settings' }, [
       section('Google account', [accountText, h(doc, 'div', { class: 'settings-actions' }, [signInBtn, signOutBtn]), accountMsg]),
       section('Storage', [usage, count, auth ? h(doc, 'p', { class: 'settings-note', text: CLEANUP_NOTE }) : null]),
+      bmSection,
       pronSection,
       section('Theme', [themeRow]),
       section('About', [h(doc, 'p', { class: 'settings-text', text: `Anagnostes ${version}` })]),

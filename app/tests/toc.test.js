@@ -73,3 +73,26 @@ test('an item without a TOC hides the button and does nothing else', () => {
   toc.close();
   toc.destroy();
 });
+
+test('without a TOC the button opens the bookmarks, and shows only while there are some (§2.8)', () => {
+  const manifest = parseManifest(rawManifest({ toc: [] }));
+  const attrs = {};
+  const button = {
+    hidden: false,
+    ownerDocument: {},
+    setAttribute: (k, v) => (attrs[k] = v),
+    addEventListener: () => {},
+  };
+  let list = [];
+  const toc = createToc(button, {}, { manifest, timeline: null, player: new EventTarget(), bookmarks: { list: () => list } });
+  assert.equal(button.hidden, true);
+  assert.equal(attrs['aria-label'], 'Bookmarks');
+  list = [{ id: 'b-00000001', part: 1, sentence: 0, color: 'amber', note: '', text: 'x' }];
+  toc.refresh();
+  assert.equal(button.hidden, false);
+  toc.destroy();
+
+  const withToc = createToc({ ...button, hidden: true }, {}, { manifest: parseManifest(rawManifest()), timeline: null, player: new EventTarget(), bookmarks: { list: () => [] } });
+  assert.equal(attrs['aria-label'], 'Contents and bookmarks');
+  withToc.destroy();
+});

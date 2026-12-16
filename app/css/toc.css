@@ -89,3 +89,14 @@
 .toc-item.is-finished .toc-length {
   color: var(--muted, #888);
 }
+
+/* Contents | Bookmarks tabs (bookmarks, §2.8). */
+.toc-tabs {
+  display: flex;
+  gap: var(--space, 8px);
+  margin-bottom: var(--space, 8px);
+}
+
+.toc-panel[hidden] {
+  display: none;
+}

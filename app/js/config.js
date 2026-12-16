@@ -9,3 +9,11 @@ export const GOOGLE_CLIENT_ID = '932944182393-eqp5rrfs7pp7fk7latohjpkcp160p6t2.a
 
 /** Shown in Settings; bump with notable releases. */
 export const APP_VERSION = '0.5.0';
+
+/**
+ * Voice versions (ARCHITECTURE §2.1, §2.3, §2.4, §2.6): an item in several voices. Off until the
+ * PC worker understands them: with false the app shows no voice-version UI (Voices sheet, "Add a
+ * voice", the player's voice label, the tile "2 voices" mark), never writes `Inbox/*.voice.json`,
+ * never sends `variant` in a reconvert request, and neither lists nor syncs `voices/` folders.
+ */
+export const VOICE_VERSIONS = false;

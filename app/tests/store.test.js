@@ -336,13 +336,14 @@ const item = (id, over = {}) => ({
 
 // ---------------------------------------------------------------- tests
 
-test('creates the five object stores at version 2', async () => {
+test('creates the six object stores at version 3', async () => {
   const e = env();
   await openStore('anagnostes', e);
   const info = e.indexedDB.dbs.get('anagnostes');
-  assert.equal(info.version, 2);
-  assert.deepEqual([...info.stores.keys()].sort(), ['audio', 'covers', 'items', 'meta', 'timings']);
+  assert.equal(info.version, 3);
+  assert.deepEqual([...info.stores.keys()].sort(), ['audio', 'covers', 'items', 'meta', 'timings', 'versions']);
   assert.equal(info.stores.get('items').keyPath, 'id');
+  assert.equal(info.stores.get('versions').keyPath, 'id');
 });
 
 test('upgrading a version 1 database adds covers and keeps every record', async () => {
@@ -371,8 +372,9 @@ test('upgrading a version 1 database adds covers and keeps every record', async 
   });
   const store = await openStore('anagnostes', e);
   const info = e.indexedDB.dbs.get('anagnostes');
-  assert.equal(info.version, 2);
+  assert.equal(info.version, 3);
   assert.ok(info.stores.has('covers'));
+  assert.ok(info.stores.has('versions'));
   assert.equal((await store.getItem('a')).id, 'a');
   assert.equal(await store.hasAudio('a', 1), true);
   assert.equal(await store.getMeta('k'), 'kept');
@@ -572,7 +574,7 @@ test('a newer version in another tab is not blocked: the store closes on version
   const e = env({ onOutdated: () => outdated++ });
   const store = await openStore('t', e);
   await store.putItem(item('a'));
-  const req = e.indexedDB.open('t', 3);
+  const req = e.indexedDB.open('t', 4);
   await new Promise((resolve, reject) => {
     req.onsuccess = resolve;
     req.onerror = () => reject(req.error);
@@ -737,4 +739,130 @@ test('pronunciations: this device copy in meta', async () => {
   await store.putPronunciations(file);
   assert.deepEqual(await store.getPronunciations(), file);
   assert.deepEqual(await store.getMeta('pronunciations'), file);
+});
+
+// ---------------------------------------------------------------- voice versions and bookmarks
+
+test('upgrading a version 2 database adds versions and keeps every record', async () => {
+  const e = env();
+  await new Promise((resolve, reject) => {
+    const req = e.indexedDB.open('anagnostes', 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore('items', { keyPath: 'id' });
+      for (const n of ['timings', 'audio', 'meta', 'covers']) db.createObjectStore(n);
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(['items', 'audio', 'meta', 'covers'], 'readwrite');
+      tx.objectStore('items').put(item('a'));
+      tx.objectStore('audio').put(new Blob(['x']), ['a', 1]);
+      tx.objectStore('covers').put(new Blob(['c']), 'a');
+      tx.objectStore('meta').put('kept', 'k');
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+  const store = await openStore('anagnostes', e);
+  assert.equal(e.indexedDB.dbs.get('anagnostes').version, 3);
+  assert.equal((await store.getItem('a')).id, 'a');
+  assert.equal(await store.hasAudio('a', 1), true);
+  assert.equal(await (await store.getCover('a')).text(), 'c');
+  assert.equal(await store.getMeta('k'), 'kept');
+  assert.deepEqual(await store.listVersions(), []);
+});
+
+test('versions: own records by media key, own media; listItems shows main versions only', async () => {
+  const store = await openStore('t', env());
+  await store.putItem(item('a'));
+  await store.putItem(item('ab'));
+  const v = { ...item('a~simple-x'), item: 'a', variant: 'simple-x' };
+  await store.putItem(v);
+  await store.putItem({ ...item('ab~simple-y'), item: 'ab', variant: 'simple-y' });
+  assert.deepEqual((await store.listItems()).map((i) => i.id).sort(), ['a', 'ab']);
+  assert.deepEqual((await store.listVersions('a')).map((i) => i.id), ['a~simple-x'], 'not the versions of "ab"');
+  assert.equal((await store.listVersions()).length, 2);
+  assert.equal((await store.getItem('a~simple-x')).variant, 'simple-x');
+  await store.putAudio('a', 1, new Blob(['main']));
+  await store.putAudio('a~simple-x', 1, new Blob(['ver']));
+  await store.deleteMedia('a~simple-x');
+  assert.equal(await store.hasAudio('a~simple-x', 1), false);
+  assert.equal(await store.hasAudio('a', 1), true, 'the main version keeps its media');
+  assert.equal((await store.getItem('a~simple-x')).complete, false);
+  await store.putAudio('a~simple-x', 1, new Blob(['ver']));
+  await store.deleteItem('a~simple-x');
+  assert.equal(await store.getItem('a~simple-x'), undefined);
+  assert.ok(await store.getItem('a'), 'deleting a version keeps the item');
+  // Deleting the item takes its versions with it, and nothing of another item.
+  await store.putItem(v);
+  await store.putAudio('a~simple-x', 1, new Blob(['ver']));
+  await store.deleteItem('a');
+  assert.deepEqual((await store.listVersions()).map((i) => i.id), ['ab~simple-y']);
+  assert.equal(await store.hasAudio('a~simple-x', 1), false);
+});
+
+test('bookmarks: this device copy in meta', async () => {
+  const store = await openStore('t', env());
+  assert.equal(await store.getBookmarks(), undefined);
+  const file = { version: 1, bookmarks: {} };
+  await store.putBookmarks(file);
+  assert.deepEqual(await store.getMeta('bookmarks'), file);
+});
+
+test('sync with voice versions: new ones offloaded unless chosen; dropped when no longer listed', async () => {
+  const src = new FakeSource();
+  const store = await openStore('t', env());
+  const id = 'book-12345678';
+  const a = `${id}~simple-af_heart`;
+  const b = `${id}~simple-am_adam`;
+  src.manifests[a] = rawManifest({ engine: 'simple', voice: 'af_heart' });
+  src.manifests[b] = rawManifest({ engine: 'simple', voice: 'am_adam' });
+  src.list = [{ id, manifestUpdated: 'v1', versions: [{ variant: 'simple-af_heart', manifestUpdated: 'v1' }, { variant: 'simple-am_adam', manifestUpdated: 'v1' }] }];
+  const progress = { version: 1, items: { [id]: { part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: '2026-12-01T00:00:00Z', device: 'x', variant: 'simple-am_adam' } } };
+  await syncLibrary(src, store, { progress, voiceVersions: true });
+  const va = await store.getItem(a);
+  assert.equal(va.offloaded, true, 'a version not chosen waits until played');
+  assert.equal(va.item, id);
+  assert.equal(va.variant, 'simple-af_heart');
+  assert.equal(await store.hasAudio(a, 1), false);
+  const vb = await store.getItem(b);
+  assert.ok(!vb.offloaded);
+  assert.equal(vb.complete, true, 'the chosen version is downloaded');
+  assert.equal(await (await store.getAudio(b, 1)).text(), 'audio-1');
+
+  // Unchanged: no manifest fetched again. A listing that failed (no versions) drops nothing.
+  src.calls = [];
+  src.list = [{ id, manifestUpdated: 'v1', versions: [{ variant: 'simple-af_heart', manifestUpdated: 'v1' }, { variant: 'simple-am_adam', manifestUpdated: 'v1' }] }];
+  await syncLibrary(src, store, { progress, voiceVersions: true });
+  assert.deepEqual(src.calls, []);
+  src.list = [{ id, manifestUpdated: 'v1' }];
+  await syncLibrary(src, store, { progress, voiceVersions: true });
+  assert.equal((await store.listVersions(id)).length, 2);
+
+  // Gone from Drive: deleted here, media and all.
+  src.list = [{ id, manifestUpdated: 'v1', versions: [{ variant: 'simple-af_heart', manifestUpdated: 'v1' }] }];
+  await syncLibrary(src, store, { progress, voiceVersions: true });
+  assert.deepEqual((await store.listVersions(id)).map((v) => v.variant), ['simple-af_heart']);
+  assert.equal(await store.hasAudio(b, 1), false);
+
+  // Opening the offloaded one downloads it.
+  await ensureMedia(src, store, a, { opened: true });
+  assert.equal((await store.getItem(a)).complete, true);
+  assert.equal((await store.getItem(a)).offloaded, false);
+});
+
+test('voice versions off (config.js default): a listing with versions stores none of them', async () => {
+  const src = new FakeSource();
+  const store = await openStore('t', env());
+  const id = 'book-12345678';
+  src.manifests[`${id}~simple-af_heart`] = rawManifest({ engine: 'simple', voice: 'af_heart' });
+  src.list = [{ id, manifestUpdated: 'v1', versions: [{ variant: 'simple-af_heart', manifestUpdated: 'v1' }] }];
+  await syncLibrary(src, store, { progress: { version: 1, items: {} } });
+  assert.ok(await store.getItem(id), 'the item itself syncs');
+  assert.deepEqual(await store.listVersions(), []);
+  assert.ok(!src.calls.some((c) => c.includes('~')), 'no version manifest fetched');
 });

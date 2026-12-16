@@ -1,0 +1,145 @@
+/* "Voices…" sheet (js/ui/voices.js, docs/design.md "Voices sheet"). Tokens from css/app.css only.
+   Its per-voice menu and delete confirm reuse the Remove sheet's classes (css/remove.css). */
+
+.voice-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.voice-item-title {
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-text);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.voice-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.voice-li {
+  display: flex;
+  align-items: center;
+  gap: var(--space);
+}
+
+.voice-li + .voice-li {
+  border-top: 1px solid var(--border);
+}
+
+.voice-option {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space);
+  min-width: 0;
+  min-height: var(--tap);
+  padding: calc(var(--space) * 1.25) 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.voice-option:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.voice-option:disabled {
+  color: var(--muted);
+}
+
+.voice-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.voice-pending .voice-text {
+  padding: calc(var(--space) * 1.25) 0;
+}
+
+.voice-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 15px;
+}
+
+.voice-option.is-chosen .voice-label {
+  font-weight: 600;
+}
+
+.voice-note {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.voice-check-wrap {
+  display: flex;
+  flex: none;
+}
+
+.voice-check {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.voice-more {
+  flex: none;
+  color: var(--muted);
+}
+
+.voice-heading {
+  margin: calc(var(--space) * 2) 0 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.voice-add-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.voice-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.voice-message {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg);
+}
+
+.voice-message:empty {
+  display: none;
+}
+
+.voice-main-note {
+  display: block;
+  padding: calc(var(--space) * 1.25) 0;
+}

@@ -306,6 +306,9 @@ export function h(doc, tag, attrs = {}, children = []) {
   return el;
 }
 
+const ICON_BOOKMARK =
+  '<svg class="ctl-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 4.5h10a1 1 0 0 1 1 1v14l-6-3.8-6 3.8v-14a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+
 const svg = (body, cls = 'ctl-icon') =>
   `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${body}</svg>`;
 
@@ -486,11 +489,14 @@ export function openSheet(host, { title, content, onClose, onShown, className = 
  * @param {HTMLElement} root  #controls
  * @param {HTMLElement} host  #sheet-host
  * @param {{manifest:import('../formats.js').Manifest, timeline:import('../timeline.js').Timeline,
- *   player:import('../player.js').Player, sleepOptions?:typeof SLEEP_OPTIONS}} ctx
- *   sleepOptions overrides the sleep choices (the dev harness adds a short one).
+ *   player:import('../player.js').Player, sleepOptions?:typeof SLEEP_OPTIONS,
+ *   onBookmark?:(() => void)|null, voice?:{label:string, onOpen:() => void}|null}} ctx
+ *   sleepOptions overrides the sleep choices (the dev harness adds a short one). `onBookmark`
+ *   adds the bookmark button (the sentence playing now) to the utility row; `voice` the current
+ *   voice's label there, a tap opens the Voices sheet.
  * @returns {{destroy(): void}}
  */
-export function createControls(root, host, { manifest, timeline, player, sleepOptions = SLEEP_OPTIONS }) {
+export function createControls(root, host, { manifest, timeline, player, sleepOptions = SLEEP_OPTIONS, onBookmark = null, voice = null }) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const total = timeline.totalDuration;
@@ -568,7 +574,30 @@ export function createControls(root, host, { manifest, timeline, player, sleepOp
       'aria-expanded': 'false',
       html: ICONS.moon,
     }, [sleepText]);
-  const extras = h(doc, 'div', { class: 'ctl-extras' }, [speedBtn, sleepBtn]);
+  const voiceBtn = voice
+    ? h(doc, 'button', {
+        type: 'button',
+        class: 'ctl-pill ctl-voice',
+        'aria-haspopup': 'dialog',
+        'aria-label': `Voice: ${voice.label}. Change voice`,
+        text: voice.label,
+        onclick: () => voice.onOpen(),
+      })
+    : null;
+  const bookmarkBtn = onBookmark
+    ? h(doc, 'button', {
+        type: 'button',
+        class: 'ctl-pill ctl-bookmark',
+        'aria-haspopup': 'dialog',
+        'aria-label': 'Bookmark the sentence playing now',
+        html: ICON_BOOKMARK,
+        onclick: () => onBookmark(),
+      })
+    : null;
+  const extras = h(doc, 'div', { class: 'ctl-extras' }, [
+    h(doc, 'div', { class: 'ctl-extras-group' }, [speedBtn, voiceBtn]),
+    h(doc, 'div', { class: 'ctl-extras-group' }, [bookmarkBtn, sleepBtn]),
+  ]);
 
   const wrap = h(doc, 'div', { class: 'ctl' }, [progress, transport, extras]);
   root.replaceChildren(wrap);

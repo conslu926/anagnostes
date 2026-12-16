@@ -18,7 +18,7 @@ import { openShelfPicker, openShelfNameSheet, openShelfMenu, openItemMenu } from
  *   duration:string, fraction:number, state:'progress'|'new'|'finished', status:string,
  *   download:'complete'|'downloading'|'partial'|'waiting'|'removed', downloadLabel:string,
  *   tone:string, cover:string|null, version:string, added:number,
- *   converting:{done:number, total:number}|null}} Card
+ *   converting:{done:number, total:number}|null, voices:number}} Card
  *   `cover` is manifest.cover (null: Endpaper), `version` the stored manifestUpdated, `added`
  *   the time it came to this device (ms), `converting` set while the PC is still converting it.
  */
@@ -104,9 +104,10 @@ const time = (iso) => {
  * @param {ProgressFile} progress
  * @param {Set<string>} [playable] ids of incomplete items whose part 1 audio is stored
  * @param {(id:string) => boolean} [isDownloading] true while a download of that item runs
+ * @param {Map<string, number>} [voiceCounts] voice versions known per item, the main one included
  * @returns {{books: Card[], articles: Card[]}}
  */
-export function buildShelves(items, progress, playable = new Set(), isDownloading = () => false) {
+export function buildShelves(items, progress, playable = new Set(), isDownloading = () => false, voiceCounts = new Map()) {
   const rank = { progress: 0, new: 1, finished: 2 };
   const cards = items
     .filter((it) => it?.manifest)
@@ -139,6 +140,7 @@ export function buildShelves(items, progress, playable = new Set(), isDownloadin
         version: it.manifestUpdated ?? '',
         added: time(it.addedAt),
         converting,
+        voices: voiceCounts.get(it.id) ?? 1,
         sortTime,
       };
     })
@@ -200,6 +202,11 @@ export function sortCards(cards, mode = 'recent') {
     });
   }
   return list.sort((a, b) => b.added - a.added || byTitle(a, b) || a.id.localeCompare(b.id));
+}
+
+/** "2 voices": the tile mark of an item with voice versions (§2.1). */
+export function voicesLabel(n) {
+  return `${n} voices`;
 }
 
 /** "1 item", "12 items". */
@@ -421,14 +428,15 @@ const MOVE_CANCEL_PX = 10;
  *   getWorkerStatus?: () => (import('../formats.js').WorkerStatus|null),
  *   getInboxItems?: () => Object<string,string>,
  *   onOpenShelf?: (id:string) => void, onHome?: () => void, host?: HTMLElement,
- *   onRemove?: (id:string) => void}} deps
+ *   onRemove?: (id:string) => void, onVoices?: (id:string) => void}} deps
  *   `onOpen(id, {play: true})` comes from the Continue card's play button (open and start).
  *   `isDownloading(id)` (optional, default always false) says whether a download of that item
  *   is running right now; only then does its tile read "Downloading…". Call refresh() when
  *   it changes. `shelves` reads and changes the shelves (main.js keeps, stores and syncs
  *   them); `host` is #sheet-host for the shelf sheets; `onOpenShelf`/`onHome` navigate
  *   (main.js sets the hash and calls show()). With `onRemove`, a tile's "⋯" and long press open
- *   the item menu (Add to shelf…, Remove…) instead of going straight to "Add to shelf".
+ *   the item menu (Add to shelf…, Voices… with `onVoices`, Remove…) instead of going straight
+ *   to "Add to shelf".
  * @returns {{refresh: () => Promise<void>, show: (view:{shelf?:string|null}) => Promise<void>,
  *   destroy: () => void}}
  */
@@ -447,6 +455,7 @@ export function createLibrary(
     onHome = () => {},
     host = null,
     onRemove = null,
+    onVoices = null,
   },
 ) {
   const doc = root.ownerDocument;
@@ -491,6 +500,7 @@ export function createLibrary(
   let sort = 'recent';
   let lastItems = [];
   let lastCards = [];
+  let voiceCounts = new Map(); // item id -> number of voice versions on this device (main included)
 
   // Cover images by item id, read from the store once per (manifest version, cover name).
   /** @type {Map<string, {key:string, blob:Blob}>} */
@@ -506,7 +516,13 @@ export function createLibrary(
   function pickShelves(id) {
     if (!host || !shelves) return;
     if (onRemove) {
-      openItemMenu(host, { itemId: id, itemTitle: titleOf(id), shelves, onRemove: () => onRemove(id) });
+      openItemMenu(host, {
+        itemId: id,
+        itemTitle: titleOf(id),
+        shelves,
+        onRemove: () => onRemove(id),
+        onVoices: onVoices ? () => onVoices(id) : null,
+      });
       return;
     }
     openShelfPicker(host, { itemId: id, itemTitle: titleOf(id), shelves });
@@ -713,6 +729,7 @@ export function createLibrary(
     const badges = el('span', 'lib-cover-badges');
     if (c.language === 'fr') badges.append(frBadge());
     if (c.converting) badges.append(el('span', 'lib-converting-text', convertingLabel(c.converting)));
+    if (c.voices > 1) badges.append(el('span', 'lib-badge lib-voices', voicesLabel(c.voices)));
     if (badges.children.length) art.append(badges);
     if (c.state === 'finished') art.append(icon(CHECK, 'lib-check'));
     if (c.converting) art.append(bar(c.converting.done / c.converting.total, 'lib-converting-bar'));
@@ -887,12 +904,17 @@ export function createLibrary(
     let inbox;
     const playable = new Set();
     try {
-      [items, inbox] = await Promise.all([
+      let versions;
+      [items, inbox, versions] = await Promise.all([
         store.listItems(),
         Promise.resolve()
           .then(() => getInbox())
           .catch(() => []),
+        // Counted only when the Voices sheet is wired (voice versions on, config.js).
+        onVoices && typeof store.listVersions === 'function' ? store.listVersions().catch(() => []) : [],
       ]);
+      voiceCounts = new Map();
+      for (const v of versions ?? []) voiceCounts.set(v.item, (voiceCounts.get(v.item) ?? 1) + 1);
       await Promise.all([
         ...items
           .filter((it) => !it.complete)
@@ -910,7 +932,7 @@ export function createLibrary(
     if (destroyed || mine !== generation) return;
 
     items = items.filter((it) => it?.manifest);
-    const { books, articles } = buildShelves(items, progress.read(), playable, isDownloading);
+    const { books, articles } = buildShelves(items, progress.read(), playable, isDownloading, voiceCounts);
     let status = null;
     try {
       status = getWorkerStatus() ?? null;

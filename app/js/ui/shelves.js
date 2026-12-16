@@ -231,14 +231,14 @@ function confirmDelete(host, { shelves, shelf, onDeleted }) {
 }
 
 /**
- * An item's "⋯" menu (player header, and library tiles when removing is wired): "Add to shelf…"
- * and, with `onRemove`, "Remove…" (which opens the remove sheet, ui/remove.js).
+ * An item's "⋯" menu (player header, and library tiles when removing is wired): "Add to shelf…",
+ * with `onVoices` "Voices…" (ui/voices.js), and with `onRemove` "Remove…" (ui/remove.js).
  * @param {HTMLElement} host
  * @param {{itemId:string, itemTitle:string, shelves:{read:Function, update:Function},
- *   onRemove?: () => void}} o
+ *   onRemove?: () => void, onVoices?: (() => void)|null}} o
  * @returns {() => void} close
  */
-export function openItemMenu(host, { itemId, itemTitle, shelves, onRemove = null }) {
+export function openItemMenu(host, { itemId, itemTitle, shelves, onRemove = null, onVoices = null }) {
   const doc = host.ownerDocument;
   const row = (label, fn) => {
     const b = h(doc, 'button', { type: 'button', class: 'shelf-option shelf-action' }, [
@@ -248,6 +248,7 @@ export function openItemMenu(host, { itemId, itemTitle, shelves, onRemove = null
     return h(doc, 'li', { class: 'shelf-li' }, [b]);
   };
   const rows = [row('Add to shelf…', () => openShelfPicker(host, { itemId, itemTitle, shelves }))];
+  if (onVoices) rows.push(row('Voices…', () => onVoices()));
   if (onRemove) rows.push(row('Remove…', () => onRemove()));
   const content = h(doc, 'div', { class: 'shelf-sheet' }, [h(doc, 'ul', { class: 'shelf-options', role: 'list' }, rows)]);
   return openSheet(host, { title: itemTitle || 'Item', content, className: 'shelf-sheet-wrap' });

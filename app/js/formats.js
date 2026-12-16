@@ -190,9 +190,11 @@ export function parseTiming(json) {
 
 /**
  * @typedef {{part:number,sentence:number,offset:number,speed:number,finishedAt:string|null,
- *   updated:string,device:string,removed?:string|null}} ProgressEntry
+ *   updated:string,device:string,removed?:string|null,variant?:string|null}} ProgressEntry
  *   `removed` (§2.4 "Removed items"): an ISO time when the item was deleted everywhere; null or
  *   absent when not (null is kept as written; an invalid value is dropped).
+ *   `variant` (§2.4 "Chosen voice"): the voice version last played (`[a-z0-9_-]`); null or absent
+ *   = the main version (null is kept as written; an invalid value is dropped).
  * @typedef {{version:1, items:Object<string,ProgressEntry>}} ProgressFile
  */
 
@@ -235,14 +237,26 @@ function normalizeEntry(e) {
       : e.removed === null
         ? { removed: null }
         : {}),
+    ...(typeof e.variant === 'string' && /^[a-z0-9_-]{1,100}$/.test(e.variant)
+      ? { variant: e.variant }
+      : e.variant === null
+        ? { variant: null }
+        : {}),
   };
 }
 
 /**
  * @typedef {{inbox:string|null, item:string|null, title:string|null, part:number|null,
- *   partsTotal:number|null, progress:number|null, etaSeconds:number|null}} WorkerJob
+ *   partsTotal:number|null, progress:number|null, etaSeconds:number|null,
+ *   variant:string|null}} WorkerJob
+ *   `variant` (§2.6): the voice version the job makes, null for a main version.
+ * @typedef {{engine:'simple'|'expressive', voice:string, label:string,
+ *   languages:string[]|null}} OfferedVoice
+ *   `languages` null when the PC gave none.
  * @typedef {{version:1, state:'idle'|'converting'|'error', message:string, updated:string|null,
- *   current:WorkerJob|null, queue:{inbox:string, kind:string|null}[]}} WorkerStatus
+ *   current:WorkerJob|null, queue:{inbox:string, kind:string|null}[],
+ *   voices:OfferedVoice[]|null}} WorkerStatus
+ *   `voices` (§2.6 "Voices on offer"): null when the PC's status has no list (an older worker).
  */
 
 const WORKER_STATES = new Set(['idle', 'converting', 'error']);
@@ -275,8 +289,20 @@ export function parseWorkerStatus(json) {
       partsTotal: total !== null && (part === null || total >= part) ? total : null,
       progress: typeof c.progress === 'number' && c.progress >= 0 && c.progress <= 1 ? c.progress : null,
       etaSeconds: typeof c.etaSeconds === 'number' && Number.isFinite(c.etaSeconds) && c.etaSeconds >= 0 ? c.etaSeconds : null,
+      variant: typeof c.variant === 'string' && /^[a-z0-9_-]{1,100}$/.test(c.variant) ? c.variant : null,
     };
   }
+  // Voices on offer (§2.6): odd entries are dropped, the list itself stays.
+  const voices = Array.isArray(s.voices)
+    ? s.voices
+        .filter((v) => isObj(v) && (v.engine === 'simple' || v.engine === 'expressive') && text(v.voice))
+        .map((v) => ({
+          engine: v.engine,
+          voice: v.voice.trim(),
+          label: text(v.label)?.trim() ?? v.voice.trim(),
+          languages: Array.isArray(v.languages) ? v.languages.filter((l) => typeof l === 'string' && l.trim()) : null,
+        }))
+    : null;
   const queue = (Array.isArray(s.queue) ? s.queue : [])
     .filter((q) => isObj(q) && text(q.inbox))
     .map((q) => ({ inbox: q.inbox, kind: text(q.kind) }));
@@ -287,5 +313,6 @@ export function parseWorkerStatus(json) {
     updated,
     current,
     queue,
+    voices,
   };
 }

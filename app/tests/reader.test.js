@@ -241,3 +241,58 @@ test('iOS taking the press over for its selection (pointercancel) still counts o
   assert.deepEqual(w.words, ['Quidditch']);
   w.reader.destroy();
 });
+
+// ---------------------------------------------------------------- sentence actions, bookmarks (§2.8)
+
+test('long press (paused) with onSentencePress gives the sentence and the word; a note marker opens its bookmark', async () => {
+  const doc = new FakeDocument();
+  doc.defaultView = {
+    Element: FakeNode,
+    getSelection: () => ({ isCollapsed: true, removeAllRanges() {} }),
+    matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: clearTimeout,
+  };
+  const root = doc.createElement('div');
+  const player = new EventTarget();
+  player.playing = false;
+  player.part = 0;
+  player.seeks = [];
+  player.seekSentence = (part, i) => player.seeks.push([part, i]);
+  const pressed = [];
+  const opened = [];
+  const timeline = { timing: () => ({ sentences: [{ text: 'A game of Quidditch.' }] }) };
+  const reader = createReader(root, {
+    manifest: { title: 'T', language: 'en', toc: [] },
+    timeline,
+    player,
+    onSentencePress: (s) => pressed.push(s),
+    getBookmarks: () => new Map(),
+    onBookmarkOpen: (id) => opened.push(id),
+  });
+  assert.equal(typeof reader.refreshBookmarks, 'function');
+  reader.refreshBookmarks(); // nothing rendered yet: no error
+  const article = root.children[0].children[0];
+  assert.ok(article.classList.contains('is-fixable'));
+  const span = doc.createElement('span');
+  span.className = 'reader__s';
+  span.dataset.part = '1';
+  span.dataset.i = '0';
+  article.append(span);
+  // No word under the press (between words): the sentence actions still open.
+  doc.caretRangeFromPoint = () => null;
+  for (const f of article.listeners.pointerdown ?? []) f({ type: 'pointerdown', target: span, clientX: 1, clientY: 1, button: 0 });
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(pressed, [{ part: 1, i: 0, text: 'A game of Quidditch.', word: '' }]);
+  for (const f of root.listeners.click ?? []) f({ type: 'click', target: span, detail: 1 });
+  assert.deepEqual(player.seeks, [], 'the click ending the press does not seek');
+
+  const mark = doc.createElement('button');
+  mark.className = 'bm-note-mark';
+  mark.dataset.bookmark = 'b-00000001';
+  article.append(mark);
+  for (const f of root.listeners.click ?? []) f({ type: 'click', target: mark, detail: 1 });
+  assert.deepEqual(opened, ['b-00000001']);
+  assert.deepEqual(player.seeks, [], 'a tap on the marker does not seek');
+  reader.destroy();
+});

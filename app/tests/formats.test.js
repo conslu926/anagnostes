@@ -129,11 +129,11 @@ test('worker status parses, and tolerates odd fields (§2.6)', () => {
     }),
   );
   assert.equal(s.state, 'converting');
-  assert.deepEqual(s.current, { inbox: 'Dark Age.epub', item: 'dark-age-3503e678', title: 'Dark Age', part: 12, partsTotal: 56, progress: 0.21, etaSeconds: 9800 });
+  assert.deepEqual(s.current, { inbox: 'Dark Age.epub', item: 'dark-age-3503e678', title: 'Dark Age', part: 12, partsTotal: 56, progress: 0.21, etaSeconds: 9800, variant: null });
   assert.deepEqual(s.queue, [{ inbox: 'Short.txt', kind: 'article' }]);
   const odd = parseWorkerStatus({ state: 'converting', updated: 'yesterday', current: { part: 0, partsTotal: 'many', progress: 3, etaSeconds: -1 } });
   assert.equal(odd.updated, null);
-  assert.deepEqual(odd.current, { inbox: null, item: null, title: null, part: null, partsTotal: null, progress: null, etaSeconds: null });
+  assert.deepEqual(odd.current, { inbox: null, item: null, title: null, part: null, partsTotal: null, progress: null, etaSeconds: null, variant: null });
   assert.equal(parseWorkerStatus({ state: 'converting', current: { part: 9, partsTotal: 3 } }).current.partsTotal, null, 'total below part');
   const idle = parseWorkerStatus({ state: 'idle', current: null });
   assert.equal(idle.current, null);
@@ -172,4 +172,35 @@ test('progress `removed` (§2.4): a valid time is kept, null kept as written, an
   assert.equal(p.items.b.removed, null);
   assert.equal('removed' in p.items.c, false);
   assert.equal('removed' in p.items.d, false);
+});
+
+test('progress keeps a valid variant; worker status lists voices and the job variant (§2.4, §2.6)', () => {
+  const p = parseProgress(
+    JSON.stringify({
+      version: 1,
+      items: {
+        a: { part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: '2026-12-01T00:00:00Z', device: 'x', variant: 'simple-am_adam' },
+        b: { part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: '2026-12-01T00:00:00Z', device: 'x', variant: 'Bad Key' },
+      },
+    }),
+  );
+  assert.equal(p.items.a.variant, 'simple-am_adam');
+  assert.equal('variant' in p.items.b, false);
+  const st = parseWorkerStatus({
+    state: 'converting',
+    updated: '2026-12-01T00:00:00Z',
+    current: { item: 'a', name: 'a', part: 1, partsTotal: 3, variant: 'simple-am_adam' },
+    queue: [],
+    voices: [
+      { engine: 'simple', voice: 'am_adam', label: 'Adam', languages: ['en'] },
+      { engine: 'expressive', voice: 'me' },
+      'junk',
+    ],
+  });
+  assert.equal(st.current.variant, 'simple-am_adam');
+  assert.deepEqual(st.voices, [
+    { engine: 'simple', voice: 'am_adam', label: 'Adam', languages: ['en'] },
+    { engine: 'expressive', voice: 'me', label: 'me', languages: null },
+  ]);
+  assert.equal(parseWorkerStatus({ state: 'idle', updated: '2026-12-01T00:00:00Z', queue: [] }).voices, null);
 });

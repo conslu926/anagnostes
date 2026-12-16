@@ -34,7 +34,8 @@ export function newerIn(a, b) {
 }
 
 /**
- * @param {{part:number, sentence:number, offset:number, speed:number, finishedAt?:string|null}} pos
+ * @param {{part:number, sentence:number, offset:number, speed:number, finishedAt?:string|null,
+ *   variant?:string|null}} pos  `variant`: the voice version playing (§2.4); absent = main
  * @param {string} device
  * @param {Date} [now]
  * @returns {ProgressEntry}
@@ -48,6 +49,34 @@ export function makeEntry(pos, device, now = new Date()) {
     finishedAt: pos.finishedAt ?? null,
     updated: now.toISOString(),
     device,
+    ...(pos.variant ? { variant: pos.variant } : {}),
+  };
+}
+
+/**
+ * The entry a device writes when the listener chooses another voice version outside the player
+ * (§2.4 "Chosen voice"): the same place by part and sentence, offset 0 (it belongs to the version
+ * that was playing; opening the new one re-seeks by sentence), `updated` = now.
+ * @param {ProgressEntry|undefined} entry
+ * @param {string|null} variant  null = the main version
+ * @param {string} device
+ * @param {Date} [now]
+ * @returns {ProgressEntry}
+ */
+export function chosenEntry(entry, variant, device, now = new Date()) {
+  const prev = Date.parse(entry?.updated ?? '');
+  const t = Math.max(now.getTime(), Number.isNaN(prev) ? 0 : prev + 1);
+  const { variant: _old, ...rest } = entry ?? {};
+  return {
+    part: 1,
+    sentence: 0,
+    speed: 1,
+    finishedAt: null,
+    ...rest,
+    offset: 0,
+    updated: new Date(t).toISOString(),
+    device,
+    ...(variant ? { variant } : {}),
   };
 }
 

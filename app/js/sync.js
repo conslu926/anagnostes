@@ -1,10 +1,20 @@
 // Library and progress sync (ARCHITECTURE §5). Lead-owned. Works with any LibrarySource
 // (LocalFolderSource now, DriveSource in Step 5) and the Store from store.js. Covers
 // (manifest.cover) are fetched right after their manifest, before any media.
+//
+// Voice versions (§2.1): each item's extra versions are media sets of their own under their
+// media key (voices.js mediaKey). ensureMedia, fetchAudio, cancelDownload and isDownloading take
+// that key wherever they take an id, and the same rules apply to them (keptParts,
+// extendsConversion, `offloaded`). A version is downloaded in the background only once this
+// device has chosen or opened it: a new version starts `offloaded`, unless the progress entry
+// already chooses it (§2.4).
 
 import { newerIn, removedVerdict } from './progress.js';
 import { mergeShelves, hasNewer } from './shelves.js';
 import { mergePronunciations, hasNewer as hasNewerPronunciations } from './pronunciations.js';
+import { mergeBookmarks, hasNewer as hasNewerBookmarks } from './bookmarks.js';
+import { mediaKey, versionDiff } from './voices.js';
+import { VOICE_VERSIONS } from './config.js';
 
 /** @typedef {import('./formats.js').Manifest} Manifest */
 
@@ -260,7 +270,8 @@ async function downloadMedia(source, store, id, { onPart, signal, opened = false
  * deleted here (`removed`), unless the Library has a newer conversion of them (`revived`: the
  * caller writes their entry with `removed: null`). Items whose downloads were removed by hand
  * (`offloaded`) are not downloaded again until opened. A reconversion keeps the parts whose
- * hash did not change (keptParts).
+ * hash did not change (keptParts). Voice versions are synced only with `voiceVersions` (default
+ * config.js VOICE_VERSIONS); off, the listing's `versions` are ignored.
  * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[],
  *   quotaExceeded:boolean, removed:string[], revived:string[]}>}
  */
@@ -275,7 +286,7 @@ let running = null;
 async function doSync(
   source,
   store,
-  { progress = { items: {} }, now = new Date(), onChange, onPart, signal } = {},
+  { progress = { items: {} }, now = new Date(), onChange, onPart, signal, voiceVersions = VOICE_VERSIONS } = {},
 ) {
   const result = { added: [], updated: [], failed: [], quotaExceeded: false, removed: [], revived: [] };
   const remote = await source.listItems();
@@ -286,8 +297,36 @@ async function doSync(
     result.removed.push(id);
     onChange?.(id);
   };
-  for (const { id, manifestUpdated } of remote) {
+  /**
+   * Store a new or changed manifest for `key` (an item or a version): a reconversion keeps the
+   * parts whose hash did not change, a converting item that grew keeps what it has.
+   */
+  const storeManifest = async (key, manifest, manifestUpdated, stored, extra = {}, { offloaded = false } = {}) => {
+    if (stored && !extendsConversion(stored.manifest, manifest)) {
+      const keep = keptParts(stored.manifest, manifest);
+      if (keep.size && typeof store.deleteParts === 'function') {
+        await store.deleteParts(key, stored.manifest.parts.map((p) => p.index).filter((k) => !keep.has(k)));
+      } else {
+        await store.deleteMedia(key);
+      }
+    }
+    // Read again: "Remove downloads" may have flagged (and emptied) the item meanwhile.
+    const latest = (await store.getItem(key)) ?? stored;
+    const complete = Boolean(latest?.complete) && finalParts(manifest) && sameConversion(latest.manifest, manifest);
+    await store.putItem({
+      id: key,
+      ...extra,
+      manifest,
+      manifestUpdated,
+      addedAt: stored?.addedAt ?? now.toISOString(),
+      complete,
+      ...(latest?.offloaded || (!latest && offloaded) ? { offloaded: true } : {}),
+    });
+  };
+  const canVersion = voiceVersions && typeof store.listVersions === 'function';
+  for (const { id, manifestUpdated, versions } of remote) {
     signal?.throwIfAborted?.();
+    let present = false;
     try {
       const stored = await store.getItem(id);
       // No timestamp from the source: fetch the manifest every time rather than never.
@@ -302,40 +341,51 @@ async function doSync(
         }
         result.revived.push(id);
       }
+      present = true;
       if (unchanged) {
         // A cover that failed last time (offline, say) is tried again.
         if (await retryCover(source, store, stored)) onChange?.(id);
-        continue;
+      } else {
+        manifest ??= await source.getManifest(id);
+        await storeManifest(id, manifest, manifestUpdated, stored);
+        (stored ? result.updated : result.added).push(id);
+        onChange?.(id);
+        // The cover next, before any media, so the shelves fill in fast.
+        if (await syncCover(source, store, id, manifest, manifestUpdated, stored)) onChange?.(id);
       }
-      manifest ??= await source.getManifest(id);
-      // A reconversion replaces the media, except parts whose hash says they are unchanged; a
-      // converting item that grew keeps what it has.
-      if (stored && !extendsConversion(stored.manifest, manifest)) {
-        const keep = keptParts(stored.manifest, manifest);
-        if (keep.size && typeof store.deleteParts === 'function') {
-          await store.deleteParts(id, stored.manifest.parts.map((p) => p.index).filter((k) => !keep.has(k)));
-        } else {
-          await store.deleteMedia(id);
-        }
-      }
-      // Read again: "Remove downloads" may have flagged (and emptied) the item meanwhile.
-      const latest = (await store.getItem(id)) ?? stored;
-      const complete =
-        Boolean(latest?.complete) && finalParts(manifest) && sameConversion(latest.manifest, manifest);
-      await store.putItem({
-        id,
-        manifest,
-        manifestUpdated,
-        addedAt: stored?.addedAt ?? now.toISOString(),
-        complete,
-        ...(latest?.offloaded ? { offloaded: true } : {}),
-      });
-      (stored ? result.updated : result.added).push(id);
-      onChange?.(id);
-      // The cover next, before any media, so the shelves fill in fast.
-      if (await syncCover(source, store, id, manifest, manifestUpdated, stored)) onChange?.(id);
     } catch (error) {
       result.failed.push({ id, error });
+    }
+    if (present && canVersion && Array.isArray(versions)) {
+      await syncVersions(id, versions).catch((error) => result.failed.push({ id: mediaKey(id, 'voices'), error }));
+    }
+  }
+  /**
+   * The voice versions of one item against a successful listing (§2.1): new or changed manifests
+   * are stored (a new one `offloaded` unless it is the chosen voice), versions no longer listed are
+   * deleted on this device. Versions share the item's cover; none is fetched for them.
+   */
+  async function syncVersions(id, listed) {
+    const stored = await store.listVersions(id);
+    const diff = versionDiff(stored, listed);
+    for (const variant of diff.drop) {
+      const key = mediaKey(id, variant);
+      await cancelDownload(key);
+      await store.deleteItem(key);
+      onChange?.(id);
+    }
+    for (const variant of diff.fetch) {
+      const key = mediaKey(id, variant);
+      try {
+        const before = stored.find((v) => v.variant === variant);
+        const manifest = await source.getManifest(key);
+        const updated = listed.find((v) => v.variant === variant)?.manifestUpdated ?? '';
+        await storeManifest(key, manifest, updated, before, { item: id, variant }, { offloaded: entries[id]?.variant !== variant });
+        (before ? result.updated : result.added).push(key);
+        onChange?.(id);
+      } catch (error) {
+        result.failed.push({ id: key, error });
+      }
     }
   }
   // Removed everywhere and gone from the Library: delete what this device still has.
@@ -363,6 +413,33 @@ async function doSync(
         break; // every other item would fail the same way, re-downloading parts for nothing
       }
       result.failed.push({ id, error });
+    }
+  }
+  // Voice versions this device chose or opened (the others stay `offloaded` until then).
+  if (canVersion && !result.quotaExceeded) {
+    const listedIds = new Set(remote.map((r) => r.id));
+    let versions = [];
+    try {
+      versions = await store.listVersions();
+    } catch (error) {
+      console.warn('voice versions not read', error);
+    }
+    for (const v of versions) {
+      signal?.throwIfAborted?.();
+      if (!listedIds.has(v.item) || v.complete || v.offloaded || isStale(progress.items?.[v.item], now)) continue;
+      if (result.failed.some((f) => f.id === v.id || f.id === v.item)) continue;
+      try {
+        await ensureMedia(source, store, v.id, { onPart, signal });
+        onChange?.(v.item);
+      } catch (error) {
+        if (error?.canceled) continue;
+        if (signal?.aborted) throw error;
+        if (isQuotaError(error)) {
+          result.quotaExceeded = true;
+          break;
+        }
+        result.failed.push({ id: v.id, error });
+      }
     }
   }
   return result;
@@ -428,9 +505,12 @@ function isStale(entry, now, days = 7) {
  */
 export async function cleanup(store, progress, now = new Date(), days = 7, { keep = [] } = {}) {
   const cleaned = [];
-  for (const item of await store.listItems()) {
+  const all = [...(await store.listItems())];
+  // Voice versions (§2.1) go with their item: finished is finished in every voice.
+  if (typeof store.listVersions === 'function') all.push(...(await store.listVersions()));
+  for (const item of all) {
     if (keep.includes(item.id) || inFlight.has(item.id)) continue; // open or downloading now
-    if (isStale(progress.items?.[item.id], now, days) && (item.complete || (await store.hasAudio(item.id, 1)))) {
+    if (isStale(progress.items?.[item.item ?? item.id], now, days) && (item.complete || (await store.hasAudio(item.id, 1)))) {
       await store.deleteMedia(item.id);
       cleaned.push(item.id);
     }
@@ -474,6 +554,22 @@ export async function syncShelves(source, getLocal) {
   const remote = await source.readShelves();
   const merged = mergeShelves(getLocal(), remote);
   if (hasNewer(merged, remote) && typeof source.writeShelves === 'function') await source.writeShelves(merged);
+  return merged;
+}
+
+/**
+ * Bookmarks (§2.8): like syncPronunciations, merge every device's file with this device's copy
+ * and write this device's own file when the merge adds something to what was read.
+ * @param {{readBookmarks:() => Promise<import('./bookmarks.js').BookmarksFile>,
+ *   writeBookmarks:(f:import('./bookmarks.js').BookmarksFile) => Promise<void>}} source
+ * @param {() => import('./bookmarks.js').BookmarksFile} getLocal
+ * @returns {Promise<import('./bookmarks.js').BookmarksFile>} the merged state
+ */
+export async function syncBookmarks(source, getLocal) {
+  if (typeof source.readBookmarks !== 'function') return getLocal();
+  const remote = await source.readBookmarks();
+  const merged = mergeBookmarks(getLocal(), remote);
+  if (hasNewerBookmarks(merged, remote) && typeof source.writeBookmarks === 'function') await source.writeBookmarks(merged);
   return merged;
 }
 

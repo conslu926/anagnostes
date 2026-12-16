@@ -205,7 +205,7 @@ test('listItems: Library folders with a manifest, id = folder name, manifestUpda
   const { d } = world();
   const s = source(d);
   const items = await s.listItems();
-  assert.deepEqual(items, [{ id: 'book-12345678', manifestUpdated: '2026-12-01T11:00:00.000Z' }]);
+  assert.deepEqual(items, [{ id: 'book-12345678', manifestUpdated: '2026-12-01T11:00:00.000Z', versions: [] }]);
   const manifestQueries = d.calls.filter((c) => c.method === 'list' && c.args[0].startsWith("name='manifest.json'"));
   assert.equal(manifestQueries.length, 1, 'one query for every manifest');
 });
@@ -606,4 +606,102 @@ test('readPronunciations merges every device file; writePronunciations owns one 
   assert.deepEqual(await source(d).readPronunciations().then((f) => f.entries['en:Mustang'].say), 'mustang');
   const { d: empty } = world();
   assert.deepEqual(await source(empty).readPronunciations(), { version: 1, entries: {} });
+});
+
+// ---------------------------------------------------------------- voice versions (§2.1, §2.3)
+
+/** world() plus Library/book/voices/simple-am_adam/ with a manifest, and an empty version folder. */
+function versionWorld() {
+  const w = world();
+  const { d, ids } = w;
+  ids.voices = d.add({ name: 'voices', parent: ids.book, folder: true });
+  ids.adam = d.add({ name: 'simple-am_adam', parent: ids.voices, folder: true });
+  d.add({
+    name: 'manifest.json',
+    parent: ids.adam,
+    content: JSON.stringify(rawManifest({ engine: 'simple', voice: 'am_adam' })),
+    modifiedTime: '2026-12-02T11:00:00.000Z',
+  });
+  d.add({ name: 'part-001.mp3', parent: ids.adam, content: 'ADAM-1' });
+  d.add({ name: 'part-001.json', parent: ids.adam, content: JSON.stringify(rawTiming(10)) });
+  // Still uploading: no manifest yet, so not a version yet.
+  d.add({ name: 'simple-af_heart', parent: ids.voices, folder: true });
+  return w;
+}
+
+test('listItems lists each item’s voice versions; media keys read from voices/<vkey>/', async () => {
+  const { d } = versionWorld();
+  const s = source(d, { voiceVersions: true });
+  const items = await s.listItems();
+  assert.deepEqual(items, [
+    { id: 'book-12345678', manifestUpdated: '2026-12-01T11:00:00.000Z', versions: [{ variant: 'simple-am_adam', manifestUpdated: '2026-12-02T11:00:00.000Z' }] },
+  ]);
+  const m = await s.getManifest('book-12345678~simple-am_adam');
+  assert.equal(m.voice, 'am_adam');
+  assert.equal(await (await s.getAudio('book-12345678~simple-am_adam', 1)).text(), 'ADAM-1');
+  assert.equal((await s.getTiming('book-12345678~simple-am_adam', 1)).sentences.length, 10);
+});
+
+test('deleteVersion deletes voices/<vkey>/ only; gone already counts as deleted', async () => {
+  const { d, ids } = versionWorld();
+  const s = source(d, { voiceVersions: true });
+  await s.listItems();
+  assert.deepEqual(await s.deleteVersion('book-12345678', 'simple-am_adam'), { alreadyGone: false, serverTime: null });
+  assert.equal(d.files.has(ids.adam), false);
+  assert.equal(d.files.has(ids.bookManifest), true, 'the item stays');
+  assert.equal(d.files.has(ids.voices), true);
+  assert.deepEqual(await s.deleteVersion('book-12345678', 'simple-am_adam'), { alreadyGone: true, serverTime: null });
+  await assert.rejects(s.deleteVersion('book-12345678', '../x'));
+  await assert.rejects(s.deleteVersion('../x', 'simple-am_adam'));
+});
+
+test('requestVoice writes <id>.voice.json; the same voice again replaces it, another is busy', async () => {
+  const { d, ids } = world();
+  const s = source(d, { voiceVersions: true });
+  await s.requestVoice('book-12345678', 'simple', 'am_adam');
+  await s.requestVoice('book-12345678', 'simple', 'am_adam');
+  const reqs = [...d.files.values()].filter((f) => f.name === 'book-12345678.voice.json');
+  assert.equal(reqs.length, 1);
+  assert.deepEqual(reqs[0].parents, [ids.inbox]);
+  assert.deepEqual(JSON.parse(reqs[0].content), { action: 'voice', id: 'book-12345678', engine: 'simple', voice: 'am_adam' });
+  await assert.rejects(s.requestVoice('book-12345678', 'simple', 'af_heart'), (e) => e instanceof SourceError && e.code === 'busy');
+  await assert.rejects(s.requestVoice('book-12345678', 'loud', 'x'));
+});
+
+test('requestReconvert passes the variant of the version to re-read', async () => {
+  const { d } = world();
+  await source(d, { voiceVersions: true }).requestReconvert('book-12345678', 'simple', 'am_adam', 'simple-am_adam');
+  const f = [...d.files.values()].find((x) => x.name === 'book-12345678.reconvert.json');
+  assert.equal(JSON.parse(f.content).variant, 'simple-am_adam');
+});
+
+test('voice versions off (config.js default): no voices/ listing, no variant, no voice requests', async () => {
+  const { d } = versionWorld();
+  const s = source(d);
+  assert.equal(s.voiceVersions, false);
+  const items = await s.listItems();
+  assert.deepEqual(items, [{ id: 'book-12345678', manifestUpdated: '2026-12-01T11:00:00.000Z', versions: [] }]);
+  const queries = d.calls.filter((c) => c.method === 'list').map((c) => c.args[0]);
+  assert.ok(!queries.some((q) => q.startsWith('mimeType=')), 'no listing of every folder');
+  await s.requestReconvert('book-12345678', 'simple', 'am_adam', 'simple-am_adam');
+  const f = [...d.files.values()].find((x) => x.name === 'book-12345678.reconvert.json');
+  assert.deepEqual(JSON.parse(f.content), { action: 'reconvert', id: 'book-12345678', engine: 'simple', voice: 'am_adam' });
+  await assert.rejects(s.requestVoice('book-12345678', 'simple', 'am_adam'), (e) => e instanceof SourceError && e.code === 'unsupported');
+  assert.ok(![...d.files.values()].some((x) => x.name.endsWith('.voice.json')));
+});
+
+test('bookmarks: every device file read and merged; only our own one written', async () => {
+  const { d, ids } = world();
+  const other = { version: 1, bookmarks: { 'b-00000001': { item: 'book-12345678', part: 1, sentence: 2, color: 'blue', note: '', text: 'x', created: '2026-12-01T00:00:00Z', updated: '2026-12-01T00:00:00Z', deleted: false } } };
+  d.add({ name: 'bookmarks-desktop-11111111.json', parent: ids.state, content: JSON.stringify(other) });
+  d.add({ name: 'bookmarks-bad.json', parent: ids.state, content: '{}' });
+  const s = source(d);
+  const merged = await s.readBookmarks(); // every device's file, merged; bad ones read as empty
+  assert.deepEqual(Object.keys(merged.bookmarks), ['b-00000001']);
+  assert.equal(merged.bookmarks['b-00000001'].color, 'blue');
+  await s.writeBookmarks(other);
+  await s.writeBookmarks(other);
+  const mine = [...d.files.values()].filter((f) => f.name === 'bookmarks-iphone-0a1b2c3d.json');
+  assert.equal(mine.length, 1);
+  assert.deepEqual(mine[0].parents, [ids.state]);
 });

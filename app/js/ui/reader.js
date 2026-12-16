@@ -1,13 +1,18 @@
 // Reader view (ARCHITECTURE §4.6): the text of the current part, the playing sentence
 // highlighted and kept in view, tap a sentence to jump there. Footnotes are shown dimmed and
-// are never highlighted or tappable. While paused, a long press on a word asks to fix how it is
-// pronounced (`onWordPress`); while playing nothing but the browser handles a long press.
+// are never highlighted or tappable. While paused, a long press on a sentence offers to bookmark
+// it or fix how the pressed word is pronounced (`onSentencePress`; `onWordPress` alone: only the
+// word); while playing nothing but the browser handles a long press. Bookmarked sentences
+// (§2.8) carry a soft tint in their colour and, with a note, a small note marker after them.
 //
 // The pure helpers at the top have no DOM access so node --test can cover them; nothing here
 // touches `document` until createReader() is called.
 //
 // Layout contract: the element given to createReader() must have a bounded height (e.g. a
 // flex child with `flex: 1; min-height: 0`); the reader scrolls inside it.
+
+import { colorOf } from '../bookmarks.js';
+import { noteMarker } from './bookmarks.js';
 
 /** @typedef {import('../formats.js').Timing} Timing */
 /** @typedef {import('../formats.js').TocEntry} TocEntry */
@@ -223,11 +228,20 @@ const SCROLL_KEYS = new Set([
  * Mount the reader in `root`.
  * @param {HTMLElement} root
  * @param {{manifest: import('../formats.js').Manifest, timeline: import('../timeline.js').Timeline,
- *   player: import('../player.js').Player, onWordPress?: (word:string) => void}} o
- *   `onWordPress`: a long press on a word while paused (omit it to keep long presses native).
- * @returns {{destroy(): void}}
+ *   player: import('../player.js').Player, onWordPress?: (word:string) => void,
+ *   onSentencePress?: (s:{part:number, i:number, text:string, word:string}) => void,
+ *   getBookmarks?: (part:number) => Map<number, {id:string, color:string, note:string}>,
+ *   onBookmarkOpen?: (id:string) => void}} o
+ *   `onSentencePress`: a long press on a sentence while paused (`word`: the word pressed, or '');
+ *   `onWordPress`: the same for a word only. Omit both to keep long presses native.
+ *   `getBookmarks(part)`: the bookmarks shown in a part by sentence i; `onBookmarkOpen(id)`: a tap
+ *   on a note marker. Call refreshBookmarks() after a change.
+ * @returns {{destroy(): void, refreshBookmarks(): void}}
  */
-export function createReader(root, { manifest, timeline, player, onWordPress = null }) {
+export function createReader(
+  root,
+  { manifest, timeline, player, onWordPress = null, onSentencePress = null, getBookmarks = null, onBookmarkOpen = null },
+) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const now = () => (win?.performance ? win.performance.now() : Date.now());
@@ -259,6 +273,7 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
   /** @type {HTMLElement[]} span per sentence index of the rendered part */
   let spans = [];
   let renderedPart = 0;
+  let noteMarks = []; // the note markers in the rendered part (bookmarks with a note)
   let current = -1;
   let following = true; // auto-scroll on
   let lastInteraction = 0;
@@ -307,6 +322,32 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
     }
     article.replaceChildren(frag);
     scroller.scrollTop = 0;
+    applyBookmarks();
+  }
+
+  /** Tint the bookmarked sentences of the rendered part and put note markers after them. */
+  function applyBookmarks() {
+    if (typeof getBookmarks !== 'function') return;
+    let marks;
+    try {
+      marks = getBookmarks(renderedPart) ?? new Map();
+    } catch {
+      marks = new Map();
+    }
+    for (const old of noteMarks) old.remove();
+    noteMarks = [];
+    spans.forEach((span, i) => {
+      if (!span) return;
+      const b = marks.get(i);
+      span.classList.toggle('is-bm', Boolean(b));
+      if (b) span.dataset.bm = colorOf(b);
+      else delete span.dataset.bm;
+      if (b?.note) {
+        const mark = noteMarker(doc, b);
+        span.after(mark);
+        noteMarks.push(mark);
+      }
+    });
   }
 
   function setCurrent(i) {
@@ -455,6 +496,11 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
       suppressClick = false;
       return;
     }
+    const mark = e.target instanceof win.Element ? e.target.closest('.bm-note-mark') : null;
+    if (mark && article.contains(mark)) {
+      onBookmarkOpen?.(mark.dataset.bookmark);
+      return;
+    }
     const sel = win?.getSelection?.();
     // A tap that dismisses a selection, or a drag that made one, is not a jump.
     if (selectionAtDown || (sel && !sel.isCollapsed)) {
@@ -473,12 +519,13 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
     resumeFollowing();
   };
 
-  // ---- long press on a word (paused only) -------------------------------------------------------
+  // ---- long press on a sentence (paused only) ---------------------------------------------------
   // While playing nothing is done with a press, so the browser's own long press (text selection)
   // is untouched; the iOS callout is suppressed on the text only while a long press is ours.
   let press = null;
   let suppressClick = false;
-  const fixable = () => typeof onWordPress === 'function' && !player.playing;
+  const pressable = typeof onSentencePress === 'function' || typeof onWordPress === 'function';
+  const fixable = () => pressable && !player.playing;
   const markFixable = () => article.classList.toggle('is-fixable', fixable());
   const cancelPress = () => {
     if (press) clearTimeout(press.timer);
@@ -515,15 +562,19 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
     return text && text.length <= 60 && !/\n/.test(text) ? text : '';
   }
 
-  function firePress(x, y, { native = false } = {}) {
+  function firePress(x, y, { native = false, span = null } = {}) {
     cancelPress();
     if (!fixable()) return;
     const word = wordUnder(x, y) || (native ? selectedWord() : '');
-    if (!word) return;
+    const part = Number(span?.dataset?.part);
+    const i = Number(span?.dataset?.i);
+    const sentence = typeof onSentencePress === 'function' && Number.isInteger(part) && Number.isInteger(i);
+    if (!word && !sentence) return;
     suppressClick = true; // the click that ends this press; cleared by the next press
     // The sheet is modal: a selection left behind it would only confuse.
     win?.getSelection?.()?.removeAllRanges?.();
-    onWordPress(word);
+    if (sentence) onSentencePress({ part, i, text: timeline.timing?.(part)?.sentences?.[i]?.text ?? span.textContent ?? '', word });
+    else onWordPress(word);
   }
 
   const onPressStart = (e) => {
@@ -534,7 +585,7 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
     if (!span || !article.contains(span)) return;
     const x = e.clientX;
     const y = e.clientY;
-    press = { x, y, at: now(), timer: setTimeout(() => firePress(x, y), LONG_PRESS_MS) };
+    press = { x, y, span, at: now(), timer: setTimeout(() => firePress(x, y, { span }), LONG_PRESS_MS) };
   };
   const onPressMove = (e) => {
     if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE_CANCEL_PX) cancelPress();
@@ -542,7 +593,7 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
   // iOS may take the press over for its own text selection (pointercancel): a press that old
   // with a fresh selection in the text is still a long press.
   const onPressCancel = () => {
-    if (press && now() - press.at >= NATIVE_PRESS_MS && selectedWord()) firePress(press.x, press.y, { native: true });
+    if (press && now() - press.at >= NATIVE_PRESS_MS && selectedWord()) firePress(press.x, press.y, { native: true, span: press.span });
     else cancelPress();
   };
   const onStateChange = () => {
@@ -560,7 +611,7 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
   root.addEventListener('pointerdown', onPointerDown);
   root.addEventListener('click', onClick);
   back.addEventListener('click', onBack);
-  if (onWordPress) {
+  if (pressable) {
     article.addEventListener('pointerdown', onPressStart);
     article.addEventListener('pointermove', onPressMove);
     article.addEventListener('pointerup', cancelPress);
@@ -573,6 +624,9 @@ export function createReader(root, { manifest, timeline, player, onWordPress = n
   if (player.part) show(player.part, player.sentence, { instant: true });
 
   return {
+    refreshBookmarks() {
+      applyBookmarks();
+    },
     destroy() {
       player.removeEventListener('position', onPosition);
       player.removeEventListener('partchange', onPartChange);

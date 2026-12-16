@@ -91,3 +91,16 @@ test('removedVerdict: keep, remove, or revive when the Library has a newer conve
   assert.equal(removedVerdict(removed, m('2026-12-01T00:00:00Z', '2026-12-07T00:00:00Z')), 'revive', 'reconverted after');
   assert.equal(removedVerdict(removed, m('bad', 'worse')), 'remove');
 });
+
+test('makeEntry keeps the voice version; chosenEntry records a choice, newer, offset reset (§2.4)', async () => {
+  const { chosenEntry } = await import('../js/progress.js');
+  const x = makeEntry({ part: 2, sentence: 7, offset: 1, speed: 1, variant: 'simple-am_adam' }, 'iphone', new Date('2026-12-01T10:00:00Z'));
+  assert.equal(x.variant, 'simple-am_adam');
+  assert.equal('variant' in makeEntry({ part: 1, sentence: 0, offset: 0, speed: 1, variant: null }, 'iphone'), false);
+  const before = { ...e('2026-12-01T12:00:00Z', 3), sentence: 9, offset: 40, variant: 'simple-am_adam' };
+  const c = chosenEntry(before, 'expressive-me', 'iphone', new Date('2026-12-01T11:00:00Z'));
+  assert.deepEqual([c.part, c.sentence, c.offset, c.variant, c.device], [3, 9, 0, 'expressive-me', 'iphone']);
+  assert.ok(Date.parse(c.updated) > Date.parse(before.updated), 'wins even over a skewed clock');
+  assert.equal('variant' in chosenEntry(before, null, 'iphone'), false, 'the main version: no variant');
+  assert.equal(chosenEntry(undefined, 'simple-x', 'iphone').part, 1);
+});

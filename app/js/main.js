@@ -8,12 +8,13 @@
 import { parseManifest } from './formats.js';
 import { Timeline } from './timeline.js';
 import { Player, unlockAudio } from './player.js';
-import { LocalProgress, makeEntry, removedEntry, revivedEntry } from './progress.js';
+import { LocalProgress, makeEntry, removedEntry, revivedEntry, chosenEntry } from './progress.js';
 import {
   syncLibrary,
   syncProgress,
   syncShelves,
   syncPronunciations,
+  syncBookmarks,
   cancelDownload,
   endOfParts,
   workerAhead,
@@ -41,7 +42,7 @@ import {
   shouldRenew,
   needsSignInChip,
 } from './auth.js';
-import { GOOGLE_CLIENT_ID } from './config.js';
+import { GOOGLE_CLIENT_ID, VOICE_VERSIONS } from './config.js';
 import { openStore } from './store.js';
 import { itemTone } from './tone.js';
 import { renderCover, disposeCover } from './ui/cover.js';
@@ -57,6 +58,23 @@ import { openPronunciationSheet } from './ui/pronounce.js';
 import { emptyShelves, mergeShelves, parseShelves } from './shelves.js';
 import { emptyPronunciations, mergePronunciations, parsePronunciations, langOf, chaptersWith } from './pronunciations.js';
 import { convertingInfo, convertingLabel, rememberInboxItem, pruneInboxItems } from './ui/library.js';
+import {
+  emptyBookmarks,
+  mergeBookmarks,
+  parseBookmarks,
+  addBookmark,
+  updateBookmark,
+  deleteBookmark,
+  deleteItemBookmarks,
+  listBookmarks,
+  partBookmarks,
+  bookmarkAt,
+  groupByItem,
+  chapterTitleAt,
+} from './bookmarks.js';
+import { openBookmarkSheet, openSentenceActions, openAllBookmarks } from './ui/bookmarks.js';
+import { mediaKey, mainVkey, chooseVersion, voicesOnOffer, voiceLabel, pendingVoices, vkeyOf } from './voices.js';
+import { openVoicesSheet, openVersionMenu, versionRows, versionDeleteBlocked } from './ui/voices.js';
 
 const $ = (sel) => document.querySelector(sel);
 const DEVICE = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'iphone' : 'desktop';
@@ -72,6 +90,8 @@ const SYNC_PROGRESS_MS = 15000;
 const SYNC_SHELVES_MS = 2000;
 // Pronunciation fixes likewise (§2.7).
 const SYNC_PRONUNCIATIONS_MS = 2000;
+// Bookmarks likewise (§2.8).
+const SYNC_BOOKMARKS_MS = 2000;
 // The PC's status file is read this often while the library is on screen (§2.6).
 const STATUS_POLL_MS = 30000;
 
@@ -94,12 +114,18 @@ const app = {
   pronunciations: emptyPronunciations(), // this device's merged copy of the fixes (§2.7)
   pronunciationsTimer: null,
   pronunciationsRun: Promise.resolve(), // pronunciation syncs, one at a time
+  bookmarks: emptyBookmarks(), // this device's merged copy of the bookmarks (§2.8)
+  bookmarksTimer: null,
+  bookmarksRun: Promise.resolve(), // bookmark syncs, one at a time
+  voiceRequests: {}, // item id -> [{vkey, label, at}]: voices this device asked the PC for (§2.3)
   inboxItems: {}, // Inbox display name -> Library item it became (from the PC status)
   aheadSynced: null, // workerAheadKey of the last sync workerAhead asked for
   workerStatus: null, // last state/worker-status.json (§2.6), or null
   statusTimer: null,
   libraryRoute: '#/', // the library page (home or a shelf) the player's Back returns to
-  openAt: null, // {id, part}: open that item at the start of this part (a converted chapter arrived)
+  // {id, part, sentence?, variant?}: open that item at the start of this part (a converted chapter
+  // arrived), or at this sentence (a bookmark, a voice switch), in this voice version.
+  openAt: null,
 };
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -325,6 +351,7 @@ async function runSync() {
       }
       await runShelvesSync();
       await runPronunciationsSync();
+      await runBookmarksSync();
       // "Waiting for PC" and the PC's status before media downloads, which can take minutes.
       await Promise.all([refreshInbox(), refreshWorkerStatus()]);
       app.library?.refresh();
@@ -345,7 +372,7 @@ async function runSync() {
         toast(`Could not download ${result.failed.length} item(s); will retry.`);
       }
       await cleanup(app.store, app.progress.read(), new Date(), 7, {
-        keep: app.session ? [app.session.id] : [],
+        keep: app.session ? [app.session.id, app.session.key] : [],
       });
     } catch (e) {
       console.warn('sync failed', e);
@@ -462,7 +489,7 @@ function openFixSheet(session, word) {
     // The open item's timings are all loaded (loadTimeline), so this scans the stored text.
     countChapters: (written) => chaptersWith(manifest.parts.map((p) => ({ index: p.index, timing: timeline.timing(p.index) })), written),
     rereadBlocked: isDrive() ? rereadBlocked(manifest, app.workerStatus, id) : 'Re-reading needs Google Drive.',
-    onReread: () => requestReread(id),
+    onReread: () => requestReread(id, VOICE_VERSIONS ? session.variant : null),
   });
 }
 
@@ -472,12 +499,13 @@ function openFixSheet(session, word) {
  * Google's sign-in opens here. The fixes are written to Drive first, so the PC's job sees them.
  * @returns {Promise<{ok:boolean, message?:string}>}
  */
-function requestReread(id) {
+function requestReread(id, variant = null) {
   if (!isDrive()) return Promise.resolve({ ok: false, message: 'Re-reading needs Google Drive.' });
   const token = getAccessToken({ interactive: true }); // nothing awaited before this (iOS)
   return (async () => {
     if (!(await token)) return { ok: false, message: signInFailure(authStatus().reason) || 'Sign in to Google first.' };
-    const item = await app.store.getItem(id).catch(() => null);
+    // The version being played: its own engine and voice, and `variant` so only it is re-read.
+    const item = await app.store.getItem(mediaKey(id, variant)).catch(() => null);
     const m = item?.manifest;
     if (!m) return { ok: false, message: 'This item is no longer on this device.' };
     const blocked = rereadBlocked(m, app.workerStatus, id);
@@ -495,13 +523,360 @@ function requestReread(id) {
       return { ok: false, message: 'Could not save the fix to Google Drive, so nothing was re-read. Try again when you are online.' };
     }
     try {
-      await app.source.requestReconvert(id, m.engine, m.voice);
+      await app.source.requestReconvert(id, m.engine, m.voice, variant);
     } catch (e) {
       console.warn('re-read request failed', e);
       if (e?.auth) return { ok: false, message: 'Sign in to Google first.' };
       return { ok: false, message: 'Could not reach Google Drive. Try again when you are online.' };
     }
     toast('The PC will re-read only the chapters with this word. The current version stays playable until then.', 8000);
+    refreshInbox().then(() => app.library?.refresh());
+    return { ok: true };
+  })();
+}
+
+// ---- bookmarks (§2.8) ---------------------------------------------------------------------------
+const bookmarksApi = {
+  read: () => app.bookmarks,
+  /** Apply a local change: keep it on the device, show it, and send it to Drive soon. */
+  update(fn) {
+    const next = fn(app.bookmarks, new Date());
+    if (!next || next === app.bookmarks) return;
+    app.bookmarks = next;
+    saveBookmarksLocally();
+    showBookmarks();
+    clearTimeout(app.bookmarksTimer);
+    app.bookmarksTimer = setTimeout(() => {
+      runBookmarksSync({ quiet: true });
+    }, SYNC_BOOKMARKS_MS);
+  },
+};
+
+function saveBookmarksLocally() {
+  app.store?.putBookmarks(app.bookmarks).catch((e) => console.warn('bookmarks not kept', e));
+}
+
+/** The open item's text tints and its contents sheet follow the bookmarks. */
+function showBookmarks() {
+  try {
+    app.session?.reader?.refreshBookmarks();
+    app.session?.toc?.refresh();
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+/** Like runShelvesSync: merge every device's file with ours, write ours when it adds something. */
+function runBookmarksSync(opts) {
+  const run = app.bookmarksRun.then(() => bookmarksSyncNow(opts));
+  app.bookmarksRun = run.catch(() => {});
+  return run;
+}
+
+async function bookmarksSyncNow({ quiet = false } = {}) {
+  try {
+    if (isDrive() && !(await getAccessToken({ interactive: false }))) return;
+    const merged = await syncBookmarks(app.source, () => app.bookmarks);
+    // A change made while the files were read is merged in again, not lost.
+    const next = mergeBookmarks(app.bookmarks, merged);
+    const changed = JSON.stringify(next) !== JSON.stringify(app.bookmarks);
+    app.bookmarks = next;
+    saveBookmarksLocally();
+    if (changed) showBookmarks();
+  } catch (e) {
+    if (!quiet && (e?.auth || e?.code === 'no-layout')) throw e;
+    console.warn('bookmarks sync failed', e);
+  }
+}
+
+/** New bookmark on a sentence of the open item, or its bookmark when it has one. */
+function bookmarkSentence(session, part, i, text) {
+  if (app.session !== session) return;
+  const existing = bookmarkAt(app.bookmarks, session.id, part, i);
+  if (existing) {
+    editBookmark(existing, text);
+    return;
+  }
+  openBookmarkSheet($('#sheet-host'), {
+    text,
+    onSave: ({ color, note }) => {
+      bookmarksApi.update((st, now) => addBookmark(st, { item: session.id, part, sentence: i, text, color, note }, { now })?.state ?? st);
+      toast('Bookmarked.', 2500);
+    },
+  });
+}
+
+/** `text`: the whole sentence when the part is loaded (the bookmark keeps only its start). */
+function editBookmark(b, text = '') {
+  openBookmarkSheet($('#sheet-host'), {
+    text: text || b.text,
+    bookmark: b,
+    onSave: ({ color, note }) => bookmarksApi.update((st, now) => updateBookmark(st, b.id, { color, note }, now)),
+    onDelete: () => {
+      bookmarksApi.update((st, now) => deleteBookmark(st, b.id, now));
+      toast('Bookmark deleted.', 2500);
+    },
+  });
+}
+
+/** The dock's bookmark button: the sentence playing now. Playback goes on. */
+function bookmarkPlaying(session) {
+  const p = session.player;
+  if (app.session !== session || !p.part) return;
+  // Read part and offset once: a part change between two reads would pair the old part with
+  // the new part's offset.
+  const part = p.part;
+  const i = Math.max(0, session.timeline.sentenceAt(part, p.offset));
+  bookmarkSentence(session, part, i, session.timeline.timing(part)?.sentences?.[i]?.text ?? '');
+}
+
+/** A long press on a sentence (paused): bookmark it, or fix how the pressed word is read. */
+function onSentencePress(session, { part, i, text, word }) {
+  if (app.session !== session) return;
+  openSentenceActions($('#sheet-host'), {
+    text,
+    bookmarked: Boolean(bookmarkAt(app.bookmarks, session.id, part, i)),
+    word,
+    onBookmark: () => bookmarkSentence(session, part, i, text),
+    onFix: word ? () => openFixSheet(session, word) : null,
+  });
+}
+
+/** Items on this device as {id, title} (by title) with their manifests by id. */
+async function itemTitles() {
+  const items = (await app.store.listItems()).filter((it) => it?.manifest);
+  items.sort((a, b) => a.manifest.title.localeCompare(b.manifest.title, undefined, { sensitivity: 'base' }));
+  return { list: items.map((it) => ({ id: it.id, title: it.manifest.title })), manifests: new Map(items.map((it) => [it.id, it.manifest])) };
+}
+
+/** Settings: how many bookmarks, and the list of all of them by item. */
+const settingsBookmarks = {
+  async summary() {
+    const { list } = await itemTitles();
+    const groups = groupByItem(app.bookmarks, list);
+    return { count: groups.reduce((n, g) => n + g.bookmarks.length, 0), items: groups.length };
+  },
+  async open() {
+    const { list, manifests } = await itemTitles();
+    openAllBookmarks($('#sheet-host'), {
+      groups: groupByItem(app.bookmarks, list),
+      chapterOf: (b) => chapterTitleAt(manifests.get(b.item), b.part, b.sentence),
+      onOpen: (b) => {
+        app.openAt = { id: b.item, part: b.part, sentence: b.sentence };
+        if (app.session?.id === b.item) {
+          app.session.player.seekSentence(b.part, b.sentence);
+          app.openAt = null;
+          return;
+        }
+        location.hash = `#/item/${encodeURIComponent(b.item)}`;
+      },
+    });
+  },
+};
+
+// ---- voice versions (§2.1, §2.3, §2.4, §2.6) ----------------------------------------------------
+/** The PC's label for a version key, else the key. */
+function labelOfVkey(vkey) {
+  const v = (app.workerStatus?.voices ?? []).find((o) => vkeyOf(o.engine, o.voice) === vkey);
+  return v?.label ?? vkey;
+}
+
+/** The "Voices…" sheet of an item (item menus and the player's voice label). */
+async function openVoices(id) {
+  let item;
+  let versions = [];
+  try {
+    item = await app.store.getItem(id);
+    versions = await app.store.listVersions(id);
+  } catch (e) {
+    console.warn(e);
+  }
+  if (!item?.manifest) return;
+  const m = item.manifest;
+  const session = app.session?.id === id ? app.session : null;
+  const chosen = session ? session.variant : chooseVersion(app.progress.get(id), versions.map((v) => v.variant), mainVkey(m));
+  const playable = new Set();
+  await Promise.all(
+    [item, ...versions]
+      .filter((r) => !r.complete)
+      .map(async (r) => {
+        if (await app.store.hasAudio(r.id, 1).catch(() => false)) playable.add(r.id);
+      }),
+  );
+  const offered = app.workerStatus?.voices ?? null;
+  const present = [mainVkey(m), ...versions.map((v) => v.variant)];
+  const requests = app.voiceRequests[id] ?? [];
+  const pending = pendingVoices(app.workerStatus, id, requests, { present, inbox: app.inbox.map((e) => e.name) }).map((p) => ({
+    ...p,
+    label: p.label || labelOfVkey(p.vkey),
+  }));
+  // Requests that are done or that the PC no longer lists are forgotten.
+  const still = requests.filter((r) => pending.some((p) => p.vkey === r.vkey));
+  if (still.length !== requests.length) rememberVoiceRequests(id, still);
+  let addBlocked = null;
+  if (!isDrive()) addBlocked = 'Adding a voice needs Google Drive.';
+  else if (!offered) addBlocked = 'The PC has not said which voices it offers yet. Start the PC worker, then try again.';
+  else if (m.status === 'converting') addBlocked = 'The PC is still converting this item. Add a voice once it has finished.';
+  openVoicesSheet($('#sheet-host'), {
+    title: m.title,
+    rows: versionRows(item, versions, { chosen, offered, downloading: isDownloading, playable }),
+    offered: voicesOnOffer(offered, { language: m.language, present, pending: pending.map((p) => p.vkey) }),
+    pending,
+    addBlocked,
+    onChoose: (row) => chooseVoice(id, row.variant, row.label),
+    onMenu: (row) => openVersionActions(id, m.title, row),
+    onAdd: (v) => requestVoice(id, m.title, v),
+  });
+}
+
+function rememberVoiceRequests(id, list) {
+  const next = { ...app.voiceRequests };
+  if (list.length) next[id] = list;
+  else delete next[id];
+  app.voiceRequests = next;
+  app.store?.setMeta('voiceRequests', next).catch(() => {});
+}
+
+/** One version's actions: play it, remove it from this phone, delete it everywhere. */
+function openVersionActions(id, title, row) {
+  openVersionMenu($('#sheet-host'), {
+    row,
+    getBytes: () => app.store.mediaBytes(row.key),
+    deleteBlocked: row.main ? null : versionDeleteBlocked(app.workerStatus, id, row.variant),
+    unsupported: app.source.canDeleteItems ? null : 'Needs Google Drive: the local test library is read-only.',
+    onChoose: () => chooseVoice(id, row.variant, row.label),
+    onRemoveLocal: () => removeVersionDownloads(id, row.variant, row.label),
+    onDeleteEverywhere: () => deleteVersionEverywhere(id, row.variant, row.label, title),
+    onBack: () => openVoices(id),
+  });
+}
+
+/**
+ * Choose the voice version to play (§2.4): in the player it switches now, keeping the place by
+ * part and sentence; elsewhere the progress entry records the choice (every device opens it by
+ * default) and a version not downloaded yet starts downloading, like opening it.
+ */
+function chooseVoice(id, variant, label) {
+  const s = app.session;
+  if (s?.id === id) {
+    switchVersion(s, variant);
+    return;
+  }
+  app.progress.set(id, chosenEntry(app.progress.get(id), variant, DEVICE));
+  syncProgress(app.source, app.progress).catch((e) => console.warn('progress sync failed', e));
+  app.store
+    .getItem(mediaKey(id, variant))
+    .then((rec) => {
+      if (rec && !rec.complete) {
+        const run = ensureMedia(app.source, app.store, rec.id, { opened: true });
+        app.library?.refresh();
+        return run;
+      }
+      return null;
+    })
+    .then(
+      () => app.library?.refresh(),
+      (e) => {
+        if (e?.canceled) return;
+        console.warn('download failed', e);
+        if (isQuotaError(e)) toast('This device is out of storage.', 6000);
+        else handleDriveError(e);
+      },
+    );
+  toast(`It plays in ${label} from now on.`, 4000);
+}
+
+/**
+ * Switch the open item to another voice version: reopen it at the same part and sentence, playing
+ * on if it was playing. The new version's position is saved with its `variant`.
+ */
+function switchVersion(session, variant) {
+  if (app.session !== session || (session.variant ?? null) === (variant ?? null)) return;
+  const p = session.player;
+  app.openAt = { id: session.id, variant: variant ?? null, part: p.part || 1, sentence: Math.max(0, p.sentence) };
+  app.playOnOpen = p.playing ? session.id : null;
+  closeItem();
+  openItem(session.id);
+}
+
+/**
+ * "Remove from this phone" for one version: its media goes, it downloads again when played. The
+ * player leaves it first when it is playing (an extra voice: back to the main one).
+ */
+async function removeVersionDownloads(id, variant, label) {
+  const key = mediaKey(id, variant);
+  if (app.session?.key === key) {
+    if (variant) switchVersion(app.session, null);
+    else leaveItem(id);
+  }
+  await cancelDownload(key);
+  await app.store.deleteMedia(key);
+  const rec = await app.store.getItem(key);
+  if (rec) await app.store.putItem({ ...rec, complete: false, offloaded: true });
+  app.library?.refresh();
+  toast(`Removed the downloads of the ${label} voice. They come back when you play it.`, 6000);
+}
+
+/**
+ * "Delete everywhere" for one extra version: its `voices/<vkey>/` folder in Drive, then this
+ * device's copy (other devices drop it when their listing no longer shows it, §2.1). Called
+ * synchronously in the confirm tap: without a token, Google's sign-in opens here.
+ * @returns {Promise<{ok:boolean, message?:string}>}
+ */
+function deleteVersionEverywhere(id, variant, label, title) {
+  if (!app.source.canDeleteItems) {
+    return Promise.resolve({ ok: false, message: 'Needs Google Drive: the local test library is read-only.' });
+  }
+  const token = getAccessToken({ interactive: true }); // nothing awaited before this (iOS)
+  return (async () => {
+    if (!(await token)) return { ok: false, message: signInFailure(authStatus().reason) || 'Sign in to Google to delete it.' };
+    await refreshWorkerStatus();
+    const blocked = versionDeleteBlocked(app.workerStatus, id, variant);
+    if (blocked) return { ok: false, message: blocked };
+    try {
+      await app.source.deleteVersion(id, variant);
+    } catch (e) {
+      if (e?.status !== 404) {
+        console.warn('delete failed', e);
+        if (e?.auth) promptSignIn();
+        return { ok: false, message: deleteErrorMessage(e) };
+      }
+    }
+    const key = mediaKey(id, variant);
+    if (app.session?.key === key) switchVersion(app.session, null);
+    try {
+      await cancelDownload(key);
+      await app.store.deleteItem(key);
+    } catch (e) {
+      console.warn('local copy not deleted; the next sync drops it', e);
+    }
+    app.library?.refresh();
+    toast(`Deleted the ${label} voice of “${title}” from Drive and every device.`, 6000);
+    return { ok: true };
+  })();
+}
+
+/**
+ * "Add a voice": `Inbox/<id>.voice.json` for the PC (§2.3). Called synchronously in the tap:
+ * without a token, Google's sign-in opens here.
+ * @returns {Promise<{ok:boolean, message?:string}>}
+ */
+function requestVoice(id, title, v) {
+  if (!isDrive()) return Promise.resolve({ ok: false, message: 'Adding a voice needs Google Drive.' });
+  const token = getAccessToken({ interactive: true }); // nothing awaited before this (iOS)
+  return (async () => {
+    if (!(await token)) return { ok: false, message: signInFailure(authStatus().reason) || 'Sign in to Google first.' };
+    try {
+      await app.source.requestVoice(id, v.engine, v.voice);
+    } catch (e) {
+      console.warn('voice request failed', e);
+      if (e?.code === 'busy') return { ok: false, message: e.message };
+      if (e?.auth) return { ok: false, message: 'Sign in to Google first.' };
+      return { ok: false, message: 'Could not reach Google Drive. Try again when you are online.' };
+    }
+    const list = (app.voiceRequests[id] ?? []).filter((r) => r.vkey !== v.vkey);
+    rememberVoiceRequests(id, [...list, { vkey: v.vkey, label: v.label, at: new Date().toISOString() }]);
+    toast(`The PC will make “${title}” in ${v.label}. It shows under Voices when it is ready.`, 8000);
     refreshInbox().then(() => app.library?.refresh());
     return { ok: true };
   })();
@@ -520,7 +895,7 @@ async function openRemove(id) {
   const m = item.manifest;
   openRemoveSheet($('#sheet-host'), {
     title: m.title,
-    getBytes: () => app.store.mediaBytes(id),
+    getBytes: () => itemBytes(id),
     getEstimate: () => app.store.estimate(),
     blocked: deleteBlockedReason(m, app.workerStatus, id),
     unsupported: app.source.canDeleteItems ? null : 'Needs Google Drive: the local test library is read-only.',
@@ -539,13 +914,26 @@ function leaveItem(id, { save = true } = {}) {
   location.hash = app.libraryRoute || '#/';
 }
 
-/** "Remove downloads from this phone": media goes, the tile stays and downloads when opened. */
+/** Stored audio of an item in every voice version. */
+async function itemBytes(id) {
+  const versions = await app.store.listVersions(id).catch(() => []);
+  const all = await Promise.all([id, ...versions.map((v) => v.id)].map((k) => app.store.mediaBytes(k)));
+  return all.reduce((n, b) => n + b, 0);
+}
+
+/**
+ * "Remove downloads from this phone": media goes (every voice version's), the tile stays and
+ * downloads when opened.
+ */
 async function removeDownloads(id, title) {
   leaveItem(id);
-  await cancelDownload(id);
-  await app.store.deleteMedia(id);
-  const item = await app.store.getItem(id);
-  if (item) await app.store.putItem({ ...item, complete: false, offloaded: true });
+  const versions = await app.store.listVersions(id).catch(() => []);
+  for (const key of [id, ...versions.map((v) => v.id)]) {
+    await cancelDownload(key);
+    await app.store.deleteMedia(key);
+    const rec = await app.store.getItem(key);
+    if (rec) await app.store.putItem({ ...rec, complete: false, offloaded: true });
+  }
   app.library?.refresh();
   toast(`Removed the downloads of “${title}”. It downloads again when you open it.`, 6000);
 }
@@ -582,6 +970,9 @@ function deleteEverywhere(id, title) {
     // Stamped with Drive's clock when it gave one, so a phone clock that is off does not decide.
     const at = Date.parse(serverTime ?? '');
     app.progress.set(id, removedEntry(app.progress.get(id), DEVICE, new Date(Number.isNaN(at) ? Date.now() : at)));
+    // The item's bookmarks go with it (§2.8), and so do voices asked for it.
+    bookmarksApi.update((st, now) => deleteItemBookmarks(st, id, now));
+    if (app.voiceRequests[id]) rememberVoiceRequests(id, []);
     try {
       await cancelDownload(id);
       await app.store.deleteItem(id);
@@ -693,7 +1084,8 @@ function adoptRemotePosition() {
   s.known = entry.updated;
   s.finishedAt = entry.finishedAt ?? null;
   s.touched = false;
-  const pos = startPosition(entry, s.timeline);
+  // The offset belongs to the version the other device played (§2.4).
+  const pos = startPosition(entry, s.timeline, { bySentence: (entry.variant ?? null) !== (s.variant ?? null) });
   s.adopting = true;
   s.player.setRate(pos.rate);
   s.player
@@ -746,8 +1138,11 @@ async function loadTimeline(id, manifest) {
   return timeline;
 }
 
-/** Where to start: the saved offset if it still lies in the saved sentence, else that sentence. */
-function startPosition(entry, timeline) {
+/**
+ * Where to start: the saved offset if it still lies in the saved sentence, else that sentence.
+ * `bySentence`: the entry was saved in another voice version, so only its sentence counts (§2.4).
+ */
+function startPosition(entry, timeline, { bySentence = false } = {}) {
   if (!entry || entry.finishedAt) return { part: 1, offset: 0, rate: entry?.speed ?? 1 };
   const part = timeline.clampPart(entry.part);
   const t = timeline.timing(part);
@@ -757,7 +1152,9 @@ function startPosition(entry, timeline) {
     const next = t.sentences[entry.sentence + 1];
     const until = next ? next.start : timeline.partDuration(part);
     // After a reconversion (other voice, other speed) the old offset no longer matches.
-    if (!(offset >= s.start - 0.05 && offset < until)) offset = s.start;
+    if (bySentence || !(offset >= s.start - 0.05 && offset < until)) offset = s.start;
+  } else if (bySentence) {
+    offset = 0;
   }
   return { part, offset, rate: entry.speed ?? 1 };
 }
@@ -785,31 +1182,70 @@ async function openItem(id) {
   }
   if (!current()) return;
   if (!item) return giveUp('That item is not on this device yet.');
-  const manifest = item.manifest.parts ? item.manifest : parseManifest(item.manifest);
+  const mainManifest = item.manifest.parts ? item.manifest : parseManifest(item.manifest);
   const autoplay = app.playOnOpen === id;
   app.playOnOpen = null;
-  // Read alongside the timings; a missing or unreadable cover shows the Endpaper.
-  const coverBlob = manifest.cover ? app.store.getCover(id).catch(() => null) : Promise.resolve(null);
+  const entry = app.progress.get(id);
+  const at = app.openAt?.id === id ? app.openAt : null;
+  app.openAt = null;
+  // The voice version to play (§2.4): asked for (a switch), else the chosen one when this device
+  // has it, else the main version.
+  let versions = [];
+  if (VOICE_VERSIONS) {
+    try {
+      versions = await app.store.listVersions(id);
+    } catch (e) {
+      console.warn(e);
+    }
+    if (!current()) return;
+  }
+  let variant =
+    at && 'variant' in at
+      ? versions.some((v) => v.variant === at.variant)
+        ? at.variant
+        : null
+      : chooseVersion(entry, versions.map((v) => v.variant), mainVkey(mainManifest));
+  // Read alongside the timings; a missing or unreadable cover shows the Endpaper. Versions share
+  // the item's cover.
+  const coverBlob = mainManifest.cover ? app.store.getCover(id).catch(() => null) : Promise.resolve(null);
   // Items cleaned after 7 days (or still downloading) fetch their media in the background.
-  if (!item.complete) {
-    ensureMedia(app.source, app.store, id, { opened: true }).then(
+  const download = (rec) => {
+    if (rec.complete) return;
+    ensureMedia(app.source, app.store, rec.id, { opened: true }).then(
       () => app.library?.refresh(),
       (e) => {
         if (e?.canceled) return; // removed meanwhile
-        console.warn('download failed', id, e);
+        console.warn('download failed', rec.id, e);
         if (isQuotaError(e)) toast('This device is out of storage.', 6000);
         else handleDriveError(e);
       },
     );
-  }
+  };
+  let rec = variant ? versions.find((v) => v.variant === variant) : item;
+  let manifest = variant ? (rec.manifest.parts ? rec.manifest : parseManifest(rec.manifest)) : mainManifest;
+  download(rec);
   let timeline;
   try {
-    timeline = await loadTimeline(id, manifest);
+    timeline = await loadTimeline(rec.id, manifest);
   } catch (e) {
     console.warn(e);
-    return giveUp('Could not load this item. Check the connection and try again.');
+    if (!variant) return giveUp('Could not load this item. Check the connection and try again.');
+    // The chosen voice cannot be read now (offline, say): the main version instead.
+    if (!current()) return;
+    variant = null;
+    rec = item;
+    manifest = mainManifest;
+    download(rec);
+    try {
+      timeline = await loadTimeline(id, manifest);
+    } catch (e2) {
+      console.warn(e2);
+      return giveUp('Could not load this item. Check the connection and try again.');
+    }
+    toast('The chosen voice is not on this device yet; playing the main voice.', 5000);
   }
   if (!current()) return;
+  const key = rec.id;
   const coverImage = await coverBlob; // settled already: read while the timings loaded
   if (!current()) return;
   const art = await lockScreenArtwork(coverImage);
@@ -825,10 +1261,10 @@ async function openItem(id) {
     createAudio: sharedAudio,
     trackButtons: !APPLE_TOUCH,
     getAudioUrl: async (part) => {
-      let blob = await app.store.getAudio(id, part);
+      let blob = await app.store.getAudio(key, part);
       if (!blob) {
         // Shares the background download of this part if one is running.
-        const got = await fetchAudio(app.source, app.store, id, part);
+        const got = await fetchAudio(app.source, app.store, key, part);
         blob = got.blob;
         if (got.storeError) {
           console.warn('could not keep audio', got.storeError);
@@ -841,7 +1277,7 @@ async function openItem(id) {
   });
 
   // The item's tone tints the top of the player and the highlight band (design.md).
-  const tone = itemTone(manifest);
+  const tone = itemTone(mainManifest);
   $('#view-player').style.setProperty('--tone', tone);
   const cover = renderCover(document, {
     title: manifest.title,
@@ -859,17 +1295,33 @@ async function openItem(id) {
   $('#view-player').hidden = false;
 
   const ctx = { manifest, timeline, player };
+  const reader = createReader($('#reader'), {
+    ...ctx,
+    onSentencePress: (pressed) => onSentencePress(app.session, pressed),
+    getBookmarks: (part) => partBookmarks(app.bookmarks, id, part),
+    onBookmarkOpen: (bid) => {
+      const b = app.bookmarks.bookmarks[bid];
+      if (b && !b.deleted) editBookmark({ id: bid, ...b }, timeline.timing(b.part)?.sentences?.[b.sentence]?.text ?? '');
+    },
+  });
+  const toc = createToc($('#btn-toc'), $('#sheet-host'), { ...ctx, bookmarks: { list: () => listBookmarks(app.bookmarks, id) } });
   const ui = [
-    createReader($('#reader'), { ...ctx, onWordPress: (word) => openFixSheet(app.session, word) }),
-    createToc($('#btn-toc'), $('#sheet-host'), ctx),
-    createControls($('#controls'), $('#sheet-host'), ctx),
+    reader,
+    toc,
+    createControls($('#controls'), $('#sheet-host'), {
+      ...ctx,
+      onBookmark: () => bookmarkPlaying(app.session),
+      // The voice label and its Voices sheet only once voice versions are on (config.js).
+      voice: VOICE_VERSIONS ? { label: voiceLabel(manifest, app.workerStatus?.voices), onOpen: () => openVoices(id) } : null,
+    }),
   ];
-  const entry = app.progress.get(id);
-  const at = app.openAt?.id === id ? app.openAt : null;
-  app.openAt = null;
   showConverting(manifest);
   const session = {
     id,
+    key, // where this version's media is stored (voices.js mediaKey)
+    variant, // the voice version playing, null = the main version (§2.4)
+    reader,
+    toc,
     manifest,
     timeline,
     player,
@@ -902,6 +1354,7 @@ async function openItem(id) {
         offset: player.offset,
         speed: player.rate,
         finishedAt: session.finishedAt,
+        variant: session.variant,
       },
       DEVICE,
     );
@@ -960,14 +1413,24 @@ async function openItem(id) {
   });
 
   try {
-    const start = startPosition(entry, timeline);
-    await player.open(at ? { part: timeline.clampPart(at.part), offset: 0, rate: start.rate } : start);
+    // The saved offset belongs to the version it was saved in (§2.4).
+    const start = startPosition(entry, timeline, { bySentence: (entry?.variant ?? null) !== variant });
+    let pos = start;
+    if (at) {
+      const part = timeline.clampPart(at.part);
+      const s = Number.isInteger(at.sentence) ? timeline.timing(part)?.sentences[at.sentence] : null;
+      pos = { part, offset: s ? s.start : 0, rate: start.rate };
+    }
+    await player.open(pos);
   } catch (e) {
     console.warn(e);
     if (app.session === session) toast('Could not open the audio.');
   }
   session.ready = true;
-  if (at && app.session === session) session.touched = true; // moved on by itself: save it
+  if (at && app.session === session) {
+    session.touched = true; // moved on by itself, or to a bookmark or another voice: save it
+    if ('variant' in at) save({ remote: 'soon' }); // the voice chosen now (§2.4)
+  }
   if (autoplay && app.session === session) player.play().catch(() => {});
 }
 
@@ -987,7 +1450,7 @@ function showConverting(manifest) {
  */
 async function endOfConvertedParts(session) {
   const stored = await app.store
-    .getItem(session.id)
+    .getItem(session.key)
     .then((it) => it?.manifest)
     .catch(() => null);
   if (app.session !== session) return;
@@ -1042,11 +1505,19 @@ function stopWaiting(session) {
 async function checkGrowth(session) {
   let item;
   try {
-    item = await app.store.getItem(session.id);
+    item = await app.store.getItem(session.key);
   } catch {
     return false;
   }
-  if (app.session !== session || !item?.manifest) return false;
+  if (app.session !== session) return false;
+  if (!item?.manifest) {
+    // The voice playing was deleted everywhere (another device): go on in the main voice.
+    if (session.variant) {
+      toast('That voice was deleted on another device; playing the main voice.', 6000);
+      switchVersion(session, null);
+    }
+    return false;
+  }
   const m = item.manifest;
   const known = session.manifest.parts.length;
   const verdict = endOfParts(session.manifest, m);
@@ -1067,7 +1538,7 @@ async function checkGrowth(session) {
   if (!session.waitingForMore || session.player.playing) return false;
   // Reopen with the longer manifest at the start of the first new chapter, and play on.
   stopWaiting(session);
-  app.openAt = { id: session.id, part: known + 1 };
+  app.openAt = { id: session.id, part: known + 1, ...(session.variant ? { variant: session.variant } : {}) };
   app.playOnOpen = session.id;
   closeItem();
   openItem(session.id);
@@ -1161,7 +1632,13 @@ function mountLibraryHeader() {
   const settings = $('#btn-settings');
   if (settings) {
     settings.hidden = false;
-    createSettings(settings, host, { store: app.store, auth: app.auth, applyTheme, pronunciations: pronunciationsApi });
+    createSettings(settings, host, {
+      store: app.store,
+      auth: app.auth,
+      applyTheme,
+      pronunciations: pronunciationsApi,
+      bookmarks: settingsBookmarks,
+    });
   }
   if (isDrive()) {
     $('#btn-signin')?.addEventListener('click', onSignInTap);
@@ -1224,6 +1701,18 @@ async function boot() {
   } catch {
     /* none kept yet: they come with the first sync */
   }
+  try {
+    const saved = await app.store.getBookmarks();
+    if (saved) app.bookmarks = parseBookmarks(saved);
+  } catch {
+    /* none kept yet: they come with the first sync */
+  }
+  try {
+    const saved = await app.store.getMeta('voiceRequests');
+    if (saved && typeof saved === 'object') app.voiceRequests = saved;
+  } catch {
+    /* none remembered */
+  }
   if (isDrive()) {
     try {
       const saved = await app.store.getMeta('inbox');
@@ -1255,6 +1744,7 @@ async function boot() {
     },
     host: $('#sheet-host'),
     onRemove: (id) => openRemove(id),
+    onVoices: VOICE_VERSIONS ? (id) => openVoices(id) : null,
   });
   mountLibraryHeader();
   $('#btn-back')?.addEventListener('click', () => {
@@ -1268,6 +1758,7 @@ async function boot() {
         itemTitle: s.manifest.title,
         shelves: shelvesApi,
         onRemove: () => openRemove(s.id),
+        onVoices: VOICE_VERSIONS ? () => openVoices(s.id) : null,
       });
     }
   });
