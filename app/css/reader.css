@@ -25,6 +25,11 @@
     calc(40vh + var(--safe-bottom, 0px)) max(calc(var(--space) * 2.5), env(safe-area-inset-left, 0px));
 }
 
+/* Positioned: the selection's handles and toolbar live in the scroll content (ui/selection.js). */
+.reader__scroll {
+  position: relative;
+}
+
 .reader__scroll:focus {
   outline: none;
 }
@@ -196,4 +201,141 @@ h4.reader__h {
 .reader__s.is-bm.is-current {
   background: var(--highlight);
   box-shadow: inset 0 -3px 0 var(--bm);
+}
+
+/* Bookmarks over exactly the text they cover (§2.8), through the CSS Custom Highlight API: one
+   highlight per colour (reader.js), and bm-draft for our own selection. Highlights paint over the
+   playing band, so where both apply the band shows through the tint. Colours are written out
+   (the --bm-* tokens at --bm-mix, the draft --accent at 24 %, text --fg) rather than var():
+   WebKit's support for custom properties inside ::highlight() is not certain. Keep in step with
+   css/app.css. */
+.reader__s::highlight(bm-amber) { background-color: rgba(226, 176, 79, 0.26); color: #f1f0ee; }
+.reader__s::highlight(bm-green) { background-color: rgba(121, 199, 154, 0.26); color: #f1f0ee; }
+.reader__s::highlight(bm-blue) { background-color: rgba(127, 168, 234, 0.26); color: #f1f0ee; }
+.reader__s::highlight(bm-rose) { background-color: rgba(232, 137, 159, 0.26); color: #f1f0ee; }
+.reader__s::highlight(bm-violet) { background-color: rgba(181, 156, 240, 0.26); color: #f1f0ee; }
+.reader__s::highlight(bm-draft) { background-color: rgba(241, 240, 238, 0.24); color: #f1f0ee; }
+:root[data-theme="light"] .reader__s::highlight(bm-amber) { background-color: rgba(168, 111, 0, 0.2); color: #121214; }
+:root[data-theme="light"] .reader__s::highlight(bm-green) { background-color: rgba(43, 122, 75, 0.2); color: #121214; }
+:root[data-theme="light"] .reader__s::highlight(bm-blue) { background-color: rgba(42, 100, 184, 0.2); color: #121214; }
+:root[data-theme="light"] .reader__s::highlight(bm-rose) { background-color: rgba(184, 57, 95, 0.2); color: #121214; }
+:root[data-theme="light"] .reader__s::highlight(bm-violet) { background-color: rgba(111, 79, 192, 0.2); color: #121214; }
+:root[data-theme="light"] .reader__s::highlight(bm-draft) { background-color: rgba(18, 18, 20, 0.24); color: #121214; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-amber) { background-color: rgba(168, 111, 0, 0.2); color: #121214; }
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-green) { background-color: rgba(43, 122, 75, 0.2); color: #121214; }
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-blue) { background-color: rgba(42, 100, 184, 0.2); color: #121214; }
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-rose) { background-color: rgba(184, 57, 95, 0.2); color: #121214; }
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-violet) { background-color: rgba(111, 79, 192, 0.2); color: #121214; }
+  :root:not([data-theme="dark"]) .reader__s::highlight(bm-draft) { background-color: rgba(18, 18, 20, 0.24); color: #121214; }
+}
+
+/* ---- our own selection (paused): draft highlight, handles, toolbar (ui/selection.js) */
+.reader {
+  /* --accent is near white at night and near black by day: a neutral grey selection in both,
+     apart from the bookmark colours and the item tone. */
+  --sel-bg: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+/* Without the Highlight API: the touched sentences. */
+.reader__s.is-draft {
+  background: var(--sel-bg);
+  color: var(--fg);
+}
+
+.reader__selui[hidden],
+.reader__selbtn[hidden] {
+  display: none;
+}
+
+/* A handle: a 2 px stem the height of its line and a 13 px knob under it, like the system's.
+   Only the 44 px grip around the knob takes touches, so the text under the stem stays
+   pressable; touch-action: none so dragging never scrolls. */
+.reader__handle {
+  --line: 24px;
+  position: absolute;
+  z-index: 2;
+  width: 0;
+  height: var(--line);
+  pointer-events: none;
+}
+.reader__handle-stem {
+  position: absolute;
+  left: -1px;
+  top: 0;
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--accent);
+}
+.reader__handle-knob {
+  position: absolute;
+  left: -6.5px;
+  top: calc(100% - 1px);
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+.reader__handle-grip {
+  position: absolute;
+  left: calc(var(--tap) / -2);
+  top: calc(100% - 16px);
+  width: var(--tap);
+  height: var(--tap);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: grab;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.reader__selbar {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  align-items: stretch;
+  padding: 0 4px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--hairline), var(--shadow);
+  white-space: nowrap;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.reader__selbar.is-hidden {
+  visibility: hidden;
+}
+.reader__selbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--tap);
+  min-height: var(--tap);
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.reader__selbtn + .reader__selbtn {
+  box-shadow: inset 1px 0 0 var(--border);
+}
+.reader__selbtn--close {
+  padding: 0;
+  color: var(--muted);
+}
+.reader__selbtn:active {
+  background: var(--surface-2);
+}
+.reader__selbtn:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
 }

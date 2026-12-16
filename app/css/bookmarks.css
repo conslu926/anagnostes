@@ -1,5 +1,5 @@
 /* Bookmarks (js/ui/bookmarks.js, docs/design.md "Bookmarks"): the bookmark sheet (colour swatches,
-   note), the sentence actions, bookmark rows (contents sheet tab and the list from Settings) and
+   note), bookmark rows (contents sheet tab and the list from Settings) and
    the note marker in the text. Tokens from css/app.css only; the five bookmark colours are the
    --bm-* tokens there. */
 

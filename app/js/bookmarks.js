@@ -3,16 +3,23 @@
 // device picks the same winner. Deleting writes a tombstone (`deleted: true`).
 //
 // A bookmark marks one sentence (part, sentence i), the same in every voice version (§2.1), with
-// a colour and an optional note.
+// a colour and an optional note, or with a range (`from`, `endSentence`, `to`) a word, a phrase
+// or a passage within that part. Ranges are drawn from their sentences' texts: a range that does
+// not fit the loaded text shows as its whole start sentence, but is kept as written.
 //
 // Pure: no DOM, no storage, no fetch. Operations return a new state and leave their input alone.
 // Time and ids come in as arguments so tests are deterministic.
 
 /**
  * @typedef {{item:string, part:number, sentence:number, color:string, note:string, text:string,
- *   created:string, updated:string, deleted:boolean}} BookmarkEntry
+ *   created:string, updated:string, deleted:boolean, from?:number, endSentence?:number,
+ *   to?:number}} BookmarkEntry
  * @typedef {{version:1, bookmarks:Object<string,BookmarkEntry>}} BookmarksFile
  * @typedef {BookmarkEntry & {id:string}} Bookmark
+ * @typedef {{sentence:number, from:number, endSentence:number, to:number}} TextRange  text from
+ *   character `from` of sentence `sentence` up to, not including, character `to` of `endSentence`
+ * @typedef {{i:number, off:number}} TextPos  a caret position: before character `off` of sentence `i`
+ * @typedef {{bookmark:Bookmark, range:TextRange}} RangedBookmark
  */
 
 export const COLORS = Object.freeze(['amber', 'green', 'blue', 'rose', 'violet']);
@@ -105,6 +112,8 @@ export function parseBookmarks(json) {
       color: typeof e.color === 'string' && e.color.length <= 20 ? e.color : DEFAULT_COLOR,
       note: typeof e.note === 'string' ? chars(e.note).slice(0, MAX_NOTE).join('') : '',
       text: typeof e.text === 'string' ? snippet(e.text) : '',
+      // A malformed range is ignored (the whole start sentence shows); the bookmark is kept.
+      ...rangeFieldsOf(e),
       created: validTime(e.created) ? e.created : e.updated,
       updated: e.updated,
       deleted: e.deleted === true,
@@ -146,6 +155,171 @@ export function hasNewer(a, b) {
   return false;
 }
 
+// ---------------------------------------------------------------- ranges
+
+const isIndex = (n) => Number.isInteger(n) && n >= 0;
+
+/**
+ * Do `from`, `endSentence`, `to` form a range by themselves (§2.8)? All three non-negative
+ * integers, `sentence ≤ endSentence`, and `from < to` within one sentence. Bounds against the
+ * text are checked by validRange().
+ */
+export function hasRange(e) {
+  if (!isObj(e) || !isIndex(e.sentence) || !isIndex(e.from) || !isIndex(e.endSentence) || !isIndex(e.to)) return false;
+  if (e.endSentence < e.sentence) return false;
+  return e.endSentence > e.sentence || e.from < e.to;
+}
+
+/** `{from, endSentence, to}` when `e` has a well-formed range, else `{}`. */
+function rangeFieldsOf(e) {
+  return hasRange(e) ? { from: e.from, endSentence: e.endSentence, to: e.to } : {};
+}
+
+const textLength = (texts, i) => (typeof texts?.[i] === 'string' ? texts[i].length : -1);
+
+/**
+ * Is `r` a range of this part's text? `texts[i]` is the text of sentence i (`part-NNN.json`).
+ * @param {TextRange} r
+ * @param {ArrayLike<string>} texts
+ */
+export function validRange(r, texts) {
+  if (!hasRange(r)) return false;
+  const startLen = textLength(texts, r.sentence);
+  const endLen = textLength(texts, r.endSentence);
+  return startLen >= 0 && endLen >= 0 && r.from <= startLen && r.to <= endLen;
+}
+
+/** The whole of sentence `i` as a range, or null when the part has no such sentence. */
+export function sentenceRange(i, texts) {
+  const len = textLength(texts, i);
+  return len < 0 ? null : { sentence: i, from: 0, endSentence: i, to: len };
+}
+
+/**
+ * The text a bookmark covers in the loaded part: its range when that fits the text, else its
+ * whole start sentence (§2.8); null when the part has no such sentence.
+ * @param {BookmarkEntry} b
+ * @param {ArrayLike<string>} texts
+ * @returns {TextRange|null}
+ */
+export function bookmarkRange(b, texts) {
+  if (validRange(b, texts)) return { sentence: b.sentence, from: b.from, endSentence: b.endSentence, to: b.to };
+  return isIndex(b?.sentence) ? sentenceRange(b.sentence, texts) : null;
+}
+
+/** Is `r` exactly one whole sentence? (Stored as a plain sentence bookmark.) */
+export function isWholeSentence(r, texts) {
+  return r.sentence === r.endSentence && r.from === 0 && r.to === textLength(texts, r.sentence);
+}
+
+/** The covered text: the sentences' texts cut at the ends, joined by a space as the reader shows them. */
+export function rangeText(r, texts) {
+  const at = (i) => String(texts?.[i] ?? '');
+  if (r.sentence === r.endSentence) return at(r.sentence).slice(r.from, r.to);
+  const out = [at(r.sentence).slice(r.from)];
+  for (let i = r.sentence + 1; i < r.endSentence; i++) out.push(at(i));
+  out.push(at(r.endSentence).slice(0, r.to));
+  return out.join(' ');
+}
+
+/** Order of two positions: negative when `a` comes first. */
+export function comparePos(a, b) {
+  return a.i - b.i || a.off - b.off;
+}
+
+export const rangeStart = (r) => ({ i: r.sentence, off: r.from });
+export const rangeEnd = (r) => ({ i: r.endSentence, off: r.to });
+
+/** The range from position `a` to position `b` (in either order). */
+export function rangeBetween(a, b) {
+  const [s, e] = comparePos(a, b) <= 0 ? [a, b] : [b, a];
+  return { sentence: s.i, from: s.off, endSentence: e.i, to: e.off };
+}
+
+export function sameRange(a, b) {
+  return !!a && !!b && a.sentence === b.sentence && a.from === b.from && a.endSentence === b.endSentence && a.to === b.to;
+}
+
+const olderFirst = (a, b) => String(a.created).localeCompare(String(b.created)) || a.id.localeCompare(b.id);
+
+/**
+ * A part's bookmarks with the text each covers, older first: newer ones are drawn on top (§2.8).
+ * Deleted bookmarks and ones whose sentence the part does not have are left out.
+ * @param {Iterable<Bookmark>} bookmarks  the part's bookmarks
+ * @param {ArrayLike<string>} texts
+ * @returns {RangedBookmark[]}
+ */
+export function partRanges(bookmarks, texts) {
+  const out = [];
+  for (const b of bookmarks ?? []) {
+    if (!b || b.deleted) continue;
+    const range = bookmarkRange(b, texts);
+    if (range && comparePos(rangeStart(range), rangeEnd(range)) < 0) out.push({ bookmark: b, range });
+  }
+  return out.sort((x, y) => olderFirst(x.bookmark, y.bookmark));
+}
+
+/**
+ * The bookmarks covering a caret position, newest first. Both ends count: a caret is between two
+ * characters, and one just before or after a marked word still touches it.
+ * @param {RangedBookmark[]} ranged  from partRanges()
+ * @param {TextPos} pos
+ * @returns {RangedBookmark[]}
+ */
+export function rangesAt(ranged, pos) {
+  return ranged
+    .filter(({ range }) => comparePos(rangeStart(range), pos) <= 0 && comparePos(pos, rangeEnd(range)) <= 0)
+    .reverse();
+}
+
+/** The newest bookmark covering exactly `range`, or null. */
+export function exactRange(ranged, range) {
+  for (let k = ranged.length - 1; k >= 0; k--) if (sameRange(ranged[k].range, range)) return ranged[k].bookmark;
+  return null;
+}
+
+/**
+ * What to paint: the part's text cut where bookmarks start and end, each piece in the colour of
+ * the newest bookmark covering it. Pieces never overlap, so the newest is on top without relying
+ * on paint order. Neighbouring pieces of one bookmark are joined.
+ * @param {RangedBookmark[]} ranged  from partRanges() (older first)
+ * @returns {(TextRange & {id:string, color:string})[]}
+ */
+export function paintSegments(ranged) {
+  const points = [];
+  for (const { range } of ranged) points.push(rangeStart(range), rangeEnd(range));
+  points.sort(comparePos);
+  const cuts = points.filter((p, k) => k === 0 || comparePos(points[k - 1], p) !== 0);
+  const out = [];
+  for (let k = 0; k + 1 < cuts.length; k++) {
+    const a = cuts[k];
+    const b = cuts[k + 1];
+    let top = null;
+    for (const r of ranged) {
+      if (comparePos(rangeStart(r.range), a) <= 0 && comparePos(b, rangeEnd(r.range)) <= 0) top = r.bookmark;
+    }
+    if (!top) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.id === top.id && prev.endSentence === a.i && prev.to === a.off) {
+      prev.endSentence = b.i;
+      prev.to = b.off;
+    } else {
+      out.push({ ...rangeBetween(a, b), id: top.id, color: colorOf(top) });
+    }
+  }
+  return out;
+}
+
+/**
+ * The fields a bookmark on `r` stores: none besides `sentence` for exactly one whole sentence (or
+ * a range that does not fit the text), else the range (§2.8).
+ * @returns {{sentence:number, from?:number, endSentence?:number, to?:number}}
+ */
+export function rangeFields(r, texts) {
+  if (!validRange(r, texts) || isWholeSentence(r, texts)) return { sentence: r.sentence };
+  return { sentence: r.sentence, from: r.from, endSentence: r.endSentence, to: r.to };
+}
+
 // ---------------------------------------------------------------- reading
 
 /** Every live bookmark, optionally of one item, in reading order (part, sentence, created). */
@@ -160,8 +334,13 @@ export function listBookmarks(state, itemId = null) {
   );
 }
 
+/** The live bookmarks of one part of an item, in reading order. */
+export function bookmarksInPart(state, itemId, part) {
+  return listBookmarks(state, itemId).filter((b) => b.part === part);
+}
+
 /**
- * The live bookmarks of one part by sentence: when two devices marked the same sentence, the
+ * The live bookmarks of one part by start sentence: when two devices marked the same sentence, the
  * newest shows.
  * @returns {Map<number, Bookmark>}
  */
@@ -219,13 +398,17 @@ const stamp = (now) => (now instanceof Date ? now : new Date(now ?? Date.now()))
 const after = (entry, now) => new Date(Math.max(Date.parse(stamp(now)), time(entry) + 1)).toISOString();
 
 /**
- * Add a bookmark.
+ * Add a bookmark: a whole sentence, or a range when `from`, `endSentence`, `to` are given (a
+ * malformed range is dropped: the bookmark is on its start sentence). `text` is what it covers.
  * @param {BookmarksFile} state
- * @param {{item:string, part:number, sentence:number, text:string, color?:string, note?:string}} b
- * @param {{now?:Date, id?:string}} [o]  `id` for tests (else random, never one in use)
+ * @param {{item:string, part:number, sentence:number, text:string, color?:string, note?:string,
+ *   from?:number, endSentence?:number, to?:number}} b
+ * @param {{now?:Date, id?:string, texts?:ArrayLike<string>|null}} [o]  `id` for tests (else
+ *   random, never one in use); `texts`, the part's sentence texts: with them a range that is
+ *   exactly one whole sentence, or does not fit the text, is stored as a plain sentence bookmark
  * @returns {{state:BookmarksFile, id:string}|null} null when something is not valid
  */
-export function addBookmark(state, b, { now = new Date(), id = null } = {}) {
+export function addBookmark(state, b, { now = new Date(), id = null, texts = null } = {}) {
   if (typeof b?.item !== 'string' || !b.item) return null;
   if (!Number.isInteger(b.part) || b.part < 1 || !Number.isInteger(b.sentence) || b.sentence < 0) return null;
   const base = state ?? emptyBookmarks();
@@ -239,6 +422,7 @@ export function addBookmark(state, b, { now = new Date(), id = null } = {}) {
     color: COLORS.includes(b.color) ? b.color : DEFAULT_COLOR,
     note: cleanNote(b.note),
     text: snippet(b.text),
+    ...(texts ? rangeFieldsOf(rangeFields(b, texts)) : rangeFieldsOf(b)),
     created: t,
     updated: t,
     deleted: false,

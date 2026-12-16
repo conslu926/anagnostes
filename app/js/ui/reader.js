@@ -1,9 +1,11 @@
 // Reader view (ARCHITECTURE §4.6): the text of the current part, the playing sentence
 // highlighted and kept in view, tap a sentence to jump there. Footnotes are shown dimmed and
-// are never highlighted or tappable. While paused, a long press on a sentence offers to bookmark
-// it or fix how the pressed word is pronounced (`onSentencePress`; `onWordPress` alone: only the
-// word); while playing nothing but the browser handles a long press. Bookmarked sentences
-// (§2.8) carry a soft tint in their colour and, with a note, a small note marker after them.
+// are never highlighted or tappable. While paused, a long press selects the word under the finger
+// (or the bookmark it is on) with our own selection: drag handles and a toolbar to bookmark the
+// text or fix its pronunciation (ui/selection.js); while playing nothing but the browser handles a
+// long press. Bookmarks (§2.8) are drawn over exactly the text they cover in their colour (the CSS
+// Custom Highlight API; without it, a tint on every sentence they touch) and, with a note, a
+// small note marker after them.
 //
 // The pure helpers at the top have no DOM access so node --test can cover them; nothing here
 // touches `document` until createReader() is called.
@@ -11,8 +13,22 @@
 // Layout contract: the element given to createReader() must have a bounded height (e.g. a
 // flex child with `flex: 1; min-height: 0`); the reader scrolls inside it.
 
-import { colorOf } from '../bookmarks.js';
+import {
+  COLORS,
+  colorOf,
+  partRanges,
+  paintSegments,
+  rangesAt,
+  exactRange,
+  rangeBetween,
+  rangeStart,
+  rangeEnd,
+  rangeText,
+  sentenceRange,
+  comparePos,
+} from '../bookmarks.js';
 import { noteMarker } from './bookmarks.js';
+import { createSelectionUi } from './selection.js';
 
 /** @typedef {import('../formats.js').Timing} Timing */
 /** @typedef {import('../formats.js').TocEntry} TocEntry */
@@ -179,37 +195,69 @@ export function needsSettle(target, scrollTop, tolerance = SETTLE_PX) {
   return target !== null && Math.abs(target - scrollTop) > tolerance;
 }
 
-/** A long press on a word (paused only) opens "Fix pronunciation"; same timing as the tiles. */
+/** A long press on a word (paused only) selects it; same timing as the tiles. */
 export const LONG_PRESS_MS = 550;
 export const MOVE_CANCEL_PX = 10;
 /** A native selection made during a press at least this old counts as the long press (iOS). */
 export const NATIVE_PRESS_MS = 350;
 
 const WORD_CHAR = /[\p{L}\p{N}\p{M}'’-]/u;
+const EDGE_CHAR = /['’-]/u;
 // French elision: "l’abbaye" -> "abbaye", "qu’il" -> "il".
 const ELISION = /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu)['’](?=\p{L})/iu;
 
 /**
- * The word around a caret offset in a text node's text: letters, digits, apostrophes and
- * hyphens inside a word; leading and trailing apostrophes/hyphens dropped. A caret just after a
- * word belongs to that word. French items also drop an elided article ("l’", "qu’").
+ * Where the word around a caret offset is: letters, digits, apostrophes and hyphens inside a
+ * word; leading and trailing apostrophes/hyphens left out. A caret just after a word belongs to
+ * that word.
+ * @param {string} text
+ * @param {number} offset
+ * @returns {{start:number, end:number}|null} null when the caret is not on a word
+ */
+export function wordBounds(text, offset) {
+  const s = String(text ?? '');
+  let i = Math.max(0, Math.min(Number.isFinite(offset) ? Math.floor(offset) : 0, s.length));
+  if ((i >= s.length || !WORD_CHAR.test(s[i])) && i > 0 && WORD_CHAR.test(s[i - 1])) i--;
+  if (i >= s.length || !WORD_CHAR.test(s[i])) return null;
+  let a = i;
+  let b = i + 1;
+  while (a > 0 && WORD_CHAR.test(s[a - 1])) a--;
+  while (b < s.length && WORD_CHAR.test(s[b])) b++;
+  while (a < b && EDGE_CHAR.test(s[a])) a++;
+  while (b > a && EDGE_CHAR.test(s[b - 1])) b--;
+  return a < b ? { start: a, end: b } : null;
+}
+
+/**
+ * The word around a caret offset in a text node's text (see wordBounds). French items also drop
+ * an elided article ("l’", "qu’").
  * @param {string} text
  * @param {number} offset
  * @param {string} [lang]
  * @returns {string} '' when the caret is not on a word
  */
 export function wordAt(text, offset, lang = '') {
-  const s = String(text ?? '');
-  let i = Math.max(0, Math.min(Number.isFinite(offset) ? Math.floor(offset) : 0, s.length));
-  if ((i >= s.length || !WORD_CHAR.test(s[i])) && i > 0 && WORD_CHAR.test(s[i - 1])) i--;
-  if (i >= s.length || !WORD_CHAR.test(s[i])) return '';
-  let a = i;
-  let b = i + 1;
-  while (a > 0 && WORD_CHAR.test(s[a - 1])) a--;
-  while (b < s.length && WORD_CHAR.test(s[b])) b++;
-  let word = s.slice(a, b).replace(/^['’-]+|['’-]+$/g, '');
-  if (String(lang).toLowerCase().startsWith('fr')) word = word.replace(ELISION, '');
-  return word;
+  const w = wordBounds(text, offset);
+  if (!w) return '';
+  const word = String(text).slice(w.start, w.end);
+  return String(lang).toLowerCase().startsWith('fr') ? word.replace(ELISION, '') : word;
+}
+
+/** The longest text "Fix pronunciation" takes (§2.7 written form). */
+export const MAX_FIX_TEXT = 60;
+
+/**
+ * What "Fix pronunciation" gets from a selection: the text with the punctuation and spaces
+ * around it trimmed (and, in French, an elided article dropped); '' when it is too long, spans
+ * lines, or holds no letter or digit.
+ * @param {string} text
+ * @param {string} [lang]
+ */
+export function fixText(text, lang = '') {
+  let t = String(text ?? '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  if (!t || /[\r\n]/.test(text) || t.length > MAX_FIX_TEXT) return '';
+  if (String(lang).toLowerCase().startsWith('fr')) t = t.replace(ELISION, '');
+  return t;
 }
 
 // Keys that scroll a focused scroll container.
@@ -229,18 +277,21 @@ const SCROLL_KEYS = new Set([
  * @param {HTMLElement} root
  * @param {{manifest: import('../formats.js').Manifest, timeline: import('../timeline.js').Timeline,
  *   player: import('../player.js').Player, onWordPress?: (word:string) => void,
- *   onSentencePress?: (s:{part:number, i:number, text:string, word:string}) => void,
- *   getBookmarks?: (part:number) => Map<number, {id:string, color:string, note:string}>,
+ *   onBookmarkRange?: (s:{part:number, range:import('../bookmarks.js').TextRange, text:string,
+ *     bookmark:import('../bookmarks.js').Bookmark|null}) => void,
+ *   getBookmarks?: (part:number) => Iterable<import('../bookmarks.js').Bookmark>,
  *   onBookmarkOpen?: (id:string) => void}} o
- *   `onSentencePress`: a long press on a sentence while paused (`word`: the word pressed, or '');
- *   `onWordPress`: the same for a word only. Omit both to keep long presses native.
- *   `getBookmarks(part)`: the bookmarks shown in a part by sentence i; `onBookmarkOpen(id)`: a tap
- *   on a note marker. Call refreshBookmarks() after a change.
+ *   A long press while paused selects text when either callback is given (omit both to keep long
+ *   presses native). The toolbar's Bookmark calls `onBookmarkRange` (`bookmark`: the one covering
+ *   exactly this text, to edit; `text`: the covered text); Fix pronunciation (a selection within
+ *   one sentence, ≤ 60 chars) calls `onWordPress` with the selected text.
+ *   `getBookmarks(part)`: the part's bookmarks (a Map by sentence is accepted too);
+ *   `onBookmarkOpen(id)`: a tap on a note marker. Call refreshBookmarks() after a change.
  * @returns {{destroy(): void, refreshBookmarks(): void}}
  */
 export function createReader(
   root,
-  { manifest, timeline, player, onWordPress = null, onSentencePress = null, getBookmarks = null, onBookmarkOpen = null },
+  { manifest, timeline, player, onWordPress = null, onBookmarkRange = null, getBookmarks = null, onBookmarkOpen = null },
 ) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -274,6 +325,12 @@ export function createReader(
   let spans = [];
   let renderedPart = 0;
   let noteMarks = []; // the note markers in the rendered part (bookmarks with a note)
+  let texts = []; // sentence texts of the rendered part (bookmark offsets count in these)
+  /** @type {import('../bookmarks.js').RangedBookmark[]} */
+  let ranged = []; // the rendered part's bookmarks with their ranges, older first
+  /** @type {{start:import('../bookmarks.js').TextPos, end:import('../bookmarks.js').TextPos}|null} */
+  let selection = null; // our own selection (paused only)
+  let draftSpans = []; // fallback draft tint
   let current = -1;
   let following = true; // auto-scroll on
   let lastInteraction = 0;
@@ -293,10 +350,12 @@ export function createReader(
   }
 
   function render(part) {
+    clearSelection();
     renderedPart = part;
     spans = [];
     current = -1;
     const timing = timeline.timing(part);
+    texts = timing?.sentences?.map((s) => s.text) ?? [];
     const sections = layoutPart(timing, manifest.toc, part);
     const frag = doc.createDocumentFragment();
     for (const sec of sections) {
@@ -325,29 +384,119 @@ export function createReader(
     applyBookmarks();
   }
 
-  /** Tint the bookmarked sentences of the rendered part and put note markers after them. */
-  function applyBookmarks() {
-    if (typeof getBookmarks !== 'function') return;
-    let marks;
-    try {
-      marks = getBookmarks(renderedPart) ?? new Map();
-    } catch {
-      marks = new Map();
+  // ---- bookmarks and the draft: drawn over their exact text --------------------------------------
+  // The Custom Highlight API paints ranges without touching the DOM; one highlight per colour, fed
+  // with non-overlapping pieces (paintSegments), so the newest bookmark is on top. Without it,
+  // every sentence a bookmark touches gets the old whole-sentence tint.
+  const registry = win?.CSS?.highlights ?? null;
+  const HighlightCtor = win?.Highlight ?? null;
+  const useHighlights = !!registry && typeof HighlightCtor === 'function' && typeof doc.createRange === 'function';
+  const HL_DRAFT = 'bm-draft';
+  const hlName = (color) => `bm-${color}`;
+
+  function setHighlight(name, ranges, priority = 0) {
+    if (!useHighlights) return;
+    if (!ranges.length) {
+      registry.delete(name);
+      return;
     }
+    const hl = new HighlightCtor(...ranges);
+    hl.priority = priority;
+    registry.set(name, hl);
+  }
+
+  /** The text nodes of an element, in order (a sentence span normally has one). */
+  function textNodes(el) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n?.childNodes ?? []) {
+        if (c.nodeType === 3) out.push(c);
+        else walk(c);
+      }
+    };
+    walk(el);
+    return out;
+  }
+
+  /** The DOM point of character `off` of sentence i: [node, offset in node]. */
+  function domPoint(i, off) {
+    const span = spans[i];
+    let rest = off;
+    let last = null;
+    for (const t of textNodes(span)) {
+      const n = t.data.length;
+      if (rest <= n) return [t, rest];
+      rest -= n;
+      last = t;
+    }
+    return last ? [last, last.data.length] : [span, 0];
+  }
+
+  /** A DOM Range for a text range of the rendered part, or null. */
+  function domRange(r) {
+    if (!spans[r.sentence] || !spans[r.endSentence]) return null;
+    try {
+      const range = doc.createRange();
+      range.setStart(...domPoint(r.sentence, r.from));
+      range.setEnd(...domPoint(r.endSentence, r.to));
+      return range;
+    } catch {
+      return null;
+    }
+  }
+
+  function paintBookmarks() {
+    for (const span of spans) {
+      if (span?.classList.contains('is-bm')) {
+        span.classList.remove('is-bm');
+        delete span.dataset.bm;
+      }
+    }
+    if (useHighlights) {
+      const by = new Map(COLORS.map((c) => [c, []]));
+      for (const seg of paintSegments(ranged)) {
+        const r = domRange(seg);
+        if (r) by.get(seg.color).push(r);
+      }
+      for (const [c, rs] of by) setHighlight(hlName(c), rs);
+      return;
+    }
+    // Older first: the newest bookmark on a sentence sets its colour.
+    for (const { bookmark, range } of ranged) {
+      for (let i = range.sentence; i <= range.endSentence; i++) {
+        const span = spans[i];
+        if (!span) continue;
+        span.classList.add('is-bm');
+        span.dataset.bm = colorOf(bookmark);
+      }
+    }
+  }
+
+  /** Draw the rendered part's bookmarks and put note markers after their last sentence. */
+  function applyBookmarks() {
     for (const old of noteMarks) old.remove();
     noteMarks = [];
-    spans.forEach((span, i) => {
-      if (!span) return;
-      const b = marks.get(i);
-      span.classList.toggle('is-bm', Boolean(b));
-      if (b) span.dataset.bm = colorOf(b);
-      else delete span.dataset.bm;
-      if (b?.note) {
-        const mark = noteMarker(doc, b);
-        span.after(mark);
-        noteMarks.push(mark);
+    ranged = [];
+    if (typeof getBookmarks === 'function') {
+      try {
+        const got = getBookmarks(renderedPart) ?? [];
+        ranged = partRanges(got instanceof Map ? got.values() : got, texts).filter(
+          ({ range }) => spans[range.sentence] && spans[range.endSentence],
+        );
+      } catch {
+        ranged = [];
       }
-    });
+    }
+    paintBookmarks();
+    const lastAfter = new Map();
+    for (const { bookmark, range } of ranged) {
+      if (!bookmark.note) continue;
+      const mark = noteMarker(doc, bookmark);
+      (lastAfter.get(range.endSentence) ?? spans[range.endSentence]).after(mark);
+      lastAfter.set(range.endSentence, mark);
+      noteMarks.push(mark);
+    }
+    if (selection) showSelection(); // "Edit bookmark" may have changed
   }
 
   function setCurrent(i) {
@@ -485,20 +634,33 @@ export function createReader(
     }
   };
   const onPointerDown = (e) => {
+    // iOS often sends no click after a long press: a press anywhere in the reader starts afresh,
+    // so the next tap outside the text is not swallowed.
+    if (!article.contains(e.target)) suppressClick = false;
     const sel = win?.getSelection?.();
     selectionAtDown = !!sel && !sel.isCollapsed;
     // Grabbing the scrollbar: the press lands on the scroll container itself.
     if (e.target === scroller && e.pointerType === 'mouse') pauseFollowing();
   };
   const onClick = (e) => {
+    const target = e.target instanceof win.Element ? e.target : null;
+    // The toolbar and the handles handle their own taps.
+    if (target && selUi?.owns(target)) return;
     // A keyboard or VoiceOver activation (detail 0) is never the end of a long press.
     if (suppressClick && e.detail !== 0) {
       suppressClick = false;
       return;
     }
-    const mark = e.target instanceof win.Element ? e.target.closest('.bm-note-mark') : null;
+    const mark = target ? target.closest('.bm-note-mark') : null;
     if (mark && article.contains(mark)) {
+      clearSelection();
       onBookmarkOpen?.(mark.dataset.bookmark);
+      return;
+    }
+    // With our selection up, a tap is never a jump: outside the selection it clears it.
+    if (selection) {
+      const pos = Number.isFinite(e.clientX) ? posAt(e.clientX, e.clientY) : null;
+      if (!pos || comparePos(pos, selection.start) < 0 || comparePos(pos, selection.end) > 0) clearSelection();
       return;
     }
     const sel = win?.getSelection?.();
@@ -519,13 +681,13 @@ export function createReader(
     resumeFollowing();
   };
 
-  // ---- long press on a sentence (paused only) ---------------------------------------------------
+  // ---- long press: our own selection (paused only) ------------------------------------------------
   // While playing nothing is done with a press, so the browser's own long press (text selection)
   // is untouched; while paused a long press is ours, and the text is not selectable at all (iOS
-  // would otherwise select the page under the finger and over the sheet that opens).
+  // would otherwise select the whole page): the selection, its handles and toolbar are ours.
   let press = null;
   let suppressClick = false;
-  const pressable = typeof onSentencePress === 'function' || typeof onWordPress === 'function';
+  const pressable = typeof onBookmarkRange === 'function' || typeof onWordPress === 'function';
   const fixable = () => pressable && !player.playing;
   const markFixable = () => article.classList.toggle('is-fixable', fixable());
   const cancelPress = () => {
@@ -533,10 +695,8 @@ export function createReader(
     press = null;
   };
 
-  /** The word under a point, through the caret APIs (Safari has caretRangeFromPoint). */
-  function wordUnder(x, y) {
-    let node = null;
-    let offset = 0;
+  /** The caret under a point (Safari has caretRangeFromPoint): {node, offset} or null. */
+  function caretAt(x, y) {
     // WebKit puts no caret in user-select: none text, so the text is selectable again for the
     // length of this call only (synchronous: nothing is drawn, iOS cannot start a selection).
     const locked = article.classList.contains('is-fixable');
@@ -544,47 +704,163 @@ export function createReader(
     try {
       if (typeof doc.caretPositionFromPoint === 'function') {
         const p = doc.caretPositionFromPoint(x, y);
-        node = p?.offsetNode ?? null;
-        offset = p?.offset ?? 0;
-      } else if (typeof doc.caretRangeFromPoint === 'function') {
-        const r = doc.caretRangeFromPoint(x, y);
-        node = r?.startContainer ?? null;
-        offset = r?.startOffset ?? 0;
+        return p?.offsetNode ? { node: p.offsetNode, offset: p.offset ?? 0 } : null;
       }
+      if (typeof doc.caretRangeFromPoint === 'function') {
+        const r = doc.caretRangeFromPoint(x, y);
+        return r?.startContainer ? { node: r.startContainer, offset: r.startOffset ?? 0 } : null;
+      }
+      return null;
     } catch {
-      return '';
+      return null;
     } finally {
       if (locked) markFixable();
     }
-    if (!node || node.nodeType !== 3 || !article.contains(node)) return '';
-    if (!node.parentElement?.closest?.('.reader__s')) return '';
-    return wordAt(node.data, offset, manifest.language);
   }
 
-  /** A short selection inside the text (what iOS selected under the finger), else ''. */
-  function selectedWord() {
-    const sel = win?.getSelection?.();
-    if (!sel || sel.isCollapsed || !sel.anchorNode || !article.contains(sel.anchorNode)) return '';
-    const text = String(sel.toString()).trim();
-    return text && text.length <= 60 && !/\n/.test(text) ? text : '';
+  /** Character offset in a sentence span of `offset` within its text node `node`. */
+  function offsetIn(span, node, offset) {
+    let before = 0;
+    for (const t of textNodes(span)) {
+      if (t === node) return before + offset;
+      before += t.data.length;
+    }
+    return offset; // a span with one text node the walk did not see
   }
 
-  function firePress(x, y, { native = false, span = null } = {}) {
+  /**
+   * The text position under a viewport point in the rendered part's sentences, or null (a
+   * footnote, a margin). The space between two sentences counts as the end of the first.
+   * @returns {import('../bookmarks.js').TextPos|null}
+   */
+  function posAt(x, y) {
+    const c = caretAt(x, y);
+    const node = c?.node;
+    if (!node || node.nodeType !== 3 || !article.contains(node)) return null;
+    const span = node.parentElement?.closest?.('.reader__s');
+    if (span) {
+      const i = Number(span.dataset.i);
+      if (!Number.isInteger(i) || spans[i] !== span) return null;
+      const len = texts[i]?.length ?? 0;
+      return { i, off: Math.max(0, Math.min(offsetIn(span, node, c.offset), len)) };
+    }
+    for (let p = node.previousSibling; p; p = p.previousSibling) {
+      if (p.classList?.contains('reader__s')) {
+        const i = Number(p.dataset.i);
+        return spans[i] === p ? { i, off: texts[i]?.length ?? 0 } : null;
+      }
+    }
+    return null;
+  }
+
+  const wordAround = (pos) => wordBounds(texts[pos.i] ?? '', pos.off);
+  const selRange = () => rangeBetween(selection.start, selection.end);
+
+  /** What a long press at a point selects: the bookmark there, else the word, else the sentence. */
+  function selectionAt(x, y, span) {
+    const pos = posAt(x, y);
+    if (pos) {
+      const hit = rangesAt(ranged, pos)[0];
+      if (hit) return { start: rangeStart(hit.range), end: rangeEnd(hit.range) };
+      const w = wordAround(pos);
+      if (w) return { start: { i: pos.i, off: w.start }, end: { i: pos.i, off: w.end } };
+    }
+    const i = pos ? pos.i : Number(span?.dataset?.i);
+    const r = Number.isInteger(i) && spans[i] ? sentenceRange(i, texts) : null;
+    return r && r.to > 0 ? { start: rangeStart(r), end: rangeEnd(r) } : null;
+  }
+
+  // The selection UI is built on the first selection.
+  let selUi = null;
+  const onEscape = (e) => {
+    if (e.key === 'Escape' && selection) clearSelection();
+  };
+
+  function paintDraft() {
+    if (useHighlights) {
+      const r = selection ? domRange(selRange()) : null;
+      setHighlight(HL_DRAFT, r ? [r] : [], 1);
+      return;
+    }
+    for (const span of draftSpans) span.classList.remove('is-draft');
+    draftSpans = [];
+    if (!selection) return;
+    for (let i = selection.start.i; i <= selection.end.i; i++) {
+      if (!spans[i]) continue;
+      spans[i].classList.add('is-draft');
+      draftSpans.push(spans[i]);
+    }
+  }
+
+  function selectionRects(sel) {
+    const r = domRange(rangeBetween(sel.start, sel.end));
+    if (!r?.getClientRects) return null;
+    const all = [...r.getClientRects()];
+    const lines = all.filter((x) => x.width > 0);
+    const list = lines.length ? lines : all;
+    if (!list.length) return null;
+    return { first: list[0], last: list[list.length - 1], box: r.getBoundingClientRect() };
+  }
+
+  function showSelection() {
+    if (!selection) return;
+    selUi ??= createSelectionUi(scroller, {
+      hitTest: posAt,
+      wordAt: wordAround,
+      rects: selectionRects,
+      onChange: (sel) => setSelection(sel),
+      onAction,
+      onAutoScroll: () => pauseFollowing(),
+    });
+    const range = selRange();
+    const fix = typeof onWordPress === 'function' && range.sentence === range.endSentence && !!fixText(rangeText(range, texts), manifest.language);
+    selUi.show(selection, {
+      label: exactRange(ranged, range) ? 'Edit bookmark' : 'Bookmark',
+      bookmark: typeof onBookmarkRange === 'function',
+      fix,
+    });
+  }
+
+  function setSelection(sel) {
+    if (!selection) doc.addEventListener('keydown', onEscape);
+    selection = sel;
+    paintDraft();
+    showSelection();
+  }
+
+  function clearSelection() {
+    if (!selection) return;
+    selection = null;
+    doc.removeEventListener('keydown', onEscape);
+    paintDraft();
+    selUi?.hide();
+  }
+
+  function onAction(kind) {
+    if (!selection) return;
+    const range = selRange();
+    const text = rangeText(range, texts);
+    const part = renderedPart;
+    const bookmark = exactRange(ranged, range);
+    clearSelection();
+    if (kind === 'bookmark') onBookmarkRange?.({ part, range, text, bookmark });
+    else if (kind === 'fix') {
+      const word = fixText(text, manifest.language);
+      if (word) onWordPress?.(word);
+    }
+  }
+
+  function firePress(x, y, { span = null } = {}) {
     cancelPress();
     if (!fixable()) return;
-    const word = wordUnder(x, y) || (native ? selectedWord() : '');
-    const part = Number(span?.dataset?.part);
-    const i = Number(span?.dataset?.i);
-    const sentence = typeof onSentencePress === 'function' && Number.isInteger(part) && Number.isInteger(i);
-    if (!word && !sentence) return;
+    const sel = selectionAt(x, y, span);
+    if (!sel) return;
     suppressClick = true; // the click that ends this press; cleared by the next press
-    // The sheet is modal: a selection left behind it would cover it and take its taps. iOS may
-    // still set one as the finger lifts, so clear again just after.
-    const clearSelection = () => win?.getSelection?.()?.removeAllRanges?.();
-    clearSelection();
-    setTimeout(clearSelection, 350);
-    if (sentence) onSentencePress({ part, i, text: timeline.timing?.(part)?.sentences?.[i]?.text ?? span.textContent ?? '', word });
-    else onWordPress(word);
+    // No native selection may sit under ours; iOS may still set one as the finger lifts.
+    const clearNative = () => win?.getSelection?.()?.removeAllRanges?.();
+    clearNative();
+    setTimeout(clearNative, 350);
+    setSelection(sel);
   }
 
   const onPressStart = (e) => {
@@ -601,9 +877,13 @@ export function createReader(
     if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE_CANCEL_PX) cancelPress();
   };
   // iOS may take the press over for its own text selection (pointercancel): a press that old
-  // with a fresh selection in the text is still a long press.
+  // with a fresh selection in the text is still a long press (ours replaces it).
+  const nativeSelection = () => {
+    const sel = win?.getSelection?.();
+    return !!sel && !sel.isCollapsed && !!sel.anchorNode && article.contains(sel.anchorNode);
+  };
   const onPressCancel = () => {
-    if (press && now() - press.at >= NATIVE_PRESS_MS && selectedWord()) firePress(press.x, press.y, { native: true, span: press.span });
+    if (press && now() - press.at >= NATIVE_PRESS_MS && nativeSelection()) firePress(press.x, press.y, { span: press.span });
     else cancelPress();
   };
   // Paused, a long press is ours: no text selection may start in the text (CSS does the same
@@ -612,7 +892,10 @@ export function createReader(
     if (fixable()) e.preventDefault();
   };
   const onStateChange = () => {
-    if (player.playing) cancelPress();
+    if (player.playing) {
+      cancelPress();
+      clearSelection();
+    }
     markFixable();
   };
 
@@ -657,6 +940,10 @@ export function createReader(
       root.removeEventListener('click', onClick);
       back.removeEventListener('click', onBack);
       cancelPress();
+      clearSelection();
+      selUi?.destroy();
+      selUi = null;
+      if (useHighlights) for (const c of COLORS) registry.delete(hlName(c));
       article.removeEventListener('pointerdown', onPressStart);
       article.removeEventListener('pointermove', onPressMove);
       article.removeEventListener('pointerup', cancelPress);

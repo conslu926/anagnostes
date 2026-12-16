@@ -67,12 +67,17 @@ import {
   deleteBookmark,
   deleteItemBookmarks,
   listBookmarks,
-  partBookmarks,
+  bookmarksInPart,
   bookmarkAt,
+  bookmarkRange,
+  partRanges,
+  exactRange,
+  sentenceRange,
+  rangeText,
   groupByItem,
   chapterTitleAt,
 } from './bookmarks.js';
-import { openBookmarkSheet, openSentenceActions, openAllBookmarks } from './ui/bookmarks.js';
+import { openBookmarkSheet, openAllBookmarks } from './ui/bookmarks.js';
 import { mediaKey, mainVkey, chooseVersion, voicesOnOffer, voiceLabel, pendingVoices, vkeyOf } from './voices.js';
 import { openVoicesSheet, openVersionMenu, versionRows, versionDeleteBlocked } from './ui/voices.js';
 
@@ -589,10 +594,24 @@ async function bookmarksSyncNow({ quiet = false } = {}) {
   }
 }
 
-/** New bookmark on a sentence of the open item, or its bookmark when it has one. */
-function bookmarkSentence(session, part, i, text) {
+/** The sentence texts of a part of the open item (bookmark offsets count in these, §2.8). */
+function sentenceTexts(session, part) {
+  return session.timeline.timing(part)?.sentences?.map((s) => s.text) ?? [];
+}
+
+/** The text a bookmark covers in its part ('' when the part is not loaded). */
+function coveredText(session, b) {
+  const texts = sentenceTexts(session, b.part);
+  const r = bookmarkRange(b, texts);
+  return r ? rangeText(r, texts) : '';
+}
+
+/**
+ * New bookmark on a range of the open item (`range` from the reader's selection, or a whole
+ * sentence), or the sheet of `existing`. Saved without range fields when it is one whole sentence.
+ */
+function bookmarkText(session, part, range, text, existing = null) {
   if (app.session !== session) return;
-  const existing = bookmarkAt(app.bookmarks, session.id, part, i);
   if (existing) {
     editBookmark(existing, text);
     return;
@@ -600,13 +619,16 @@ function bookmarkSentence(session, part, i, text) {
   openBookmarkSheet($('#sheet-host'), {
     text,
     onSave: ({ color, note }) => {
-      bookmarksApi.update((st, now) => addBookmark(st, { item: session.id, part, sentence: i, text, color, note }, { now })?.state ?? st);
+      const texts = sentenceTexts(session, part);
+      bookmarksApi.update(
+        (st, now) => addBookmark(st, { item: session.id, part, ...range, text, color, note }, { now, texts })?.state ?? st,
+      );
       toast('Bookmarked.', 2500);
     },
   });
 }
 
-/** `text`: the whole sentence when the part is loaded (the bookmark keeps only its start). */
+/** `text`: what the bookmark covers when the part is loaded (the bookmark keeps only its start). */
 function editBookmark(b, text = '') {
   openBookmarkSheet($('#sheet-host'), {
     text: text || b.text,
@@ -619,7 +641,7 @@ function editBookmark(b, text = '') {
   });
 }
 
-/** The dock's bookmark button: the sentence playing now. Playback goes on. */
+/** The dock's bookmark button: the whole sentence playing now (or its bookmark). Playback goes on. */
 function bookmarkPlaying(session) {
   const p = session.player;
   if (app.session !== session || !p.part) return;
@@ -627,19 +649,16 @@ function bookmarkPlaying(session) {
   // the new part's offset.
   const part = p.part;
   const i = Math.max(0, session.timeline.sentenceAt(part, p.offset));
-  bookmarkSentence(session, part, i, session.timeline.timing(part)?.sentences?.[i]?.text ?? '');
-}
-
-/** A long press on a sentence (paused): bookmark it, or fix how the pressed word is read. */
-function onSentencePress(session, { part, i, text, word }) {
-  if (app.session !== session) return;
-  openSentenceActions($('#sheet-host'), {
-    text,
-    bookmarked: Boolean(bookmarkAt(app.bookmarks, session.id, part, i)),
-    word,
-    onBookmark: () => bookmarkSentence(session, part, i, text),
-    onFix: word ? () => openFixSheet(session, word) : null,
-  });
+  const texts = sentenceTexts(session, part);
+  const range = sentenceRange(i, texts);
+  if (!range) {
+    const existing = bookmarkAt(app.bookmarks, session.id, part, i);
+    bookmarkText(session, part, { sentence: i }, existing?.text ?? '', existing);
+    return;
+  }
+  // The bookmark on exactly this sentence, not one on a word in it.
+  const existing = exactRange(partRanges(bookmarksInPart(app.bookmarks, session.id, part), texts), range);
+  bookmarkText(session, part, { sentence: i }, texts[i], existing);
 }
 
 /** Items on this device as {id, title} (by title) with their manifests by id. */
@@ -1297,11 +1316,12 @@ async function openItem(id) {
   const ctx = { manifest, timeline, player };
   const reader = createReader($('#reader'), {
     ...ctx,
-    onSentencePress: (pressed) => onSentencePress(app.session, pressed),
-    getBookmarks: (part) => partBookmarks(app.bookmarks, id, part),
+    onBookmarkRange: ({ part, range, text, bookmark }) => bookmarkText(app.session, part, range, text, bookmark),
+    onWordPress: (word) => openFixSheet(app.session, word),
+    getBookmarks: (part) => bookmarksInPart(app.bookmarks, id, part),
     onBookmarkOpen: (bid) => {
       const b = app.bookmarks.bookmarks[bid];
-      if (b && !b.deleted) editBookmark({ id: bid, ...b }, timeline.timing(b.part)?.sentences?.[b.sentence]?.text ?? '');
+      if (b && !b.deleted && app.session) editBookmark({ id: bid, ...b }, coveredText(app.session, b));
     },
   });
   const toc = createToc($('#btn-toc'), $('#sheet-host'), { ...ctx, bookmarks: { list: () => listBookmarks(app.bookmarks, id) } });

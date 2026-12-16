@@ -21,6 +21,20 @@ import {
   colorOf,
   newBookmarkId,
   MAX_NOTE,
+  hasRange,
+  validRange,
+  bookmarkRange,
+  sentenceRange,
+  isWholeSentence,
+  rangeText,
+  rangeFields,
+  partRanges,
+  rangesAt,
+  exactRange,
+  paintSegments,
+  bookmarksInPart,
+  comparePos,
+  rangeBetween,
 } from '../js/bookmarks.js';
 import { bookmarkLabel, bookmarksSummary, colorLabel, NO_BOOKMARKS } from '../js/ui/bookmarks.js';
 
@@ -194,4 +208,114 @@ test('snippet, note helpers, ids, labels', () => {
   assert.equal(bookmarksSummary(0, 0), NO_BOOKMARKS);
   assert.equal(bookmarksSummary(1, 1), '1 bookmark');
   assert.equal(bookmarksSummary(5, 2), '5 bookmarks in 2 items');
+});
+
+// ---------------------------------------------------------------- ranges (§2.8)
+const TX = ['A game of Quidditch.', 'Harry flew high.', 'The end.'];
+
+test('parseBookmarks keeps a well-formed range and ignores a malformed one, keeping the bookmark', () => {
+  const got = parseBookmarks(
+    file({
+      'b-00000001': entry({ sentence: 0, from: 2, endSentence: 1, to: 5 }),
+      'b-00000002': entry({ sentence: 1, from: 3, endSentence: 1, to: 3 }), // empty
+      'b-00000003': entry({ sentence: 2, from: 0, endSentence: 1, to: 4 }), // ends before it starts
+      'b-00000004': entry({ sentence: 0, from: 1, to: 4 }), // not all three
+      'b-00000005': entry({ sentence: 0, from: -1, endSentence: 0, to: 4 }),
+      'b-00000006': entry({ sentence: 0, from: 1.5, endSentence: 0, to: 4, note: 'kept' }),
+    }),
+  );
+  const b = got.bookmarks;
+  assert.equal(Object.keys(b).length, 6, 'no bookmark is dropped');
+  assert.deepEqual([b['b-00000001'].from, b['b-00000001'].endSentence, b['b-00000001'].to], [2, 1, 5]);
+  for (const id of ['b-00000002', 'b-00000003', 'b-00000004', 'b-00000005', 'b-00000006']) {
+    assert.equal('from' in b[id] || 'endSentence' in b[id] || 'to' in b[id], false, id);
+  }
+  assert.equal(b['b-00000006'].note, 'kept');
+});
+
+test('hasRange / validRange / bookmarkRange: out of bounds shows the whole start sentence', () => {
+  assert.equal(hasRange({ sentence: 0, from: 0, endSentence: 0, to: 1 }), true);
+  assert.equal(hasRange({ sentence: 0, from: 1, endSentence: 0, to: 1 }), false);
+  assert.equal(hasRange({ sentence: 1, from: 5, endSentence: 2, to: 0 }), true, 'end of one sentence to the start of the next');
+  assert.equal(validRange({ sentence: 0, from: 2, endSentence: 1, to: 5 }, TX), true);
+  assert.equal(validRange({ sentence: 0, from: 2, endSentence: 1, to: 17 }, TX), false, 'past the end text');
+  assert.equal(validRange({ sentence: 0, from: 21, endSentence: 0, to: 22 }, TX), false);
+  assert.equal(validRange({ sentence: 2, from: 0, endSentence: 3, to: 1 }, TX), false, 'no such sentence');
+  assert.deepEqual(bookmarkRange(entry({ sentence: 0, from: 2, endSentence: 1, to: 5 }), TX), { sentence: 0, from: 2, endSentence: 1, to: 5 });
+  assert.deepEqual(bookmarkRange(entry({ sentence: 1 }), TX), { sentence: 1, from: 0, endSentence: 1, to: 16 });
+  assert.deepEqual(bookmarkRange(entry({ sentence: 1, from: 0, endSentence: 1, to: 99 }), TX), { sentence: 1, from: 0, endSentence: 1, to: 16 });
+  assert.equal(bookmarkRange(entry({ sentence: 9 }), TX), null);
+  assert.deepEqual(sentenceRange(2, TX), { sentence: 2, from: 0, endSentence: 2, to: 8 });
+  assert.equal(sentenceRange(3, TX), null);
+  assert.equal(isWholeSentence({ sentence: 2, from: 0, endSentence: 2, to: 8 }, TX), true);
+  assert.equal(isWholeSentence({ sentence: 2, from: 0, endSentence: 2, to: 7 }, TX), false);
+});
+
+test('rangeText, positions, rangeFields', () => {
+  assert.equal(rangeText({ sentence: 0, from: 10, endSentence: 0, to: 19 }, TX), 'Quidditch');
+  assert.equal(rangeText({ sentence: 0, from: 10, endSentence: 2, to: 3 }, TX), 'Quidditch. Harry flew high. The');
+  assert.ok(comparePos({ i: 0, off: 20 }, { i: 1, off: 0 }) < 0);
+  assert.deepEqual(rangeBetween({ i: 1, off: 2 }, { i: 0, off: 4 }), { sentence: 0, from: 4, endSentence: 1, to: 2 });
+  assert.deepEqual(rangeFields({ sentence: 1, from: 0, endSentence: 1, to: 16 }, TX), { sentence: 1 }, 'a whole sentence: no range fields');
+  assert.deepEqual(rangeFields({ sentence: 1, from: 0, endSentence: 1, to: 5 }, TX), { sentence: 1, from: 0, endSentence: 1, to: 5 });
+  assert.deepEqual(rangeFields({ sentence: 1, from: 0, endSentence: 1, to: 50 }, TX), { sentence: 1 }, 'does not fit');
+});
+
+test('addBookmark stores a range (and its covered text), but not for a whole sentence', () => {
+  const now = new Date(T0);
+  const a = addBookmark(emptyBookmarks(), { item: 'it', part: 1, sentence: 0, from: 10, endSentence: 0, to: 19, text: 'Quidditch' }, { now, id: 'b-00000001', texts: TX });
+  const e = a.state.bookmarks['b-00000001'];
+  assert.deepEqual([e.sentence, e.from, e.endSentence, e.to, e.text], [0, 10, 0, 19, 'Quidditch']);
+  const w = addBookmark(emptyBookmarks(), { item: 'it', part: 1, sentence: 1, from: 0, endSentence: 1, to: 16, text: TX[1] }, { now, id: 'b-00000002', texts: TX });
+  assert.equal('from' in w.state.bookmarks['b-00000002'], false);
+  const bad = addBookmark(emptyBookmarks(), { item: 'it', part: 1, sentence: 1, from: 4, endSentence: 0, to: 1, text: 'x' }, { now, id: 'b-00000003' });
+  assert.ok(bad, 'a malformed range is dropped, not the bookmark');
+  assert.equal('from' in bad.state.bookmarks['b-00000003'], false);
+  // Editing keeps the range.
+  const u = updateBookmark(a.state, 'b-00000001', { color: 'rose' }, new Date(T1));
+  assert.equal(u.bookmarks['b-00000001'].to, 19);
+  assert.deepEqual(bookmarksInPart(u, 'it', 1).map((b) => b.id), ['b-00000001']);
+  assert.deepEqual(bookmarksInPart(u, 'it', 2), []);
+});
+
+const RB = (id, created, over) => ({ id, ...entry({ created, updated: created, ...over }) });
+
+test('partRanges (older first), rangesAt (newest first), exactRange', () => {
+  const older = RB('b-00000001', T0, { sentence: 0, from: 2, endSentence: 1, to: 5, color: 'green' });
+  const newer = RB('b-00000002', T1, { sentence: 0, from: 10, endSentence: 0, to: 19, color: 'rose' });
+  const whole = RB('b-00000003', T0, { sentence: 2 });
+  const gone = RB('b-00000004', T1, { sentence: 2, deleted: true });
+  const missing = RB('b-00000005', T1, { sentence: 7 });
+  const ranged = partRanges([newer, whole, older, gone, missing], TX);
+  assert.deepEqual(ranged.map((r) => r.bookmark.id), ['b-00000001', 'b-00000003', 'b-00000002']);
+  assert.deepEqual(rangesAt(ranged, { i: 0, off: 12 }).map((r) => r.bookmark.id), ['b-00000002', 'b-00000001']);
+  assert.deepEqual(rangesAt(ranged, { i: 0, off: 19 }).map((r) => r.bookmark.id), ['b-00000002', 'b-00000001'], 'the end counts');
+  assert.deepEqual(rangesAt(ranged, { i: 0, off: 1 }), []);
+  assert.equal(exactRange(ranged, { sentence: 0, from: 10, endSentence: 0, to: 19 }), newer);
+  assert.equal(exactRange(ranged, { sentence: 2, from: 0, endSentence: 2, to: 8 }), whole);
+  assert.equal(exactRange(ranged, { sentence: 0, from: 10, endSentence: 0, to: 18 }), null);
+});
+
+test('paintSegments: non-overlapping pieces, the newest bookmark on top', () => {
+  const older = RB('b-00000001', T0, { sentence: 0, from: 2, endSentence: 1, to: 5, color: 'green' });
+  const newer = RB('b-00000002', T1, { sentence: 0, from: 10, endSentence: 0, to: 19, color: 'rose' });
+  const segs = paintSegments(partRanges([older, newer], TX)).map((s) => [s.sentence, s.from, s.endSentence, s.to, s.color]);
+  assert.deepEqual(segs, [
+    [0, 2, 0, 10, 'green'],
+    [0, 10, 0, 19, 'rose'],
+    [0, 19, 1, 5, 'green'],
+  ]);
+  // The other way round, the older one is hidden where the newer covers it.
+  const big = RB('b-00000003', T1, { sentence: 0, from: 0, endSentence: 1, to: 16, color: 'teal' });
+  const small = RB('b-00000004', T0, { sentence: 0, from: 10, endSentence: 0, to: 19, color: 'blue' });
+  assert.deepEqual(
+    paintSegments(partRanges([big, small], TX)).map((s) => [s.sentence, s.from, s.endSentence, s.to, s.color, s.id]),
+    [[0, 0, 1, 16, 'amber', 'b-00000003']],
+    'joined into one piece; an unknown colour paints amber',
+  );
+  // Separate bookmarks with a gap.
+  const a = RB('b-00000005', T0, { sentence: 0, from: 0, endSentence: 0, to: 1 });
+  const b = RB('b-00000006', T0, { sentence: 2 });
+  assert.equal(paintSegments(partRanges([a, b], TX)).length, 2);
+  assert.deepEqual(paintSegments([]), []);
 });

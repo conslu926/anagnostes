@@ -5,7 +5,7 @@
 // so while online (and during development) the newest code is always used; offline, the last
 // good copy is served. Registered by main.js; bump CACHE_VERSION when the shell list changes.
 
-const CACHE_VERSION = 'v10';
+const CACHE_VERSION = 'v11';
 const CACHE_PREFIX = 'anagnostes-shell-';
 const CACHE = CACHE_PREFIX + CACHE_VERSION;
 
@@ -53,6 +53,7 @@ const SHELL = [
   'js/ui/remove.js',
   'js/ui/pronounce.js',
   'js/ui/bookmarks.js',
+  'js/ui/selection.js',
   'js/ui/voices.js',
   'fonts/literata-latin.woff2',
   'fonts/instrument-sans-latin.woff2',

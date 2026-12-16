@@ -1,13 +1,14 @@
-// Bookmark sheets (ARCHITECTURE §2.8, docs/design.md "Bookmarks"): the sentence actions a long
-// press opens, the bookmark sheet (colour swatches, an optional note, Save / Delete), the rows the
-// contents sheet and the all-bookmarks list share, and that list (from Settings), grouped by item.
+// Bookmark sheets (ARCHITECTURE §2.8, docs/design.md "Bookmarks"): the bookmark sheet (colour
+// swatches, an optional note, Save / Delete), the note marker in the text, the rows the contents
+// sheet and the all-bookmarks list share, and that list (from Settings), grouped by item.
 // Pure helpers first (node --test); the sheets are built on openSheet (ui/controls.js). Sentence
 // text and notes only reach the DOM through textContent / textarea values.
 
 import { openSheet, h } from './controls.js';
 import { COLORS, COLOR_LABELS, MAX_NOTE, colorOf, firstLine } from '../bookmarks.js';
 
-export const NO_BOOKMARKS = 'No bookmarks yet. Long-press a sentence while paused, or tap the bookmark button while it plays.';
+export const NO_BOOKMARKS =
+  'No bookmarks yet. While paused, press and hold a word, drag the handles to choose the text, then tap Bookmark. Or tap the bookmark button while it plays.';
 
 /** "Amber" etc.; an unknown colour reads as amber, the colour it shows in. */
 export function colorLabel(color) {
@@ -29,11 +30,6 @@ export function bookmarksSummary(count, items) {
   const b = count === 1 ? '1 bookmark' : `${count} bookmarks`;
   if (!(items > 1)) return b;
   return `${b} in ${items} items`;
-}
-
-/** The label of the long-press action that fixes a word. */
-export function fixLabel(word) {
-  return `Fix pronunciation of “${word}”`;
 }
 
 // ---- view -----------------------------------------------------------------------------------
@@ -137,37 +133,6 @@ export function openBookmarkSheet(host, { text, bookmark = null, onSave, onDelet
     initialFocus: swatches[COLORS.indexOf(color)],
     onClose,
   });
-  return close;
-}
-
-/**
- * What a long press on a sentence offers: bookmark it (or edit its bookmark), and fix how the
- * pressed word is read.
- * @param {HTMLElement} host
- * @param {{text:string, bookmarked:boolean, word?:string, onBookmark:() => void,
- *   onFix?:(() => void)|null}} o
- * @returns {() => void} close
- */
-export function openSentenceActions(host, { text, bookmarked, word = '', onBookmark, onFix = null }) {
-  const doc = host.ownerDocument;
-  let close = () => {};
-  const row = (label, fn) => {
-    const b = h(doc, 'button', { type: 'button', class: 'shelf-option shelf-action' }, [
-      h(doc, 'span', { class: 'shelf-option-name', text: label }),
-    ]);
-    b.addEventListener('click', () => {
-      close();
-      fn();
-    });
-    return h(doc, 'li', { class: 'shelf-li' }, [b]);
-  };
-  const rows = [row(bookmarked ? 'Edit bookmark' : 'Bookmark this sentence', onBookmark)];
-  if (word && onFix) rows.push(row(fixLabel(word), onFix));
-  const content = h(doc, 'div', { class: 'shelf-sheet' }, [
-    h(doc, 'p', { class: 'bm-sentence', text: text || '' }),
-    h(doc, 'ul', { class: 'shelf-options', role: 'list' }, rows),
-  ]);
-  close = openSheet(host, { title: 'This sentence', content, className: 'shelf-sheet-wrap' });
   return close;
 }
 

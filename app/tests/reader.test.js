@@ -142,181 +142,289 @@ test('shouldResume: after a seek, or after a quiet spell while playing', () => {
   assert.equal(shouldResume({ ...base, playing: false, seeked: true, now: 1001 }), true);
 });
 
-// ---------------------------------------------------------------- long press on a word
+// ---------------------------------------------------------------- long press: our selection (§2.8)
 
-
-function readerWorld({ playing = false } = {}) {
-  const doc = new FakeDocument();
-  let selection = { isCollapsed: true, removed: 0, removeAllRanges() { this.removed++; } };
-  doc.defaultView = {
-    Element: FakeNode,
-    getSelection: () => selection,
-    matchMedia: () => ({ matches: true }),
-    requestAnimationFrame: (cb) => setTimeout(cb, 0),
-    cancelAnimationFrame: clearTimeout,
-  };
-  const root = doc.createElement('div');
-  const player = new EventTarget();
-  player.playing = playing;
-  player.part = 0; // not open yet: nothing is rendered or measured
-  player.seeks = [];
-  player.seekSentence = (part, i) => player.seeks.push([part, i]);
-  const words = [];
-  const reader = createReader(root, { manifest: { title: 'T', language: 'en', toc: [] }, timeline: {}, player, onWordPress: (w) => words.push(w) });
-  const article = root.children[0].children[0];
-  const span = doc.createElement('span');
-  span.className = 'reader__s';
-  span.dataset.part = '1';
-  span.dataset.i = '0';
-  article.append(span);
-  const text = { nodeType: 3, data: 'A game of Quidditch.', parent: span, parentElement: span };
-  doc.caretRangeFromPoint = () => ({ startContainer: text, startOffset: 13 });
-  const press = (type, ev = {}) => {
-    for (const f of article.listeners[type] ?? []) f({ type, target: span, clientX: 10, clientY: 10, button: 0, ...ev });
-  };
-  const click = (ev = {}) => {
-    for (const f of root.listeners.click ?? []) f({ type: 'click', target: span, detail: 1, ...ev });
-  };
-  return { doc, root, article, player, words, reader, press, click, sel: () => selection, setSel: (s) => (selection = s) };
+class FakeHighlight {
+  constructor(...ranges) {
+    this.ranges = ranges;
+    this.priority = 0;
+  }
 }
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const TEXTS = ['A game of Quidditch.', 'Harry flew high.', 'The end — fin.'];
 
-test('long press (paused) on a word asks to fix it; the click that ends it does not seek', async () => {
-  const w = readerWorld();
-  assert.ok(w.article.classList.contains('is-fixable'), 'callout suppressed only while paused');
-  w.press('pointerdown');
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, ['Quidditch']);
-  assert.equal(w.sel().removed, 1, 'the selection behind the sheet is cleared');
-  w.click();
-  assert.deepEqual(w.player.seeks, [], 'the end of the long press');
-  w.click();
-  assert.deepEqual(w.player.seeks, [[1, 0]], 'the next tap seeks as before');
-  w.reader.destroy();
-});
-
-test('paused, no text selection may start; the word under the finger is still read', async () => {
-  const w = readerWorld();
-  let classDuringCaret = null;
-  w.doc.caretRangeFromPoint = () => {
-    classDuringCaret = w.article.classList.contains('is-fixable');
-    return { startContainer: { nodeType: 3, data: 'A game of Quidditch.', parent: w.article.children[0], parentElement: w.article.children[0] }, startOffset: 13 };
-  };
-  let prevented = 0;
-  w.press('selectstart', { preventDefault: () => prevented++ });
-  assert.equal(prevented, 1, 'paused: selection blocked');
-  w.press('pointerdown');
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, ['Quidditch']);
-  assert.equal(classDuringCaret, false, 'text selectable again while the caret is read');
-  assert.ok(w.article.classList.contains('is-fixable'), 'and locked again after');
-  await wait(400);
-  assert.equal(w.sel().removed, 2, 'the selection is cleared again once the finger lifts');
-  w.player.playing = true;
-  w.player.dispatchEvent(new Event('statechange'));
-  w.press('selectstart', { preventDefault: () => prevented++ });
-  assert.equal(prevented, 1, 'playing: selection left to the browser');
-  w.reader.destroy();
-});
-
-test('a short tap seeks; a press that moves (scroll) or lifts early is no long press', async () => {
-  const w = readerWorld();
-  w.press('pointerdown');
-  w.press('pointerup');
-  w.click();
-  assert.deepEqual(w.player.seeks, [[1, 0]]);
-  w.press('pointerdown');
-  w.press('pointermove', { clientX: 10, clientY: 40 });
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, []);
-  w.reader.destroy();
-});
-
-test('while playing a long press is left to the browser; pausing makes it ours again', async () => {
-  const w = readerWorld({ playing: true });
-  assert.equal(w.article.classList.contains('is-fixable'), false);
-  w.press('pointerdown');
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, []);
-  // Started while paused, then playback starts: the press is dropped.
-  w.player.playing = false;
-  w.player.dispatchEvent(new Event('statechange'));
-  assert.ok(w.article.classList.contains('is-fixable'));
-  w.press('pointerdown');
-  w.player.playing = true;
-  w.player.dispatchEvent(new Event('statechange'));
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, []);
-  w.reader.destroy();
-});
-
-test('iOS taking the press over for its selection (pointercancel) still counts once the press is long', async () => {
-  const w = readerWorld();
-  w.press('pointerdown');
-  await wait(400);
-  w.setSel({ isCollapsed: false, anchorNode: w.article.children[0], toString: () => 'Quidditch', removed: 0, removeAllRanges() { this.removed++; } });
-  w.press('pointercancel');
-  assert.deepEqual(w.words, ['Quidditch']);
-  // A quick pointercancel (a scroll starting) is not.
-  w.press('pointerdown');
-  w.press('pointercancel');
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(w.words, ['Quidditch']);
-  w.reader.destroy();
-});
-
-// ---------------------------------------------------------------- sentence actions, bookmarks (§2.8)
-
-test('long press (paused) with onSentencePress gives the sentence and the word; a note marker opens its bookmark', async () => {
+/**
+ * A reader on a rendered part. Geometry is faked: a caret at (x, y) is character x of sentence
+ * floor(y); a range's first line box starts at its start offset on its sentence's row, its last
+ * ends at its end offset.
+ */
+function selWorld({ playing = false, highlights = true, bookmarks = [], wordPress = true } = {}) {
   const doc = new FakeDocument();
+  const registry = new Map();
   doc.defaultView = {
     Element: FakeNode,
     getSelection: () => ({ isCollapsed: true, removeAllRanges() {} }),
     matchMedia: () => ({ matches: true }),
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
     cancelAnimationFrame: clearTimeout,
+    ...(highlights ? { CSS: { highlights: registry }, Highlight: FakeHighlight } : {}),
   };
-  const root = doc.createElement('div');
+  const sentence = (node) => Number(node.parent.dataset.i);
+  doc.createRange = () => ({
+    setStart(n, o) {
+      this.sn = n;
+      this.so = o;
+    },
+    setEnd(n, o) {
+      this.en = n;
+      this.eo = o;
+    },
+    getClientRects() {
+      const a = sentence(this.sn);
+      const b = sentence(this.en);
+      return [
+        { left: this.so, right: this.so + 1, top: a, bottom: a + 1, width: 1, height: 1 },
+        { left: this.eo - 1, right: this.eo, top: b, bottom: b + 1, width: 1, height: 1 },
+      ];
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 10, bottom: 1, width: 10, height: 1 };
+    },
+  });
+  const timing = parseTiming({
+    blocks: [S(0, 0, TEXTS[0]), S(1, 0, TEXTS[1]), F(0, 'A footnote.'), S(2, 1, TEXTS[2])],
+  });
+  const timeline = { timing: () => timing, sentenceAt: () => 0 };
   const player = new EventTarget();
-  player.playing = false;
-  player.part = 0;
-  player.seeks = [];
+  Object.assign(player, { playing, part: 1, sentence: 0, offset: 0, seeks: [] });
   player.seekSentence = (part, i) => player.seeks.push([part, i]);
-  const pressed = [];
-  const opened = [];
-  const timeline = { timing: () => ({ sentences: [{ text: 'A game of Quidditch.' }] }) };
+  const calls = { words: [], ranges: [], opened: [] };
+  const root = doc.createElement('div');
+  let marks = bookmarks;
   const reader = createReader(root, {
     manifest: { title: 'T', language: 'en', toc: [] },
     timeline,
     player,
-    onSentencePress: (s) => pressed.push(s),
-    getBookmarks: () => new Map(),
-    onBookmarkOpen: (id) => opened.push(id),
+    onWordPress: wordPress ? (w) => calls.words.push(w) : null,
+    onBookmarkRange: (r) => calls.ranges.push(r),
+    getBookmarks: () => marks,
+    onBookmarkOpen: (id) => calls.opened.push(id),
   });
-  assert.equal(typeof reader.refreshBookmarks, 'function');
-  reader.refreshBookmarks(); // nothing rendered yet: no error
-  const article = root.children[0].children[0];
-  assert.ok(article.classList.contains('is-fixable'));
-  const span = doc.createElement('span');
-  span.className = 'reader__s';
-  span.dataset.part = '1';
-  span.dataset.i = '0';
-  article.append(span);
-  // No word under the press (between words): the sentence actions still open.
-  doc.caretRangeFromPoint = () => null;
-  for (const f of article.listeners.pointerdown ?? []) f({ type: 'pointerdown', target: span, clientX: 1, clientY: 1, button: 0 });
-  await wait(LONG_PRESS_MS + 50);
-  assert.deepEqual(pressed, [{ part: 1, i: 0, text: 'A game of Quidditch.', word: '' }]);
-  for (const f of root.listeners.click ?? []) f({ type: 'click', target: span, detail: 1 });
-  assert.deepEqual(player.seeks, [], 'the click ending the press does not seek');
+  const scroller = root.children[0];
+  const article = scroller.children[0];
+  const spans = article.all('reader__s');
+  const note = article.all('reader__note')[0];
+  doc.caretRangeFromPoint = (x, y) => {
+    if (y < 0) return { startContainer: note.childNodes[0], startOffset: 1 };
+    const span = spans[Math.floor(y)];
+    return span ? { startContainer: span.childNodes[0], startOffset: x } : null;
+  };
+  const press = async (x, y, ev = {}) => {
+    const target = spans[Math.max(0, Math.floor(y))];
+    for (const f of article.listeners.pointerdown ?? []) f({ type: 'pointerdown', target, clientX: x, clientY: y, button: 0, ...ev });
+    await wait(LONG_PRESS_MS + 20);
+    for (const f of article.listeners.pointerup ?? []) f({ type: 'pointerup', target, clientX: x, clientY: y });
+    // The click that ends the press.
+    for (const f of root.listeners.click ?? []) f({ type: 'click', target, detail: 1, clientX: x, clientY: y });
+  };
+  const click = (target, x = 0, y = 0) => {
+    for (const f of root.listeners.click ?? []) f({ type: 'click', target, detail: 1, clientX: x, clientY: y });
+  };
+  const ui = () => {
+    const bar = scroller.all('reader__selbar')[0];
+    const btn = (c) => bar?.all(c)[0];
+    return {
+      bar,
+      bookmark: btn('reader__selbtn--bookmark'),
+      fix: btn('reader__selbtn--fix'),
+      close: btn('reader__selbtn--close'),
+      handle: (which) => scroller.all('reader__handle').find((h) => h.dataset.which === which),
+    };
+  };
+  const draft = () => {
+    const r = registry.get('bm-draft')?.ranges?.[0];
+    return r ? [sentence(r.sn), r.so, sentence(r.en), r.eo] : null;
+  };
+  const setMarks = (m) => (marks = m);
+  return { doc, root, scroller, article, spans, player, reader, calls, press, click, ui, draft, registry, setMarks };
+}
 
-  const mark = doc.createElement('button');
-  mark.className = 'bm-note-mark';
-  mark.dataset.bookmark = 'b-00000001';
-  article.append(mark);
-  for (const f of root.listeners.click ?? []) f({ type: 'click', target: mark, detail: 1 });
-  assert.deepEqual(opened, ['b-00000001']);
-  assert.deepEqual(player.seeks, [], 'a tap on the marker does not seek');
-  reader.destroy();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const BM = (over = {}) => ({
+  id: 'b-00000001',
+  item: 'x',
+  part: 1,
+  sentence: 0,
+  color: 'green',
+  note: '',
+  text: 'Quidditch',
+  created: '2026-12-01T10:00:00.000Z',
+  updated: '2026-12-01T10:00:00.000Z',
+  deleted: false,
+  ...over,
+});
+
+test('long press (paused) selects the word: draft highlight, handles, toolbar; the end of the press does not seek', async () => {
+  const w = selWorld();
+  assert.ok(w.article.classList.contains('is-fixable'), 'native selection off while paused');
+  await w.press(12, 0.5);
+  assert.deepEqual(w.draft(), [0, 10, 0, 19], '"Quidditch"');
+  assert.equal(w.registry.get('bm-draft').priority, 1, 'the draft is drawn over bookmarks');
+  const u = w.ui();
+  assert.equal(u.bar.hidden, false);
+  assert.equal(u.bookmark.textContent, 'Bookmark');
+  assert.equal(u.fix.hidden, false, 'one word: Fix pronunciation offered');
+  assert.equal(u.handle('start').hidden, false);
+  assert.equal(u.handle('start').getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(w.player.seeks, [], 'the click ending the long press');
+  w.click(w.spans[0], 14, 0.5);
+  assert.deepEqual(w.player.seeks, [], 'a tap inside the selection keeps it');
+  assert.ok(w.draft());
+  w.click(w.spans[1], 3, 1.5);
+  assert.deepEqual(w.player.seeks, [], 'a tap outside clears it without seeking');
+  assert.equal(w.draft(), null);
+  assert.equal(u.bar.hidden, true);
+  w.click(w.spans[1], 3, 1.5);
+  assert.deepEqual(w.player.seeks, [[1, 1]], 'the next tap seeks as before');
+  w.reader.destroy();
+});
+
+test('toolbar: Bookmark gives the range and covered text; Fix gives the word; close and Escape clear', async () => {
+  const w = selWorld();
+  await w.press(12, 0.5);
+  w.ui().fix.click();
+  assert.deepEqual(w.calls.words, ['Quidditch']);
+  assert.equal(w.draft(), null, 'an action clears the selection');
+  assert.deepEqual(w.player.seeks, []);
+  await w.press(2, 1.5);
+  w.ui().bookmark.click();
+  assert.deepEqual(w.calls.ranges, [{ part: 1, range: { sentence: 1, from: 0, endSentence: 1, to: 5 }, text: 'Harry', bookmark: null }]);
+  await w.press(2, 1.5);
+  w.ui().close.click();
+  assert.equal(w.draft(), null);
+  await w.press(2, 1.5);
+  w.doc.emit('keydown', { key: 'Escape' });
+  assert.equal(w.draft(), null);
+  assert.deepEqual(w.player.seeks, []);
+  w.reader.destroy();
+});
+
+test('between words a long press selects the sentence; on a bookmark, exactly its range (Edit bookmark)', async () => {
+  const bm = BM({ from: 2, endSentence: 1, to: 5, note: 'n' });
+  const w = selWorld({ bookmarks: [bm] });
+  // A note marker goes after the bookmark's last sentence.
+  const mark = w.article.all('bm-note-mark')[0];
+  assert.ok(mark && mark.previousSibling === w.spans[1]);
+  await w.press(9, 2.5); // between "—" and "fin": no word
+  assert.deepEqual(w.draft(), [2, 0, 2, 14]);
+  await w.press(18, 0.5); // inside the bookmark
+  assert.deepEqual(w.draft(), [0, 2, 1, 5]);
+  assert.equal(w.ui().bookmark.textContent, 'Edit bookmark');
+  assert.equal(w.ui().fix.hidden, true, 'more than one sentence: no Fix pronunciation');
+  w.ui().bookmark.click();
+  assert.equal(w.calls.ranges[0].bookmark, bm);
+  assert.equal(w.calls.ranges[0].text, 'game of Quidditch. Harry');
+  w.click(mark);
+  assert.deepEqual(w.calls.opened, ['b-00000001'], 'a note marker opens its bookmark');
+  w.reader.destroy();
+});
+
+test('dragging a handle snaps to words, swaps when crossing, stays in the part', async () => {
+  const w = selWorld();
+  await w.press(12, 0.5); // Quidditch: 0:10..0:19
+  const end = w.ui().handle('end');
+  const grip = end.all('reader__handle-grip')[0];
+  const ev = (x, y) => ({ pointerId: 7, clientX: x, clientY: y, button: 0, target: grip, currentTarget: end });
+  // Grab where the end's line box is (right edge 19, row 0): no grab offset.
+  end.emit('pointerdown', ev(19, 0.5));
+  assert.equal(end.captured, 7, 'pointer captured');
+  assert.equal(w.ui().bar.classList.contains('is-hidden'), true, 'the toolbar steps aside while dragging');
+  end.emit('pointermove', ev(3, 1.5)); // inside "Harry"
+  assert.deepEqual(w.draft(), [0, 10, 1, 5], 'end snapped to the end of the word');
+  end.emit('pointermove', ev(3, 0.5)); // inside "game", before the fixed start
+  assert.deepEqual(w.draft(), [0, 2, 0, 10], 'crossed: the dragged handle is the start now, snapped to the word start');
+  assert.equal(end.dataset.which, 'start');
+  end.emit('pointermove', ev(1, -1)); // a footnote: not a sentence of the part
+  assert.deepEqual(w.draft(), [0, 2, 0, 10], 'unchanged');
+  end.emit('pointermove', ev(12, 0.5)); // back over the fixed end: the word after it
+  assert.deepEqual(w.draft(), [0, 10, 0, 19]);
+  assert.equal(end.dataset.which, 'end');
+  end.emit('pointerup', ev(10, 0.5));
+  assert.equal(end.captured, null);
+  assert.equal(w.ui().bar.classList.contains('is-hidden'), false);
+  end.click();
+  assert.deepEqual(w.player.seeks, [], 'a tap on a handle does not seek');
+  assert.ok(w.draft(), 'nor clear');
+  w.reader.destroy();
+});
+
+test('while playing the long press stays native; starting playback clears our selection', async () => {
+  const w = selWorld({ playing: true });
+  assert.equal(w.article.classList.contains('is-fixable'), false);
+  await w.press(12, 0.5);
+  assert.equal(w.draft(), null);
+  w.player.playing = false;
+  w.player.dispatchEvent(new Event('statechange'));
+  await w.press(12, 0.5);
+  assert.ok(w.draft());
+  w.player.playing = true;
+  w.player.dispatchEvent(new Event('statechange'));
+  assert.equal(w.draft(), null);
+  assert.equal(w.ui().bar.hidden, true);
+  w.reader.destroy();
+});
+
+test('a press that moves (scroll) or lifts early is no long press; a short tap seeks', async () => {
+  const w = selWorld();
+  for (const f of w.article.listeners.pointerdown) f({ type: 'pointerdown', target: w.spans[0], clientX: 12, clientY: 0.5, button: 0 });
+  for (const f of w.article.listeners.pointermove) f({ type: 'pointermove', target: w.spans[0], clientX: 12, clientY: 40 });
+  await wait(LONG_PRESS_MS + 20);
+  assert.equal(w.draft(), null);
+  for (const f of w.article.listeners.pointerdown) f({ type: 'pointerdown', target: w.spans[0], clientX: 12, clientY: 0.5, button: 0 });
+  for (const f of w.article.listeners.pointerup) f({ type: 'pointerup', target: w.spans[0] });
+  w.click(w.spans[0], 12, 0.5);
+  assert.deepEqual(w.player.seeks, [[1, 0]]);
+  let prevented = 0;
+  for (const f of w.article.listeners.selectstart) f({ preventDefault: () => prevented++ });
+  assert.equal(prevented, 1, 'paused: no native selection may start');
+  w.reader.destroy();
+});
+
+test('bookmarks are drawn over their exact text with highlights, newest on top; rebuilt and removed', () => {
+  const older = BM({ id: 'b-00000001', color: 'green', from: 2, endSentence: 0, to: 19 });
+  const newer = BM({ id: 'b-00000002', color: 'rose', from: 10, endSentence: 0, to: 19, created: '2026-12-02T10:00:00.000Z' });
+  const w = selWorld({ bookmarks: [newer, older] });
+  const ranges = (name) => (w.registry.get(name)?.ranges ?? []).map((r) => [r.so, r.eo]);
+  assert.deepEqual(ranges('bm-green'), [[2, 10]]);
+  assert.deepEqual(ranges('bm-rose'), [[10, 19]]);
+  assert.equal(w.spans[0].classList.contains('is-bm'), false, 'no sentence tint with highlights');
+  // A whole-sentence bookmark (no range) covers its sentence.
+  w.setMarks([BM({ id: 'b-00000003', sentence: 1, color: 'blue' })]);
+  w.reader.refreshBookmarks();
+  assert.deepEqual(ranges('bm-blue'), [[0, 16]]);
+  assert.equal(w.registry.has('bm-green'), false, 'an empty colour is removed');
+  w.reader.destroy();
+  assert.equal(w.registry.size, 0, 'destroy leaves no highlights behind');
+});
+
+test('without the Highlight API every sentence a bookmark touches is tinted; the draft tints sentences too', async () => {
+  const w = selWorld({
+    highlights: false,
+    bookmarks: [BM({ color: 'violet', from: 10, endSentence: 1, to: 5 }), BM({ id: 'b-00000009', sentence: 1, color: 'amber', created: '2026-12-03T00:00:00.000Z' })],
+  });
+  assert.deepEqual(
+    w.spans.map((s) => [s.classList.contains('is-bm'), s.dataset.bm]),
+    [
+      [true, 'violet'],
+      [true, 'amber'],
+      [false, undefined],
+    ],
+    'the newest wins on a shared sentence',
+  );
+  await w.press(2, 2.5);
+  assert.equal(w.spans[2].classList.contains('is-draft'), true);
+  w.ui().close.click();
+  assert.equal(w.spans[2].classList.contains('is-draft'), false);
+  w.reader.destroy();
 });
