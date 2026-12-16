@@ -344,4 +344,17 @@ export class Drive {
     });
     return res.json();
   }
+
+  /**
+   * Permanently delete a file, or a folder with everything in it the user owns (files.delete:
+   * no trash). Repeating it is safe (a second call gets 404), so network failures are retried.
+   * @param {string} fileId
+   * @returns {Promise<{serverTime:string|null}>} Drive's clock from the answer's Date header
+   *   (ISO), so a time stamped from it does not depend on this device's clock
+   */
+  async deleteFile(fileId) {
+    const res = await this.request(`${API}/files/${encodeURIComponent(fileId)}`, { method: 'DELETE' }, { retryNetwork: true });
+    const t = Date.parse(res.headers?.get?.('Date') ?? '');
+    return { serverTime: Number.isNaN(t) ? null : new Date(t).toISOString() };
+  }
 }

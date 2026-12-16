@@ -717,3 +717,41 @@ test('rememberInboxItem / pruneInboxItems: an Inbox entry stays hidden after the
   known = pruneInboxItems(known, [{ name: 'Next.txt' }]);
   assert.deepEqual(known, {});
 });
+
+test('downloadState: downloads removed by hand read "Not downloaded" (unless downloading again)', () => {
+  assert.deepEqual(downloadState({ complete: false, offloaded: true }), { download: 'removed', downloadLabel: 'Not downloaded' });
+  assert.equal(downloadState({ complete: false, offloaded: true }, { downloading: true }).download, 'downloading');
+});
+
+test('createLibrary: with onRemove, a tile ⋯ and a long press open the item menu with Remove…', async () => {
+  const doc = sheetDoc();
+  const root = doc.createElement('div');
+  const host = doc.createElement('div');
+  const removed = [];
+  const lib = createLibrary(root, {
+    store: fakeStore([stored('b1', { title: 'Zed' })]),
+    progress: fakeProgress({ version: 1, items: {} }),
+    onOpen: () => {},
+    shelves: shelvesApi(),
+    host,
+    onRemove: (id) => removed.push(id),
+  });
+  await lib.show({ shelf: 'books' });
+  const more = root.all('lib-more')[0];
+  assert.equal(more.attrs['aria-label'], 'More for Zed');
+  more.click();
+  assert.equal(host.all('sheet-title')[0].textContent, 'Zed');
+  const names = host.all('shelf-option-name');
+  assert.deepEqual(names.map((n) => n.textContent), ['Add to shelf…', 'Remove…']);
+  names[1].click();
+  assert.deepEqual(removed, ['b1']);
+  names[0].click();
+  assert.equal(host.all('sheet-title')[0].textContent, 'Add to shelf');
+
+  const tile = root.all('lib-tile')[0];
+  const lib0 = root.children[0];
+  for (const f of lib0.listeners.pointerdown) f({ target: tile.all('lib-title')[0], clientX: 10, clientY: 10, button: 0 });
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(host.all('sheet-title')[0].textContent, 'Zed', 'the long press opens the same menu');
+  lib.destroy();
+});

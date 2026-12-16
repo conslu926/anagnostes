@@ -1,0 +1,83 @@
+/* "Fix pronunciation" sheet (js/ui/pronounce.js, docs/design.md "Pronunciation sheet").
+   Tokens from css/app.css only. */
+
+.pron-sheet,
+.pron-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.pron-label {
+  margin-top: calc(var(--space) * 0.5);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.pron-input {
+  min-height: var(--tap);
+  padding: 0 calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px; /* 16 px or more: iOS does not zoom into the field */
+}
+
+.pron-input:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 0;
+}
+
+.pron-hint,
+.pron-note,
+.pron-problem {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pron-problem {
+  color: var(--fg);
+}
+
+.pron-problem:empty {
+  display: none;
+}
+
+.pron-langs {
+  display: flex;
+  gap: var(--space);
+  margin-top: calc(var(--space) * 0.5);
+}
+
+.pron-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space);
+  margin-top: var(--space);
+}
+
+.pron-delete[hidden] {
+  display: none;
+}
+
+.pron-delete {
+  margin-right: auto;
+}
+
+.pron-save:disabled,
+.pron-reread:disabled {
+  opacity: 0.4;
+}
+
+.pron-result {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}

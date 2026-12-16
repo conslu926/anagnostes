@@ -71,3 +71,61 @@
   flex-basis: 100%;
   height: 0;
 }
+
+/* Pronunciations: one row per fix (written form, respelling, language); a tap edits it. */
+.settings-pron-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-pron-li + .settings-pron-li {
+  border-top: 1px solid var(--border);
+}
+
+.settings-pron {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space);
+  width: 100%;
+  min-height: var(--tap);
+  padding: calc(var(--space) * 0.75) 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.settings-pron:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.settings-pron-written {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.settings-pron-say {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+
+.settings-pron-lang {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}

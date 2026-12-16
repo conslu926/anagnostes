@@ -695,3 +695,46 @@ test('shelves: kept in meta under "shelves"', async () => {
   assert.deepEqual(await store.getShelves(), file);
   assert.deepEqual(await store.getMeta('shelves'), file);
 });
+
+test('deleteParts drops only those parts of that item, in one transaction, and clears complete', async () => {
+  const e = env();
+  const store = await openStore('t', e);
+  for (const id of ['book', 'book-2']) {
+    await store.putItem(item(id));
+    for (const part of [1, 2, 3]) {
+      await store.putTiming(id, part, parseTiming(rawTiming(1)));
+      await store.putAudio(id, part, new Blob([`${id}/${part}`]));
+    }
+  }
+  e.indexedDB.log.length = 0;
+  await store.deleteParts('book', [2, 3]);
+  assert.deepEqual(e.indexedDB.log, [{ stores: ['audio', 'items', 'timings'], mode: 'readwrite' }], 'one transaction');
+  assert.equal(await store.hasAudio('book', 1), true);
+  assert.ok(await store.getTiming('book', 1));
+  for (const part of [2, 3]) {
+    assert.equal(await store.hasAudio('book', part), false);
+    assert.equal(await store.getTiming('book', part), undefined);
+  }
+  assert.equal((await store.getItem('book')).complete, false);
+  assert.equal(await store.hasAudio('book-2', 2), true, 'another item untouched');
+  assert.equal((await store.getItem('book-2')).complete, true);
+});
+
+test('mediaBytes sums the stored audio of that item only', async () => {
+  const store = await openStore('t', env());
+  await store.putItem(item('a'));
+  await store.putAudio('a', 1, new Blob(['12345']));
+  await store.putAudio('a', 2, new Blob(['123']));
+  await store.putAudio('a-2', 1, new Blob(['1234567890']));
+  assert.equal(await store.mediaBytes('a'), 8);
+  assert.equal(await store.mediaBytes('none'), 0);
+});
+
+test('pronunciations: this device copy in meta', async () => {
+  const store = await openStore('t', env());
+  assert.equal(await store.getPronunciations(), undefined);
+  const file = { version: 1, entries: { 'en:Mustang': { say: 'mustang', updated: '2026-12-08T00:00:00.000Z', deleted: false } } };
+  await store.putPronunciations(file);
+  assert.deepEqual(await store.getPronunciations(), file);
+  assert.deepEqual(await store.getMeta('pronunciations'), file);
+});

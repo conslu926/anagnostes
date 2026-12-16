@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLibrary, cleanup, syncProgress, ensureMedia, fetchAudio, syncShelves, extendsConversion, hasAllParts, endOfParts, workerAhead, workerAheadKey, waitPollMs, WAIT_POLL_MS, WAIT_IDLE_POLL_MS } from '../js/sync.js';
+import { syncLibrary, cleanup, syncProgress, ensureMedia, fetchAudio, syncShelves, syncPronunciations, extendsConversion, keptParts, cancelDownload, isDownloading, hasAllParts, endOfParts, workerAhead, workerAheadKey, waitPollMs, WAIT_POLL_MS, WAIT_IDLE_POLL_MS } from '../js/sync.js';
 import { parseManifest, parseTiming } from '../js/formats.js';
 import { LocalProgress } from '../js/progress.js';
 import { rawManifest, rawTiming, MemoryStorage } from './helpers.js';
@@ -39,6 +39,18 @@ class MemoryStore {
     for (const m of [this.timings, this.audio]) for (const k of [...m.keys()]) if (k.startsWith(`${id}/`)) m.delete(k);
     const it = this.items.get(id);
     if (it) it.complete = false;
+  }
+  async deleteParts(id, parts) {
+    for (const part of parts) {
+      this.timings.delete(`${id}/${part}`);
+      this.audio.delete(`${id}/${part}`);
+    }
+    const it = this.items.get(id);
+    if (it) it.complete = false;
+  }
+  async deleteItem(id) {
+    await this.deleteMedia(id);
+    this.items.delete(id);
   }
 }
 
@@ -517,4 +529,247 @@ test('workerAheadKey: one key per status time, item and part', () => {
   assert.notEqual(workerAheadKey(s('t1', 'b', 3)), base);
   assert.notEqual(workerAheadKey(s('t1', 'a', 4)), base);
   assert.equal(typeof workerAheadKey(null), 'string');
+});
+
+// ---------------------------------------------------------------- part hashes (§2.3 App rule)
+
+const H1 = '0123456789abcdef';
+const H2 = 'fedcba9876543210';
+const hashed = (hashes, over = {}) =>
+  rawManifest({
+    parts: [
+      { index: 1, title: 'One', audio: 'part-001.mp3', timing: 'part-001.json', duration: 100, ...(hashes[0] ? { hash: hashes[0] } : {}) },
+      { index: 2, title: 'Two', audio: 'part-002.mp3', timing: 'part-002.json', duration: 50, ...(hashes[1] ? { hash: hashes[1] } : {}) },
+    ],
+    ...over,
+  });
+
+test('keptParts: both hashes, equal, and the same audio, timing and duration', () => {
+  const old = parseManifest(hashed([H1, H2]));
+  assert.deepEqual([...keptParts(old, parseManifest(hashed([H1, H2], { converted: '2026-12-09T00:00:00Z' })))], [1, 2]);
+  assert.deepEqual([...keptParts(old, parseManifest(hashed([H1, H1])))], [1], 'part 2 changed');
+  assert.deepEqual([...keptParts(old, parseManifest(hashed([null, H2])))], [2], 'a missing hash reads as different');
+  assert.deepEqual([...keptParts(parseManifest(hashed([null, null])), parseManifest(hashed([null, null])))], [], 'no hashes: nothing kept');
+  const longer = hashed([H1, H2]);
+  longer.parts[0].duration = 101;
+  longer.parts[1].timing = 'part-002b.json';
+  assert.deepEqual([...keptParts(old, parseManifest(longer))], []);
+  const more = hashed([H1, H2]);
+  more.parts.push({ index: 3, title: 'Three', audio: 'part-003.mp3', timing: 'part-003.json', duration: 5, hash: H1 });
+  assert.deepEqual([...keptParts(old, parseManifest(more))], [1, 2], 'a new part is never kept');
+  assert.deepEqual([...keptParts(old, parseManifest(hashed(['0123456789ABCDEF', H2])))], [1, 2], 'hex case does not matter');
+});
+
+test('a reconversion keeps the parts whose hash did not change and downloads only the others', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  src.manifests[id] = hashed([H1, H2]);
+  await syncLibrary(src, store);
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  src.manifests[id] = hashed([H1, '1111111111111111'], { converted: '2026-12-09T00:00:00Z' });
+  src.calls = [];
+  const r = await syncLibrary(src, store);
+  assert.deepEqual(r.updated, [id]);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 2', 'audio 2'], 'part 1 kept');
+  assert.equal((await store.getItem(id)).complete, true);
+
+  // Without hashes (older worker), a reconversion still replaces everything.
+  src.list = [{ id, manifestUpdated: 'v3' }];
+  src.manifests[id] = hashed([null, null], { converted: '2026-12-10T00:00:00Z' });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 1', 'timing 2', 'audio 1', 'audio 2']);
+});
+
+test('a converting book that grows still keeps everything, hashes or not', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  src.manifests[id] = growing(2, 4);
+  await syncLibrary(src, store);
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  src.manifests[id] = growing(3, 4);
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`, 'timing 3', 'audio 3']);
+});
+
+// ---------------------------------------------------------------- removed items (§2.4)
+
+const removedProgress = (id, removed, extra = {}) => ({
+  version: 1,
+  items: { [id]: { part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: removed, device: 'x', removed, ...extra } },
+});
+
+test('an item deleted everywhere is deleted here and not downloaded again', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await syncLibrary(src, store);
+  // Still listed (another device's delete not visible yet), but converted before the removal.
+  src.calls = [];
+  const r = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') });
+  assert.deepEqual(r.removed, [id]);
+  assert.equal(await store.getItem(id), undefined);
+  assert.equal(await store.hasAudio(id, 1), false);
+  assert.deepEqual(src.calls, [], 'the unchanged stored manifest decides; nothing fetched');
+  const again = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') });
+  assert.deepEqual(again.removed, [], 'nothing left to delete');
+  assert.deepEqual(again.added, []);
+  assert.equal(await store.getItem(id), undefined);
+});
+
+test('an item deleted everywhere and gone from the Library is deleted here', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await syncLibrary(src, store);
+  src.list = [];
+  const kept = await syncLibrary(src, store);
+  assert.ok(await store.getItem(id), 'gone from the Library without a removal: kept');
+  assert.deepEqual(kept.removed, []);
+  const r = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') });
+  assert.deepEqual(r.removed, [id]);
+  assert.equal(await store.getItem(id), undefined);
+});
+
+test('a newer conversion brings a removed item back (revived), the same file added again', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  src.manifests[id] = rawManifest({ created: '2026-12-06T00:00:00Z' });
+  const r = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') });
+  assert.deepEqual(r.revived, [id]);
+  assert.deepEqual(r.added, [id]);
+  assert.equal((await store.getItem(id)).complete, true, 'downloaded as usual');
+  // A reconversion (converted) after the removal counts too; one at the same time does not.
+  src.manifests[id] = rawManifest({ created: '2026-12-01T00:00:00Z', converted: '2026-12-05T00:00:01Z' });
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  assert.deepEqual((await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') })).revived, [id]);
+  src.manifests[id] = rawManifest({ created: '2026-12-05T00:00:00Z' });
+  src.list = [{ id, manifestUpdated: 'v3' }];
+  const same = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z') });
+  assert.deepEqual(same.removed, [id]);
+  // Once the entry says removed: null again, it is an ordinary item.
+  src.list = [{ id, manifestUpdated: 'v4' }];
+  const back = await syncLibrary(src, store, { progress: removedProgress(id, '2026-12-05T00:00:00.000Z', { removed: null }) });
+  assert.deepEqual(back.added, [id]);
+  assert.deepEqual(back.revived, []);
+});
+
+// ---------------------------------------------------------------- downloads removed by hand
+
+test('an item whose downloads were removed is not downloaded by sync, only when opened', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await syncLibrary(src, store);
+  await store.deleteMedia(id);
+  await store.putItem({ ...(await store.getItem(id)), offloaded: true });
+  src.calls = [];
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, []);
+  // A reconversion keeps the flag: still nothing downloaded.
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  src.manifests[id] = rawManifest({ converted: '2026-12-09T00:00:00Z' });
+  await syncLibrary(src, store);
+  assert.deepEqual(src.calls, [`manifest ${id}`]);
+  assert.equal((await store.getItem(id)).offloaded, true);
+  // A fetch that is not the user opening the item leaves the flag alone.
+  await ensureMedia(src, store, id);
+  assert.equal((await store.getItem(id)).offloaded, true);
+  await store.deleteMedia(id);
+  await store.putItem({ ...(await store.getItem(id)), complete: false });
+  // Opening it brings it back and clears the flag.
+  src.calls = [];
+  await ensureMedia(src, store, id, { opened: true });
+  assert.equal((await store.getItem(id)).offloaded, false);
+  assert.equal((await store.getItem(id)).complete, true);
+  assert.deepEqual(src.calls, ['timing 1', 'timing 2', 'audio 1', 'audio 2']);
+});
+
+test('opening an item while its download runs still clears the offloaded flag', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await syncLibrary(src, store);
+  await store.deleteMedia(id);
+  await store.putItem({ ...(await store.getItem(id)), complete: false, offloaded: true });
+  const first = ensureMedia(src, store, id);
+  const opened = ensureMedia(src, store, id, { opened: true });
+  await Promise.all([first, opened]);
+  assert.equal((await store.getItem(id)).offloaded, false);
+});
+
+test('"Remove downloads" during a sync that is fetching a new manifest is not lost', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await syncLibrary(src, store);
+  assert.equal((await store.getItem(id)).complete, true);
+  src.list = [{ id, manifestUpdated: 'v2' }];
+  const getManifest = src.getManifest.bind(src);
+  src.getManifest = async (i) => {
+    // The user removes the downloads while the manifest is on its way.
+    await store.deleteMedia(i);
+    await store.putItem({ ...(await store.getItem(i)), complete: false, offloaded: true });
+    return getManifest(i);
+  };
+  src.calls = [];
+  await syncLibrary(src, store);
+  const item = await store.getItem(id);
+  assert.equal(item.offloaded, true);
+  assert.equal(item.complete, false);
+  assert.deepEqual(src.calls, [`manifest ${id}`], 'nothing downloaded again');
+});
+
+test('cancelDownload stops a running download at the next part and waits for it', async () => {
+  const src = new FakeSource();
+  const store = new MemoryStore();
+  const id = 'book-12345678';
+  await store.putItem({ id, manifest: parseManifest(rawManifest()), manifestUpdated: 'v1', addedAt: 'x', complete: false });
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const getAudio = src.getAudio.bind(src);
+  src.getAudio = async (i, part) => {
+    if (part === 1) await gate;
+    return getAudio(i, part);
+  };
+  const run = ensureMedia(src, store, id);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(isDownloading(id), true);
+  const stopped = cancelDownload(id);
+  release();
+  await stopped;
+  await assert.rejects(run, (e) => e.canceled === true);
+  assert.equal(isDownloading(id), false);
+  assert.equal(await store.hasAudio(id, 1), true, 'the part in flight finished');
+  assert.equal(await store.hasAudio(id, 2), false, 'nothing after it');
+  await cancelDownload('not-running'); // no-op
+});
+
+// ---------------------------------------------------------------- pronunciations (§2.7)
+
+test('syncPronunciations merges, and writes this device file only when it adds something', async () => {
+  const { setPronunciation, emptyPronunciations } = await import('../js/pronunciations.js');
+  const remote = setPronunciation(emptyPronunciations(), 'en', 'Mustang', 'mustang', new Date('2026-12-08T01:00:00Z')).state;
+  const src = {
+    writes: [],
+    async readPronunciations() {
+      return remote;
+    },
+    async writePronunciations(f) {
+      this.writes.push(f);
+    },
+  };
+  let local = emptyPronunciations();
+  const merged = await syncPronunciations(src, () => local);
+  assert.deepEqual(Object.keys(merged.entries), ['en:Mustang']);
+  assert.equal(src.writes.length, 0);
+  local = setPronunciation(merged, 'fr', 'Pléiade', 'play ad', new Date('2026-12-08T02:00:00Z')).state;
+  const again = await syncPronunciations(src, () => local);
+  assert.equal(src.writes.length, 1);
+  assert.deepEqual(Object.keys(again.entries).sort(), ['en:Mustang', 'fr:Pléiade']);
+  assert.deepEqual(await syncPronunciations({}, () => local), local, 'a source without pronunciations');
 });

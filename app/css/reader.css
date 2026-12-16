@@ -107,6 +107,12 @@ h4.reader__h {
 
 /* Padding gives the band some air; the equal negative margin keeps every line where it was,
    so moving the highlight never reflows the text. */
+/* Paused: a long press on a word opens "Fix pronunciation", so the iOS callout (Copy, Look Up)
+   would only cover the sheet. Text selection itself stays as it is. */
+.reader__text.is-fixable .reader__s {
+  -webkit-touch-callout: none;
+}
+
 .reader__s.is-current {
   background: var(--highlight);
   color: var(--highlight-fg);

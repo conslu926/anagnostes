@@ -1,8 +1,11 @@
 // Settings sheet (SPEC §5, ARCHITECTURE §1 ui/settings.js): Google account, storage used on this
-// device, theme, app version. Pure helpers first (node --test); DOM only inside createSettings.
+// device, pronunciation fixes (§2.7), theme, app version. Pure helpers first (node --test); DOM
+// only inside createSettings.
 
 import { openSheet, h } from './controls.js';
 import { APP_VERSION } from '../config.js';
+import { listPronunciations } from '../pronunciations.js';
+import { openPronunciationSheet } from './pronounce.js';
 
 const THEME_KEY = 'anagnostes.theme';
 
@@ -86,6 +89,13 @@ export function signInFailure(reason) {
   }
 }
 
+export const NO_PRONUNCIATIONS = 'No fixes yet. Pause, then long-press a word in the text to fix how it is read.';
+
+/** "EN" / "FR": the small language mark on a pronunciation row. */
+export function langMark(lang) {
+  return String(lang ?? '').toUpperCase();
+}
+
 /** Shown only with Google Drive: the local test library has no Drive copy to fall back on. */
 export const CLEANUP_NOTE = 'Items finished more than 7 days ago are removed from this device; they stay in Drive.';
 
@@ -98,11 +108,18 @@ export const CLEANUP_NOTE = 'Items finished more than 7 days ago are removed fro
  *   auth: null|{status: () => {signedIn:boolean, email:string|null, reason?:string|null},
  *     getAccessToken: (o:{interactive:boolean}) => Promise<string|null>, signOut: () => void,
  *     onAuthChange: (fn: Function) => () => void},
- *   applyTheme: () => void, storage?: Storage, version?: string}} deps
- *   `auth` is null when the app uses the local test library.
+ *   applyTheme: () => void, storage?: Storage, version?: string,
+ *   pronunciations?: {read: () => import('../pronunciations.js').PronunciationsFile,
+ *     update: (fn: Function) => void}}} deps
+ *   `auth` is null when the app uses the local test library. `pronunciations` (main.js keeps,
+ *   stores and syncs them) adds the Pronunciations list: tap a row to edit or delete it.
  * @returns {{open(): void, close(): void, destroy(): void}}
  */
-export function createSettings(button, host, { store, auth, applyTheme, storage = safeLocalStorage(), version = APP_VERSION }) {
+export function createSettings(
+  button,
+  host,
+  { store, auth, applyTheme, storage = safeLocalStorage(), version = APP_VERSION, pronunciations = null },
+) {
   const doc = button.ownerDocument;
   const ac = new AbortController();
   let closeSheet = null;
@@ -180,9 +197,45 @@ export function createSettings(button, host, { store, auth, applyTheme, storage 
     });
     themeRow.append(...themeBtns);
 
+    // -- pronunciations
+    let pronSection = null;
+    if (pronunciations) {
+      // Editing opens its own sheet (one at a time); Settings comes back after Save, Delete or Done.
+      const edit = (p) => {
+        openPronunciationSheet(host, {
+          written: p?.written ?? '',
+          lang: p?.lang ?? 'en',
+          pronunciations,
+          onDone: () => open(),
+        });
+      };
+      const fixes = listPronunciations(pronunciations.read());
+      const list = h(
+        doc,
+        'ul',
+        { class: 'settings-pron-list', role: 'list' },
+        fixes.map((p) => {
+          const b = h(doc, 'button', { type: 'button', class: 'settings-pron', 'aria-label': `Edit the fix for ${p.written}` }, [
+            h(doc, 'span', { class: 'settings-pron-written', text: p.written }),
+            h(doc, 'span', { class: 'settings-pron-say', text: p.say }),
+            h(doc, 'span', { class: 'settings-pron-lang', text: langMark(p.lang) }),
+          ]);
+          b.addEventListener('click', () => edit(p));
+          return h(doc, 'li', { class: 'settings-pron-li' }, [b]);
+        }),
+      );
+      const add = h(doc, 'button', { type: 'button', class: 'btn', text: 'Add a fix' });
+      add.addEventListener('click', () => edit(null));
+      pronSection = section('Pronunciations', [
+        fixes.length ? list : h(doc, 'p', { class: 'settings-note', text: NO_PRONUNCIATIONS }),
+        h(doc, 'div', { class: 'settings-actions' }, [add]),
+      ]);
+    }
+
     const content = h(doc, 'div', { class: 'settings' }, [
       section('Google account', [accountText, h(doc, 'div', { class: 'settings-actions' }, [signInBtn, signOutBtn]), accountMsg]),
       section('Storage', [usage, count, auth ? h(doc, 'p', { class: 'settings-note', text: CLEANUP_NOTE }) : null]),
+      pronSection,
       section('Theme', [themeRow]),
       section('About', [h(doc, 'p', { class: 'settings-text', text: `Anagnostes ${version}` })]),
     ]);

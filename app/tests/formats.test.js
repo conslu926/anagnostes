@@ -142,3 +142,34 @@ test('worker status parses, and tolerates odd fields (§2.6)', () => {
   assert.throws(() => parseWorkerStatus('[]'), FormatError);
   assert.throws(() => parseWorkerStatus('{'), FormatError);
 });
+
+test('parts[].hash (§2.1 "Part hash"): 16 hex kept (lowercased), anything else dropped to null', () => {
+  const m = rawManifest();
+  m.parts[0].hash = '0123456789ABCDEF';
+  m.parts[1].hash = 'not-a-hash';
+  const p = parseManifest(m);
+  assert.equal(p.parts[0].hash, '0123456789abcdef');
+  assert.equal(p.parts[1].hash, null);
+  assert.equal(parseManifest(rawManifest()).parts[0].hash, null, 'absent: null');
+  for (const bad of ['0123456789abcde', '0123456789abcdef0', 123, null, 'g123456789abcdef']) {
+    const x = rawManifest();
+    x.parts[0].hash = bad;
+    assert.equal(parseManifest(x).parts[0].hash, null, String(bad));
+  }
+});
+
+test('progress `removed` (§2.4): a valid time is kept, null kept as written, anything else dropped', () => {
+  const entry = (removed) => ({ part: 1, sentence: 0, offset: 0, speed: 1, updated: '2026-12-08T00:00:00Z', device: 'x', removed });
+  const p = parseProgress({
+    items: {
+      a: entry('2026-12-08T00:00:00Z'),
+      b: entry(null),
+      c: entry('yesterday'),
+      d: { part: 1, updated: '2026-12-08T00:00:00Z' },
+    },
+  });
+  assert.equal(p.items.a.removed, '2026-12-08T00:00:00Z');
+  assert.equal(p.items.b.removed, null);
+  assert.equal('removed' in p.items.c, false);
+  assert.equal('removed' in p.items.d, false);
+});

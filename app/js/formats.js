@@ -54,7 +54,9 @@ function oneOf(obj, key, allowed, where) {
 }
 
 /**
- * @typedef {{index:number,title:string,audio:string,timing:string,duration:number,start:number}} Part
+ * @typedef {{index:number,title:string,audio:string,timing:string,duration:number,start:number,
+ *   hash:string|null}} Part
+ *   `hash` (§2.1 "Part hash"): 16 lowercase hex, or null when the worker wrote none (or a bad one).
  * @typedef {{title:string,level:number,part:number,sentence:number}} TocEntry
  * @typedef {{id:string,title:string,author:string|null,type:'book'|'article',language:string,
  *   created:string,converted:string|null,engine:string,voice:string,
@@ -110,6 +112,8 @@ export function parseManifest(json) {
       timing: str(p, 'timing', w),
       duration,
       start,
+      // Optional; a bad value is dropped (reads as "different", §2.3) rather than hiding the item.
+      hash: typeof p.hash === 'string' && /^[0-9a-f]{16}$/i.test(p.hash) ? p.hash.toLowerCase() : null,
     });
     start += duration;
   });
@@ -186,7 +190,9 @@ export function parseTiming(json) {
 
 /**
  * @typedef {{part:number,sentence:number,offset:number,speed:number,finishedAt:string|null,
- *   updated:string,device:string}} ProgressEntry
+ *   updated:string,device:string,removed?:string|null}} ProgressEntry
+ *   `removed` (§2.4 "Removed items"): an ISO time when the item was deleted everywhere; null or
+ *   absent when not (null is kept as written; an invalid value is dropped).
  * @typedef {{version:1, items:Object<string,ProgressEntry>}} ProgressFile
  */
 
@@ -223,6 +229,12 @@ function normalizeEntry(e) {
       typeof e.finishedAt === 'string' && !Number.isNaN(Date.parse(e.finishedAt)) ? e.finishedAt : null,
     updated: e.updated,
     device: typeof e.device === 'string' ? e.device : 'unknown',
+    // `removed: null` (brought back by a newer conversion) is kept as written; it reads as absent.
+    ...(typeof e.removed === 'string' && !Number.isNaN(Date.parse(e.removed))
+      ? { removed: e.removed }
+      : e.removed === null
+        ? { removed: null }
+        : {}),
   };
 }
 

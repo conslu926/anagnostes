@@ -8,11 +8,13 @@
 import { parseManifest } from './formats.js';
 import { Timeline } from './timeline.js';
 import { Player, unlockAudio } from './player.js';
-import { LocalProgress, makeEntry } from './progress.js';
+import { LocalProgress, makeEntry, removedEntry, revivedEntry } from './progress.js';
 import {
   syncLibrary,
   syncProgress,
   syncShelves,
+  syncPronunciations,
+  cancelDownload,
   endOfParts,
   workerAhead,
   workerAheadKey,
@@ -48,9 +50,12 @@ import { createReader } from './ui/reader.js';
 import { createToc } from './ui/toc.js';
 import { createControls } from './ui/controls.js';
 import { createUpload } from './ui/upload.js';
-import { createSettings } from './ui/settings.js';
+import { createSettings, signInFailure } from './ui/settings.js';
 import { openItemMenu } from './ui/shelves.js';
+import { openRemoveSheet, deleteBlockedReason, rereadBlocked, deleteErrorMessage } from './ui/remove.js';
+import { openPronunciationSheet } from './ui/pronounce.js';
 import { emptyShelves, mergeShelves, parseShelves } from './shelves.js';
+import { emptyPronunciations, mergePronunciations, parsePronunciations, langOf, chaptersWith } from './pronunciations.js';
 import { convertingInfo, convertingLabel, rememberInboxItem, pruneInboxItems } from './ui/library.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -65,6 +70,8 @@ const SAVE_LOCAL_MS = 2000;
 const SYNC_PROGRESS_MS = 15000;
 // Shelf changes reach Drive this long after the last one (several taps, one write).
 const SYNC_SHELVES_MS = 2000;
+// Pronunciation fixes likewise (§2.7).
+const SYNC_PRONUNCIATIONS_MS = 2000;
 // The PC's status file is read this often while the library is on screen (§2.6).
 const STATUS_POLL_MS = 30000;
 
@@ -84,6 +91,9 @@ const app = {
   shelves: emptyShelves(), // this device's merged copy of the shelves (§2.5)
   shelvesTimer: null,
   shelvesRun: Promise.resolve(), // shelf syncs, one at a time
+  pronunciations: emptyPronunciations(), // this device's merged copy of the fixes (§2.7)
+  pronunciationsTimer: null,
+  pronunciationsRun: Promise.resolve(), // pronunciation syncs, one at a time
   inboxItems: {}, // Inbox display name -> Library item it became (from the PC status)
   aheadSynced: null, // workerAheadKey of the last sync workerAhead asked for
   workerStatus: null, // last state/worker-status.json (§2.6), or null
@@ -302,12 +312,19 @@ async function runSync() {
       // meantime must not be compared against a stale copy of the other devices' progress.
       try {
         await syncProgress(app.source, app.progress);
+        // An open item another device deleted: close it now, before a periodic save can write
+        // over the tombstone during the rest of this sync (the library sync then drops it).
+        if (app.session && app.progress.get(app.session.id)?.removed) {
+          leaveItem(app.session.id, { save: false });
+          toast('That item was deleted on another device.', 6000);
+        }
         adoptRemotePosition();
       } catch (e) {
         if (e?.auth || e?.code === 'no-layout') throw e; // the library sync would fail the same way
         console.warn('progress sync failed', e);
       }
       await runShelvesSync();
+      await runPronunciationsSync();
       // "Waiting for PC" and the PC's status before media downloads, which can take minutes.
       await Promise.all([refreshInbox(), refreshWorkerStatus()]);
       app.library?.refresh();
@@ -318,6 +335,7 @@ async function runSync() {
           if (id && id === app.session?.id) checkGrowth(app.session);
         },
       });
+      afterRemovals(result);
       if (result.quotaExceeded) {
         toast('This device is out of storage. Finished items are removed after 7 days; free space to download more.', 8000);
       } else if (result.failed.some((f) => f.error?.auth)) {
@@ -385,6 +403,218 @@ async function shelvesSyncNow({ quiet = false } = {}) {
     if (!quiet && (e?.auth || e?.code === 'no-layout')) throw e;
     console.warn('shelves sync failed', e);
   }
+}
+
+// ---- pronunciation fixes (§2.7) ----------------------------------------------------------------
+const pronunciationsApi = {
+  read: () => app.pronunciations,
+  /** Apply a local change: keep it on the device and send it to Drive soon. */
+  update(fn) {
+    const next = fn(app.pronunciations, new Date());
+    if (!next || next === app.pronunciations) return;
+    app.pronunciations = next;
+    savePronunciationsLocally();
+    clearTimeout(app.pronunciationsTimer);
+    app.pronunciationsTimer = setTimeout(() => {
+      runPronunciationsSync({ quiet: true });
+    }, SYNC_PRONUNCIATIONS_MS);
+  },
+};
+
+function savePronunciationsLocally() {
+  app.store?.putPronunciations(app.pronunciations).catch((e) => console.warn('pronunciations not kept', e));
+}
+
+/** Like runShelvesSync: merge every device's file with ours, write ours when it adds something. */
+function runPronunciationsSync(opts) {
+  const run = app.pronunciationsRun.then(() => pronunciationsSyncNow(opts));
+  app.pronunciationsRun = run.catch(() => {});
+  return run;
+}
+
+/** `strict`: every failure (no token, offline, a failed write) is thrown, for the re-read. */
+async function pronunciationsSyncNow({ quiet = false, strict = false } = {}) {
+  try {
+    if (isDrive() && !(await getAccessToken({ interactive: false }))) {
+      if (strict) throw Object.assign(new Error('not signed in'), { auth: true });
+      return;
+    }
+    const merged = await syncPronunciations(app.source, () => app.pronunciations);
+    app.pronunciations = mergePronunciations(app.pronunciations, merged);
+    savePronunciationsLocally();
+  } catch (e) {
+    if (strict || (!quiet && (e?.auth || e?.code === 'no-layout'))) throw e;
+    console.warn('pronunciations sync failed', e);
+  }
+}
+
+/**
+ * Long press on a word in the reader: the "Fix pronunciation" sheet for the open item, with the
+ * count of chapters (parts) whose text has the written form and the offer to re-read them.
+ */
+function openFixSheet(session, word) {
+  if (app.session !== session) return;
+  const { id, manifest, timeline } = session;
+  openPronunciationSheet($('#sheet-host'), {
+    written: word,
+    lang: langOf(manifest.language) ?? 'en',
+    pronunciations: pronunciationsApi,
+    // The open item's timings are all loaded (loadTimeline), so this scans the stored text.
+    countChapters: (written) => chaptersWith(manifest.parts.map((p) => ({ index: p.index, timing: timeline.timing(p.index) })), written),
+    rereadBlocked: isDrive() ? rereadBlocked(manifest, app.workerStatus, id) : 'Re-reading needs Google Drive.',
+    onReread: () => requestReread(id),
+  });
+}
+
+/**
+ * Ask the PC to convert the item again with its current engine and voice (§2.7 "Re-reading with
+ * fixes"); unchanged parts are reused by hash. Called synchronously in the tap: without a token,
+ * Google's sign-in opens here. The fixes are written to Drive first, so the PC's job sees them.
+ * @returns {Promise<{ok:boolean, message?:string}>}
+ */
+function requestReread(id) {
+  if (!isDrive()) return Promise.resolve({ ok: false, message: 'Re-reading needs Google Drive.' });
+  const token = getAccessToken({ interactive: true }); // nothing awaited before this (iOS)
+  return (async () => {
+    if (!(await token)) return { ok: false, message: signInFailure(authStatus().reason) || 'Sign in to Google first.' };
+    const item = await app.store.getItem(id).catch(() => null);
+    const m = item?.manifest;
+    if (!m) return { ok: false, message: 'This item is no longer on this device.' };
+    const blocked = rereadBlocked(m, app.workerStatus, id);
+    if (blocked) return { ok: false, message: blocked };
+    if (m.engine !== 'simple' && m.engine !== 'expressive') {
+      return { ok: false, message: 'This item does not say which voice engine read it, so it cannot be re-read from here.' };
+    }
+    // The fix must be on Drive before the PC's job starts; if it is not, no re-read is sent.
+    try {
+      clearTimeout(app.pronunciationsTimer);
+      await runPronunciationsSync({ strict: true });
+    } catch (e) {
+      console.warn('pronunciations not written; no re-read sent', e);
+      if (e?.auth) return { ok: false, message: 'Sign in to Google first. The fix is saved on this phone.' };
+      return { ok: false, message: 'Could not save the fix to Google Drive, so nothing was re-read. Try again when you are online.' };
+    }
+    try {
+      await app.source.requestReconvert(id, m.engine, m.voice);
+    } catch (e) {
+      console.warn('re-read request failed', e);
+      if (e?.auth) return { ok: false, message: 'Sign in to Google first.' };
+      return { ok: false, message: 'Could not reach Google Drive. Try again when you are online.' };
+    }
+    toast('The PC will re-read only the chapters with this word. The current version stays playable until then.', 8000);
+    refreshInbox().then(() => app.library?.refresh());
+    return { ok: true };
+  })();
+}
+
+// ---- removing items (§2.4 "Removed items") ------------------------------------------------------
+/** The "Remove…" sheet of an item (tile and player "⋯" menus). */
+async function openRemove(id) {
+  let item;
+  try {
+    item = await app.store.getItem(id);
+  } catch (e) {
+    console.warn(e);
+  }
+  if (!item?.manifest) return;
+  const m = item.manifest;
+  openRemoveSheet($('#sheet-host'), {
+    title: m.title,
+    getBytes: () => app.store.mediaBytes(id),
+    getEstimate: () => app.store.estimate(),
+    blocked: deleteBlockedReason(m, app.workerStatus, id),
+    unsupported: app.source.canDeleteItems ? null : 'Needs Google Drive: the local test library is read-only.',
+    onRemoveDownloads: () => removeDownloads(id, m.title),
+    onDeleteEverywhere: () => deleteEverywhere(id, m.title),
+  });
+}
+
+/**
+ * Leave the player when it shows this item (its media is about to go). `save: false` when the
+ * item was deleted everywhere: a last position written now would beat the tombstone.
+ */
+function leaveItem(id, { save = true } = {}) {
+  if (app.session?.id !== id && !(app.opening && app.lastOpened === id)) return;
+  closeItem({ save });
+  location.hash = app.libraryRoute || '#/';
+}
+
+/** "Remove downloads from this phone": media goes, the tile stays and downloads when opened. */
+async function removeDownloads(id, title) {
+  leaveItem(id);
+  await cancelDownload(id);
+  await app.store.deleteMedia(id);
+  const item = await app.store.getItem(id);
+  if (item) await app.store.putItem({ ...item, complete: false, offloaded: true });
+  app.library?.refresh();
+  toast(`Removed the downloads of “${title}”. It downloads again when you open it.`, 6000);
+}
+
+/**
+ * "Delete everywhere": the Library folder in Drive (permanently), then the progress tombstone
+ * (other devices delete their copies when they sync) and everything on this device. Called
+ * synchronously in the confirm tap: without a token, Google's sign-in opens here.
+ * @returns {Promise<{ok:boolean, message?:string}>}
+ */
+function deleteEverywhere(id, title) {
+  if (!app.source.canDeleteItems) {
+    return Promise.resolve({ ok: false, message: 'Needs Google Drive: the local test library is read-only.' });
+  }
+  const token = getAccessToken({ interactive: true }); // nothing awaited before this (iOS)
+  return (async () => {
+    if (!(await token)) return { ok: false, message: signInFailure(authStatus().reason) || 'Sign in to Google to delete it.' };
+    // The PC may have started on it since the sheet opened.
+    await refreshWorkerStatus();
+    const item = await app.store.getItem(id).catch(() => null);
+    const blocked = deleteBlockedReason(item?.manifest, app.workerStatus, id);
+    if (blocked) return { ok: false, message: blocked };
+    let serverTime = null;
+    try {
+      ({ serverTime = null } = (await app.source.deleteItem(id)) ?? {}); // already gone counts as deleted
+    } catch (e) {
+      if (e?.status !== 404) {
+        console.warn('delete failed', e);
+        if (e?.auth) promptSignIn();
+        return { ok: false, message: deleteErrorMessage(e) };
+      }
+    }
+    leaveItem(id, { save: false });
+    // Stamped with Drive's clock when it gave one, so a phone clock that is off does not decide.
+    const at = Date.parse(serverTime ?? '');
+    app.progress.set(id, removedEntry(app.progress.get(id), DEVICE, new Date(Number.isNaN(at) ? Date.now() : at)));
+    try {
+      await cancelDownload(id);
+      await app.store.deleteItem(id);
+    } catch (e) {
+      console.warn('local copy not deleted; the next sync tries again', e);
+    }
+    app.library?.refresh();
+    syncProgress(app.source, app.progress).catch((e) => console.warn('progress sync failed', e));
+    toast(`Deleted “${title}” from Drive and every device.`, 6000);
+    return { ok: true };
+  })();
+}
+
+/**
+ * After a library sync: items another device deleted everywhere are gone from this one (leave
+ * the player if it showed one); items brought back by a newer conversion get `removed: null`.
+ */
+function afterRemovals(result) {
+  for (const id of result.removed ?? []) {
+    if (app.session?.id === id) {
+      leaveItem(id, { save: false });
+      toast('That item was deleted on another device.', 6000);
+    }
+  }
+  let revived = false;
+  for (const id of result.revived ?? []) {
+    const e = app.progress.get(id);
+    if (e?.removed) {
+      app.progress.set(id, revivedEntry(e, DEVICE));
+      revived = true;
+    }
+  }
+  if (revived) syncProgress(app.source, app.progress).catch((e) => console.warn('progress sync failed', e));
 }
 
 // ---- PC status (§2.6) --------------------------------------------------------------------------
@@ -562,9 +792,10 @@ async function openItem(id) {
   const coverBlob = manifest.cover ? app.store.getCover(id).catch(() => null) : Promise.resolve(null);
   // Items cleaned after 7 days (or still downloading) fetch their media in the background.
   if (!item.complete) {
-    ensureMedia(app.source, app.store, id).then(
+    ensureMedia(app.source, app.store, id, { opened: true }).then(
       () => app.library?.refresh(),
       (e) => {
+        if (e?.canceled) return; // removed meanwhile
         console.warn('download failed', id, e);
         if (isQuotaError(e)) toast('This device is out of storage.', 6000);
         else handleDriveError(e);
@@ -629,7 +860,7 @@ async function openItem(id) {
 
   const ctx = { manifest, timeline, player };
   const ui = [
-    createReader($('#reader'), ctx),
+    createReader($('#reader'), { ...ctx, onWordPress: (word) => openFixSheet(app.session, word) }),
     createToc($('#btn-toc'), $('#sheet-host'), ctx),
     createControls($('#controls'), $('#sheet-host'), ctx),
   ];
@@ -657,7 +888,13 @@ async function openItem(id) {
 
   /** @param {{remote?: false|'soon'|'now'}} [opts] */
   const save = ({ remote = false } = {}) => {
-    if (app.session !== session || !session.touched || !player.part) return;
+    if (app.session !== session || session.discarded || !session.touched || !player.part) return;
+    // Deleted everywhere (here or merged in from another device): a position written now would
+    // be newer than the tombstone and bring the item back on every device.
+    if (app.progress.get(id)?.removed) {
+      session.discarded = true;
+      return;
+    }
     const e = makeEntry(
       {
         part: player.part,
@@ -848,11 +1085,14 @@ function scheduleProgressSync(session, delay) {
   }, delay);
 }
 
-function closeItem() {
+/** `save: false` drops the last position (the item was deleted everywhere). */
+function closeItem({ save = true } = {}) {
   const s = app.session;
   app.opening = null;
   if (!s) return;
-  s.save?.({ remote: 'now' });
+  // Not saving also covers the pause event the player sends while it is torn down.
+  if (save) s.save?.({ remote: 'now' });
+  else s.discarded = true;
   clearTimeout(s.saveTimer);
   stopWaiting(s);
   for (const part of s.ui) {
@@ -921,7 +1161,7 @@ function mountLibraryHeader() {
   const settings = $('#btn-settings');
   if (settings) {
     settings.hidden = false;
-    createSettings(settings, host, { store: app.store, auth: app.auth, applyTheme });
+    createSettings(settings, host, { store: app.store, auth: app.auth, applyTheme, pronunciations: pronunciationsApi });
   }
   if (isDrive()) {
     $('#btn-signin')?.addEventListener('click', onSignInTap);
@@ -978,6 +1218,12 @@ async function boot() {
   } catch {
     /* none kept yet: they come with the first sync */
   }
+  try {
+    const saved = await app.store.getPronunciations();
+    if (saved) app.pronunciations = parsePronunciations(saved);
+  } catch {
+    /* none kept yet: they come with the first sync */
+  }
   if (isDrive()) {
     try {
       const saved = await app.store.getMeta('inbox');
@@ -1008,6 +1254,7 @@ async function boot() {
       location.hash = '#/';
     },
     host: $('#sheet-host'),
+    onRemove: (id) => openRemove(id),
   });
   mountLibraryHeader();
   $('#btn-back')?.addEventListener('click', () => {
@@ -1015,7 +1262,14 @@ async function boot() {
   });
   $('#btn-item-more')?.addEventListener('click', () => {
     const s = app.session;
-    if (s) openItemMenu($('#sheet-host'), { itemId: s.id, itemTitle: s.manifest.title, shelves: shelvesApi });
+    if (s) {
+      openItemMenu($('#sheet-host'), {
+        itemId: s.id,
+        itemTitle: s.manifest.title,
+        shelves: shelvesApi,
+        onRemove: () => openRemove(s.id),
+      });
+    }
   });
   window.addEventListener('hashchange', route);
   document.addEventListener('keydown', onKey);

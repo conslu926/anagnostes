@@ -245,3 +245,29 @@ test('about returns the user', async () => {
   assert.deepEqual(await drive.about(), { emailAddress: 'a@b.c', displayName: 'A' });
   assert.match(decodeURIComponent(fetch.calls[0].url), /fields=user\(emailAddress,displayName\)/);
 });
+
+test('deleteFile sends DELETE files/<id>; a 404 comes back as status 404; network failures are retried', async () => {
+  const { drive, fetch } = makeDrive([() => new Response(null, { status: 204 })]);
+  assert.deepEqual(await drive.deleteFile('fold er'), { serverTime: null }, 'no Date header: no server time');
+  assert.equal(fetch.calls[0].method, 'DELETE');
+  assert.equal(fetch.calls[0].url, 'https://www.googleapis.com/drive/v3/files/fold%20er');
+  const gone = makeDrive([() => json({ error: { message: 'File not found' } }, 404)]);
+  await assert.rejects(gone.drive.deleteFile('x'), (e) => e.status === 404);
+  const flaky = makeDrive([
+    () => {
+      throw new TypeError('offline');
+    },
+    () => new Response(null, { status: 204 }),
+  ]);
+  await flaky.drive.deleteFile('x');
+  assert.equal(flaky.fetch.calls.length, 2);
+  const denied = makeDrive([() => json({ error: { message: 'Insufficient permissions', errors: [{ reason: 'insufficientFilePermissions' }] } }, 403)]);
+  await assert.rejects(denied.drive.deleteFile('x'), (e) => e.status === 403);
+});
+
+test("deleteFile returns Drive's clock from the Date header (for the removed tombstone)", async () => {
+  const dated = makeDrive([() => new Response(null, { status: 204, headers: { Date: 'Tue, 08 Dec 2026 12:00:00 GMT' } })]);
+  assert.deepEqual(await dated.drive.deleteFile('x'), { serverTime: '2026-12-08T12:00:00.000Z' });
+  const junk = makeDrive([() => new Response(null, { status: 204, headers: { Date: 'soon' } })]);
+  assert.deepEqual(await junk.drive.deleteFile('x'), { serverTime: null });
+});

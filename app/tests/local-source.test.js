@@ -48,3 +48,15 @@ test('LocalFolderSource: shelves stay on the device; worker status is optional',
   const none = new LocalFolderSource('http://test/other/', { fetch: server({}).fetch, storage });
   assert.equal(await none.readWorkerStatus(), null);
 });
+
+test('LocalFolderSource: pronunciations stay on the device; deleting is not supported', async () => {
+  const storage = new MemoryStorage();
+  const { fetch } = server({});
+  const s = new LocalFolderSource('http://test/lib/', { fetch, storage });
+  assert.deepEqual(await s.readPronunciations(), { version: 1, entries: {} });
+  const file = { version: 1, entries: { 'fr:Pléiade': { say: 'play ad', updated: '2026-12-08T00:00:00.000Z', deleted: false } } };
+  await s.writePronunciations(file);
+  assert.deepEqual(await new LocalFolderSource('http://test/lib/', { fetch, storage }).readPronunciations(), file);
+  assert.equal(s.canDeleteItems, false);
+  await assert.rejects(s.deleteItem('x'), (e) => e.code === 'unsupported');
+});

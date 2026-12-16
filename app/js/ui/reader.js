@@ -1,6 +1,7 @@
 // Reader view (ARCHITECTURE §4.6): the text of the current part, the playing sentence
 // highlighted and kept in view, tap a sentence to jump there. Footnotes are shown dimmed and
-// are never highlighted or tappable.
+// are never highlighted or tappable. While paused, a long press on a word asks to fix how it is
+// pronounced (`onWordPress`); while playing nothing but the browser handles a long press.
 //
 // The pure helpers at the top have no DOM access so node --test can cover them; nothing here
 // touches `document` until createReader() is called.
@@ -173,6 +174,39 @@ export function needsSettle(target, scrollTop, tolerance = SETTLE_PX) {
   return target !== null && Math.abs(target - scrollTop) > tolerance;
 }
 
+/** A long press on a word (paused only) opens "Fix pronunciation"; same timing as the tiles. */
+export const LONG_PRESS_MS = 550;
+export const MOVE_CANCEL_PX = 10;
+/** A native selection made during a press at least this old counts as the long press (iOS). */
+export const NATIVE_PRESS_MS = 350;
+
+const WORD_CHAR = /[\p{L}\p{N}\p{M}'’-]/u;
+// French elision: "l’abbaye" -> "abbaye", "qu’il" -> "il".
+const ELISION = /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu)['’](?=\p{L})/iu;
+
+/**
+ * The word around a caret offset in a text node's text: letters, digits, apostrophes and
+ * hyphens inside a word; leading and trailing apostrophes/hyphens dropped. A caret just after a
+ * word belongs to that word. French items also drop an elided article ("l’", "qu’").
+ * @param {string} text
+ * @param {number} offset
+ * @param {string} [lang]
+ * @returns {string} '' when the caret is not on a word
+ */
+export function wordAt(text, offset, lang = '') {
+  const s = String(text ?? '');
+  let i = Math.max(0, Math.min(Number.isFinite(offset) ? Math.floor(offset) : 0, s.length));
+  if ((i >= s.length || !WORD_CHAR.test(s[i])) && i > 0 && WORD_CHAR.test(s[i - 1])) i--;
+  if (i >= s.length || !WORD_CHAR.test(s[i])) return '';
+  let a = i;
+  let b = i + 1;
+  while (a > 0 && WORD_CHAR.test(s[a - 1])) a--;
+  while (b < s.length && WORD_CHAR.test(s[b])) b++;
+  let word = s.slice(a, b).replace(/^['’-]+|['’-]+$/g, '');
+  if (String(lang).toLowerCase().startsWith('fr')) word = word.replace(ELISION, '');
+  return word;
+}
+
 // Keys that scroll a focused scroll container.
 const SCROLL_KEYS = new Set([
   'ArrowUp',
@@ -189,10 +223,11 @@ const SCROLL_KEYS = new Set([
  * Mount the reader in `root`.
  * @param {HTMLElement} root
  * @param {{manifest: import('../formats.js').Manifest, timeline: import('../timeline.js').Timeline,
- *   player: import('../player.js').Player}} o
+ *   player: import('../player.js').Player, onWordPress?: (word:string) => void}} o
+ *   `onWordPress`: a long press on a word while paused (omit it to keep long presses native).
  * @returns {{destroy(): void}}
  */
-export function createReader(root, { manifest, timeline, player }) {
+export function createReader(root, { manifest, timeline, player, onWordPress = null }) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const now = () => (win?.performance ? win.performance.now() : Date.now());
@@ -415,6 +450,11 @@ export function createReader(root, { manifest, timeline, player }) {
     if (e.target === scroller && e.pointerType === 'mouse') pauseFollowing();
   };
   const onClick = (e) => {
+    // A keyboard or VoiceOver activation (detail 0) is never the end of a long press.
+    if (suppressClick && e.detail !== 0) {
+      suppressClick = false;
+      return;
+    }
     const sel = win?.getSelection?.();
     // A tap that dismisses a selection, or a drag that made one, is not a jump.
     if (selectionAtDown || (sel && !sel.isCollapsed)) {
@@ -433,6 +473,83 @@ export function createReader(root, { manifest, timeline, player }) {
     resumeFollowing();
   };
 
+  // ---- long press on a word (paused only) -------------------------------------------------------
+  // While playing nothing is done with a press, so the browser's own long press (text selection)
+  // is untouched; the iOS callout is suppressed on the text only while a long press is ours.
+  let press = null;
+  let suppressClick = false;
+  const fixable = () => typeof onWordPress === 'function' && !player.playing;
+  const markFixable = () => article.classList.toggle('is-fixable', fixable());
+  const cancelPress = () => {
+    if (press) clearTimeout(press.timer);
+    press = null;
+  };
+
+  /** The word under a point, through the caret APIs (Safari has caretRangeFromPoint). */
+  function wordUnder(x, y) {
+    let node = null;
+    let offset = 0;
+    try {
+      if (typeof doc.caretPositionFromPoint === 'function') {
+        const p = doc.caretPositionFromPoint(x, y);
+        node = p?.offsetNode ?? null;
+        offset = p?.offset ?? 0;
+      } else if (typeof doc.caretRangeFromPoint === 'function') {
+        const r = doc.caretRangeFromPoint(x, y);
+        node = r?.startContainer ?? null;
+        offset = r?.startOffset ?? 0;
+      }
+    } catch {
+      return '';
+    }
+    if (!node || node.nodeType !== 3 || !article.contains(node)) return '';
+    if (!node.parentElement?.closest?.('.reader__s')) return '';
+    return wordAt(node.data, offset, manifest.language);
+  }
+
+  /** A short selection inside the text (what iOS selected under the finger), else ''. */
+  function selectedWord() {
+    const sel = win?.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.anchorNode || !article.contains(sel.anchorNode)) return '';
+    const text = String(sel.toString()).trim();
+    return text && text.length <= 60 && !/\n/.test(text) ? text : '';
+  }
+
+  function firePress(x, y, { native = false } = {}) {
+    cancelPress();
+    if (!fixable()) return;
+    const word = wordUnder(x, y) || (native ? selectedWord() : '');
+    if (!word) return;
+    suppressClick = true; // the click that ends this press; cleared by the next press
+    // The sheet is modal: a selection left behind it would only confuse.
+    win?.getSelection?.()?.removeAllRanges?.();
+    onWordPress(word);
+  }
+
+  const onPressStart = (e) => {
+    suppressClick = false;
+    cancelPress();
+    if (!fixable() || (e.button ?? 0) > 0) return;
+    const span = e.target instanceof win.Element ? e.target.closest('.reader__s') : null;
+    if (!span || !article.contains(span)) return;
+    const x = e.clientX;
+    const y = e.clientY;
+    press = { x, y, at: now(), timer: setTimeout(() => firePress(x, y), LONG_PRESS_MS) };
+  };
+  const onPressMove = (e) => {
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE_CANCEL_PX) cancelPress();
+  };
+  // iOS may take the press over for its own text selection (pointercancel): a press that old
+  // with a fresh selection in the text is still a long press.
+  const onPressCancel = () => {
+    if (press && now() - press.at >= NATIVE_PRESS_MS && selectedWord()) firePress(press.x, press.y, { native: true });
+    else cancelPress();
+  };
+  const onStateChange = () => {
+    if (player.playing) cancelPress();
+    markFixable();
+  };
+
   player.addEventListener('position', onPosition);
   player.addEventListener('partchange', onPartChange);
   player.addEventListener('seek', onSeek);
@@ -443,6 +560,14 @@ export function createReader(root, { manifest, timeline, player }) {
   root.addEventListener('pointerdown', onPointerDown);
   root.addEventListener('click', onClick);
   back.addEventListener('click', onBack);
+  if (onWordPress) {
+    article.addEventListener('pointerdown', onPressStart);
+    article.addEventListener('pointermove', onPressMove);
+    article.addEventListener('pointerup', cancelPress);
+    article.addEventListener('pointercancel', onPressCancel);
+    player.addEventListener('statechange', onStateChange);
+    markFixable();
+  }
 
   // The player may already be open (normal case) or open later (partchange then renders).
   if (player.part) show(player.part, player.sentence, { instant: true });
@@ -461,6 +586,12 @@ export function createReader(root, { manifest, timeline, player }) {
       root.removeEventListener('pointerdown', onPointerDown);
       root.removeEventListener('click', onClick);
       back.removeEventListener('click', onBack);
+      cancelPress();
+      article.removeEventListener('pointerdown', onPressStart);
+      article.removeEventListener('pointermove', onPressMove);
+      article.removeEventListener('pointerup', cancelPress);
+      article.removeEventListener('pointercancel', onPressCancel);
+      player.removeEventListener('statechange', onStateChange);
       scroller.remove();
       back.remove();
       spans = [];

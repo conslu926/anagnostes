@@ -9,7 +9,7 @@ import { parseInboxTags } from '../source.js';
 import { itemTone } from '../tone.js';
 import { renderCover, disposeCover } from './cover.js';
 import { allShelves, findShelf, shelfItems, emptyShelves } from '../shelves.js';
-import { openShelfPicker, openShelfNameSheet, openShelfMenu } from './shelves.js';
+import { openShelfPicker, openShelfNameSheet, openShelfMenu, openItemMenu } from './shelves.js';
 
 /** @typedef {import('../store.js').StoredItem} StoredItem */
 /** @typedef {import('../formats.js').ProgressFile} ProgressFile */
@@ -79,12 +79,14 @@ export function itemState(entry, manifest) {
 /**
  * Download state for the card. "Downloading…" only while a download is actually running
  * (`downloading`); an incomplete item can be opened once part 1 audio is here ("Partly
- * downloaded"); a finished item whose media was cleaned up downloads again when opened.
+ * downloaded"); a finished item whose media was cleaned up downloads again when opened, and so
+ * does one whose downloads the listener removed (`item.offloaded`: "Not downloaded").
  * @returns {{download:'complete'|'downloading'|'partial'|'removed'|'waiting', downloadLabel:string}}
  */
 export function downloadState(item, { playable = false, finished = false, downloading = false } = {}) {
   if (item.complete) return { download: 'complete', downloadLabel: '' };
   if (downloading) return { download: 'downloading', downloadLabel: 'Downloading…' };
+  if (item.offloaded) return { download: 'removed', downloadLabel: 'Not downloaded' };
   if (playable) return { download: 'partial', downloadLabel: 'Partly downloaded' };
   if (finished) return { download: 'removed', downloadLabel: 'Downloads when opened' };
   return { download: 'waiting', downloadLabel: 'Waiting to download' };
@@ -418,13 +420,15 @@ const MOVE_CANCEL_PX = 10;
  *     update: (fn:(s:import('../shelves.js').ShelvesFile, now:Date) => import('../shelves.js').ShelvesFile) => void},
  *   getWorkerStatus?: () => (import('../formats.js').WorkerStatus|null),
  *   getInboxItems?: () => Object<string,string>,
- *   onOpenShelf?: (id:string) => void, onHome?: () => void, host?: HTMLElement}} deps
+ *   onOpenShelf?: (id:string) => void, onHome?: () => void, host?: HTMLElement,
+ *   onRemove?: (id:string) => void}} deps
  *   `onOpen(id, {play: true})` comes from the Continue card's play button (open and start).
  *   `isDownloading(id)` (optional, default always false) says whether a download of that item
  *   is running right now; only then does its tile read "Downloading…". Call refresh() when
  *   it changes. `shelves` reads and changes the shelves (main.js keeps, stores and syncs
  *   them); `host` is #sheet-host for the shelf sheets; `onOpenShelf`/`onHome` navigate
- *   (main.js sets the hash and calls show()).
+ *   (main.js sets the hash and calls show()). With `onRemove`, a tile's "⋯" and long press open
+ *   the item menu (Add to shelf…, Remove…) instead of going straight to "Add to shelf".
  * @returns {{refresh: () => Promise<void>, show: (view:{shelf?:string|null}) => Promise<void>,
  *   destroy: () => void}}
  */
@@ -442,6 +446,7 @@ export function createLibrary(
     onOpenShelf = () => {},
     onHome = () => {},
     host = null,
+    onRemove = null,
   },
 ) {
   const doc = root.ownerDocument;
@@ -500,6 +505,10 @@ export function createLibrary(
   const titleOf = (id) => lastCards.find((c) => c.id === id)?.title ?? '';
   function pickShelves(id) {
     if (!host || !shelves) return;
+    if (onRemove) {
+      openItemMenu(host, { itemId: id, itemTitle: titleOf(id), shelves, onRemove: () => onRemove(id) });
+      return;
+    }
     openShelfPicker(host, { itemId: id, itemTitle: titleOf(id), shelves });
   }
   function newShelf() {
@@ -721,7 +730,7 @@ export function createLibrary(
     if (shelves && host) {
       const more = button('lib-more');
       more.dataset.id = c.id;
-      more.setAttribute('aria-label', `Shelves for ${c.title}`);
+      more.setAttribute('aria-label', onRemove ? `More for ${c.title}` : `Shelves for ${c.title}`);
       more.setAttribute('aria-haspopup', 'dialog');
       more.append(icon(MORE, 'lib-more-icon'));
       wrap.append(more);

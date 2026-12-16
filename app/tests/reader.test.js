@@ -12,6 +12,8 @@ import {
   RESUME_AFTER_MS,
 } from '../js/ui/reader.js';
 import { rawManifest, rawTiming } from './helpers.js';
+import { createReader, LONG_PRESS_MS } from '../js/ui/reader.js';
+import { FakeDocument, FakeNode } from './fakedom.js';
 
 const S = (i, paragraph, text = `S${i}.`) => ({ type: 'sentence', i, text, start: i, end: i + 0.5, paragraph });
 const F = (paragraph, text = 'note') => ({ type: 'footnote', text, paragraph });
@@ -138,4 +140,104 @@ test('shouldResume: after a seek, or after a quiet spell while playing', () => {
   assert.equal(shouldResume({ ...base, now: 1000 + RESUME_AFTER_MS }), true);
   assert.equal(shouldResume({ ...base, playing: false, now: 1e9 }), false);
   assert.equal(shouldResume({ ...base, playing: false, seeked: true, now: 1001 }), true);
+});
+
+// ---------------------------------------------------------------- long press on a word
+
+
+function readerWorld({ playing = false } = {}) {
+  const doc = new FakeDocument();
+  let selection = { isCollapsed: true, removed: 0, removeAllRanges() { this.removed++; } };
+  doc.defaultView = {
+    Element: FakeNode,
+    getSelection: () => selection,
+    matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: clearTimeout,
+  };
+  const root = doc.createElement('div');
+  const player = new EventTarget();
+  player.playing = playing;
+  player.part = 0; // not open yet: nothing is rendered or measured
+  player.seeks = [];
+  player.seekSentence = (part, i) => player.seeks.push([part, i]);
+  const words = [];
+  const reader = createReader(root, { manifest: { title: 'T', language: 'en', toc: [] }, timeline: {}, player, onWordPress: (w) => words.push(w) });
+  const article = root.children[0].children[0];
+  const span = doc.createElement('span');
+  span.className = 'reader__s';
+  span.dataset.part = '1';
+  span.dataset.i = '0';
+  article.append(span);
+  const text = { nodeType: 3, data: 'A game of Quidditch.', parent: span, parentElement: span };
+  doc.caretRangeFromPoint = () => ({ startContainer: text, startOffset: 13 });
+  const press = (type, ev = {}) => {
+    for (const f of article.listeners[type] ?? []) f({ type, target: span, clientX: 10, clientY: 10, button: 0, ...ev });
+  };
+  const click = (ev = {}) => {
+    for (const f of root.listeners.click ?? []) f({ type: 'click', target: span, detail: 1, ...ev });
+  };
+  return { doc, root, article, player, words, reader, press, click, sel: () => selection, setSel: (s) => (selection = s) };
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('long press (paused) on a word asks to fix it; the click that ends it does not seek', async () => {
+  const w = readerWorld();
+  assert.ok(w.article.classList.contains('is-fixable'), 'callout suppressed only while paused');
+  w.press('pointerdown');
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, ['Quidditch']);
+  assert.equal(w.sel().removed, 1, 'the selection behind the sheet is cleared');
+  w.click();
+  assert.deepEqual(w.player.seeks, [], 'the end of the long press');
+  w.click();
+  assert.deepEqual(w.player.seeks, [[1, 0]], 'the next tap seeks as before');
+  w.reader.destroy();
+});
+
+test('a short tap seeks; a press that moves (scroll) or lifts early is no long press', async () => {
+  const w = readerWorld();
+  w.press('pointerdown');
+  w.press('pointerup');
+  w.click();
+  assert.deepEqual(w.player.seeks, [[1, 0]]);
+  w.press('pointerdown');
+  w.press('pointermove', { clientX: 10, clientY: 40 });
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, []);
+  w.reader.destroy();
+});
+
+test('while playing a long press is left to the browser; pausing makes it ours again', async () => {
+  const w = readerWorld({ playing: true });
+  assert.equal(w.article.classList.contains('is-fixable'), false);
+  w.press('pointerdown');
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, []);
+  // Started while paused, then playback starts: the press is dropped.
+  w.player.playing = false;
+  w.player.dispatchEvent(new Event('statechange'));
+  assert.ok(w.article.classList.contains('is-fixable'));
+  w.press('pointerdown');
+  w.player.playing = true;
+  w.player.dispatchEvent(new Event('statechange'));
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, []);
+  w.reader.destroy();
+});
+
+test('iOS taking the press over for its selection (pointercancel) still counts once the press is long', async () => {
+  const w = readerWorld();
+  w.press('pointerdown');
+  await wait(400);
+  w.setSel({ isCollapsed: false, anchorNode: w.article.children[0], toString: () => 'Quidditch', removed: 0, removeAllRanges() { this.removed++; } });
+  w.press('pointercancel');
+  assert.deepEqual(w.words, ['Quidditch']);
+  // A quick pointercancel (a scroll starting) is not.
+  w.press('pointerdown');
+  w.press('pointercancel');
+  await wait(LONG_PRESS_MS + 50);
+  assert.deepEqual(w.words, ['Quidditch']);
+  w.reader.destroy();
 });

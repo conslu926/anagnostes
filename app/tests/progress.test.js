@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeProgress, newerIn, makeEntry, fractionDone, LocalProgress } from '../js/progress.js';
+import { mergeProgress, newerIn, makeEntry, fractionDone, LocalProgress, removedEntry, revivedEntry, removedVerdict } from '../js/progress.js';
 import { parseManifest } from '../js/formats.js';
 import { rawManifest, MemoryStorage } from './helpers.js';
 
@@ -41,4 +41,53 @@ test('LocalProgress round-trips and survives garbage', () => {
   assert.equal(lp.get('a').part, 4);
   s.setItem('anagnostes.progress', '{garbage');
   assert.deepEqual(lp.read().items, {});
+});
+
+// ---------------------------------------------------------------- removed items (§2.4)
+
+test('removedEntry: the old position with removed = updated = now; a start position without one', () => {
+  const now = new Date('2026-12-08T12:00:00.000Z');
+  const old = { part: 3, sentence: 41, offset: 812.37, speed: 1.3, finishedAt: null, updated: '2026-12-01T00:00:00Z', device: 'desktop' };
+  assert.deepEqual(removedEntry(old, 'iphone', now, now), { ...old, updated: now.toISOString(), device: 'iphone', removed: now.toISOString() });
+  assert.deepEqual(removedEntry(undefined, 'iphone', now, now), {
+    part: 1, sentence: 0, offset: 0, speed: 1, finishedAt: null, updated: now.toISOString(), device: 'iphone', removed: now.toISOString(),
+  });
+});
+
+test('removedEntry: updated is always newer than the entry it replaces, even with a slow clock', () => {
+  // Drive's Date header has whole seconds and the phone's clock may lag: a position saved a moment
+  // ago must still lose to the tombstone in the merge.
+  const server = new Date('2026-12-08T12:00:00.000Z');
+  const old = e('2026-12-08T12:00:00.640Z');
+  const t = removedEntry(old, 'iphone', server, new Date('2026-12-08T11:59:59.000Z'));
+  assert.equal(t.removed, server.toISOString());
+  assert.equal(t.updated, '2026-12-08T12:00:00.641Z');
+  assert.equal(mergeProgress({ version: 1, items: { a: old } }, { version: 1, items: { a: t } }).items.a.removed, server.toISOString());
+});
+
+test('a tombstone spreads by the normal merge, and a revived entry (removed: null) replaces it', () => {
+  const t0 = new Date('2026-12-08T12:00:00.000Z');
+  const local = { version: 1, items: { a: e('2026-12-08T11:00:00Z') } };
+  const remote = { version: 1, items: { a: removedEntry(local.items.a, 'desktop', t0, t0) } };
+  const merged = mergeProgress(local, remote);
+  assert.equal(merged.items.a.removed, t0.toISOString());
+  const back = revivedEntry(merged.items.a, 'iphone', new Date('2026-12-09T00:00:00.000Z'));
+  assert.equal(back.removed, null);
+  assert.equal(back.part, 1);
+  assert.equal(mergeProgress({ version: 1, items: { a: back } }, merged).items.a.removed, null);
+  assert.deepEqual(newerIn({ version: 1, items: { a: back } }, merged), ['a']);
+});
+
+test('removedVerdict: keep, remove, or revive when the Library has a newer conversion', () => {
+  const removed = { ...e('2026-12-05T00:00:00Z'), removed: '2026-12-05T00:00:00Z' };
+  const m = (created, converted = null) => ({ created, converted });
+  assert.equal(removedVerdict(e('2026-12-05T00:00:00Z'), m('2026-12-01T00:00:00Z')), 'keep');
+  assert.equal(removedVerdict({ ...removed, removed: null }, null), 'keep');
+  assert.equal(removedVerdict(undefined, null), 'keep');
+  assert.equal(removedVerdict(removed, null), 'remove', 'not in the Library');
+  assert.equal(removedVerdict(removed, m('2026-12-01T00:00:00Z')), 'remove');
+  assert.equal(removedVerdict(removed, m('2026-12-05T00:00:00Z')), 'remove', 'same time is not newer');
+  assert.equal(removedVerdict(removed, m('2026-12-06T00:00:00Z')), 'revive', 'added again');
+  assert.equal(removedVerdict(removed, m('2026-12-01T00:00:00Z', '2026-12-07T00:00:00Z')), 'revive', 'reconverted after');
+  assert.equal(removedVerdict(removed, m('bad', 'worse')), 'remove');
 });

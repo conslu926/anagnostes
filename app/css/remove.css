@@ -1,0 +1,109 @@
+/* "Remove…" sheet and its "Delete everywhere?" confirm (js/ui/remove.js, docs/design.md
+   "Remove sheet"). Tokens from css/app.css only; no colour of its own (Nocturne: the item tone is
+   the only colour, so the destructive step is set apart by its own confirm sheet, not by red). */
+
+.remove-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+}
+
+.remove-item-title {
+  margin: 0 0 var(--space);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-text);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.remove-options {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remove-options > .remove-li + .remove-li {
+  border-top: 1px solid var(--border);
+}
+
+.remove-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: var(--tap);
+  padding: calc(var(--space) * 1.25) 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.remove-option:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.remove-label {
+  font-size: 15px;
+}
+
+.remove-option.is-danger .remove-label {
+  font-weight: 600;
+}
+
+.remove-note {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+/* Disabled: the label dims, the reason under it stays readable (AA muted). */
+.remove-option:disabled .remove-label {
+  color: var(--muted);
+}
+
+.remove-storage,
+.remove-message {
+  margin: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.remove-message {
+  color: var(--fg);
+}
+
+.remove-storage[hidden],
+.remove-message:empty {
+  display: none;
+}
+
+.remove-confirm-text {
+  margin: 0 0 var(--space);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.remove-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space);
+}
+
+.remove-confirm-yes {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.remove-confirm-actions .btn:disabled {
+  opacity: 0.5;
+}

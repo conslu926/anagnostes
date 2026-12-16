@@ -1,10 +1,12 @@
 // On-device storage (ARCHITECTURE §4.3, §4.6): IndexedDB database `anagnostes`.
 //
-//   items    keyPath "id"   StoredItem = { id, manifest, manifestUpdated, addedAt, complete }
+//   items    keyPath "id"   StoredItem = { id, manifest, manifestUpdated, addedAt, complete, offloaded? }
+//            (`offloaded`: the listener removed its downloads; sync leaves it until it is opened)
 //   timings  key [id, part] parseTiming output (plain objects + a Float64Array)
 //   audio    key [id, part] Blob
 //   covers   key id         Blob (the item's cover image; added in version 2)
-//   meta     key string     any structured-clonable value ("shelves": the shelves copy, §2.5)
+//   meta     key string     any structured-clonable value ("shelves": the shelves copy, §2.5;
+//                           "pronunciations": the pronunciation fixes copy, §2.7)
 //
 // Timings and audio use out-of-line array keys so the values are stored as-is, and one key
 // range [id, 0]..[id, Infinity] covers every part of one item (and nothing of another id,
@@ -19,7 +21,7 @@ const DB_VERSION = 2;
 // "Connection to Indexed Database server lost" after the app was suspended.
 const RETRYABLE = new Set(['InvalidStateError', 'UnknownError']);
 
-/** @typedef {{id:string, manifest:import('./formats.js').Manifest, manifestUpdated:string, addedAt:string, complete:boolean}} StoredItem */
+/** @typedef {{id:string, manifest:import('./formats.js').Manifest, manifestUpdated:string, addedAt:string, complete:boolean, offloaded?:boolean}} StoredItem */
 
 function requestPromise(req) {
   return new Promise((resolve, reject) => {
@@ -209,6 +211,35 @@ export class Store {
     });
   }
 
+  /**
+   * Drop the timings and audio of some parts (a reconversion changed them, §2.3); the item stays
+   * with `complete = false`. Atomic.
+   * @param {string} id
+   * @param {number[]} parts
+   */
+  async deleteParts(id, parts) {
+    await this._tx(['items', 'timings', 'audio'], 'readwrite', (tx) => {
+      for (const part of parts) {
+        tx.objectStore('timings').delete([id, part]);
+        tx.objectStore('audio').delete([id, part]);
+      }
+      const items = tx.objectStore('items');
+      const get = items.get(id);
+      get.onsuccess = () => {
+        if (get.result) items.put({ ...get.result, complete: false });
+      };
+    });
+  }
+
+  /**
+   * Bytes of this item's stored audio (what removing its downloads frees; timings are small).
+   * @returns {Promise<number>}
+   */
+  async mediaBytes(id) {
+    const blobs = await this._tx('audio', 'readonly', (tx) => tx.objectStore('audio').getAll(this._itemRange(id)));
+    return (blobs ?? []).reduce((n, b) => n + (Number.isFinite(b?.size) ? b.size : 0), 0);
+  }
+
   /** Remove an item with its media and cover. */
   async deleteItem(id) {
     const range = this._itemRange(id);
@@ -239,6 +270,19 @@ export class Store {
   /** @param {import('./shelves.js').ShelvesFile} file */
   putShelves(file) {
     return this.setMeta('shelves', file);
+  }
+
+  /**
+   * This device's copy of the pronunciation fixes (§2.7), kept in `meta` under "pronunciations".
+   * @returns {Promise<import('./pronunciations.js').PronunciationsFile|undefined>}
+   */
+  getPronunciations() {
+    return this.getMeta('pronunciations');
+  }
+
+  /** @param {import('./pronunciations.js').PronunciationsFile} file */
+  putPronunciations(file) {
+    return this.setMeta('pronunciations', file);
   }
 
   /** @returns {Promise<{usage:number, quota:number}|null>} */

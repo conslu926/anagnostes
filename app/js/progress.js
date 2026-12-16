@@ -52,6 +52,63 @@ export function makeEntry(pos, device, now = new Date()) {
 }
 
 /**
+ * The tombstone a device writes when it deletes an item everywhere (§2.4 "Removed items"): the
+ * entry it had (or a start position), with `removed` = when (Drive's clock if known) and
+ * `updated` strictly newer than the entry it replaces, so the merge can never prefer that one.
+ * @param {ProgressEntry|undefined} entry
+ * @param {string} device
+ * @param {Date} [removedAt]  when it was deleted (Drive's clock when known)
+ * @param {Date} [now]        this device's clock
+ * @returns {ProgressEntry}
+ */
+export function removedEntry(entry, device, removedAt = new Date(), now = new Date()) {
+  const prev = Date.parse(entry?.updated ?? '');
+  const upd = Math.max(now.getTime(), removedAt.getTime(), Number.isNaN(prev) ? 0 : prev + 1);
+  return {
+    part: entry?.part ?? 1,
+    sentence: entry?.sentence ?? 0,
+    offset: entry?.offset ?? 0,
+    speed: entry?.speed ?? 1,
+    finishedAt: entry?.finishedAt ?? null,
+    updated: new Date(upd).toISOString(),
+    device,
+    removed: removedAt.toISOString(),
+  };
+}
+
+/**
+ * The entry a device writes when a newer conversion brings a removed item back: `removed: null`
+ * with `updated` = now, the old position kept.
+ * @param {ProgressEntry} entry
+ * @param {string} device
+ * @param {Date} [now]
+ * @returns {ProgressEntry}
+ */
+export function revivedEntry(entry, device, now = new Date()) {
+  return { ...entry, removed: null, updated: now.toISOString(), device };
+}
+
+/**
+ * What to do with an item whose merged progress entry may say it was deleted everywhere (§2.4):
+ * 'keep' (not removed), 'remove' (delete the local copy and hide it), or 'revive' (the manifest
+ * in the Library was converted after the removal: the same file was added again, so it is
+ * wanted; write `removed: null`). `manifest` is the one in the Library, or null when the Library
+ * no longer has the item.
+ * @param {ProgressEntry|undefined} entry
+ * @param {{created:string, converted?:string|null}|null} manifest
+ * @returns {'keep'|'remove'|'revive'}
+ */
+export function removedVerdict(entry, manifest) {
+  if (!entry?.removed) return 'keep';
+  const removed = Date.parse(entry.removed);
+  if (!manifest || Number.isNaN(removed)) return 'remove';
+  const made = Math.max(
+    ...[manifest.converted, manifest.created].map((t) => Date.parse(t ?? '')).filter((t) => !Number.isNaN(t)),
+  );
+  return made > removed ? 'revive' : 'remove';
+}
+
+/**
  * Fraction of an item listened to, 0..1, for the library shelves.
  * @param {ProgressEntry|undefined} entry
  * @param {import('./formats.js').Manifest} manifest

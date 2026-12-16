@@ -2,8 +2,9 @@
 // (LocalFolderSource now, DriveSource in Step 5) and the Store from store.js. Covers
 // (manifest.cover) are fetched right after their manifest, before any media.
 
-import { newerIn } from './progress.js';
+import { newerIn, removedVerdict } from './progress.js';
 import { mergeShelves, hasNewer } from './shelves.js';
+import { mergePronunciations, hasNewer as hasNewerPronunciations } from './pronunciations.js';
 
 /** @typedef {import('./formats.js').Manifest} Manifest */
 
@@ -21,6 +22,34 @@ export function extendsConversion(stored, next) {
     next.parts.length >= stored.parts.length &&
     stored.parts.every((p, k) => p.audio === next.parts[k].audio && p.duration === next.parts[k].duration)
   );
+}
+
+/**
+ * Parts of a reconverted item whose stored audio and timing can stay (§2.3 "Reusing unchanged
+ * parts", App rule): the old and new part at the same index both have a `hash`, the hashes are
+ * equal, and `audio`, `timing` and `duration` are equal. Every other stored part is stale.
+ * @param {Manifest} stored
+ * @param {Manifest} next
+ * @returns {Set<number>} part indices to keep
+ */
+export function keptParts(stored, next) {
+  const keep = new Set();
+  for (const p of next?.parts ?? []) {
+    const old = stored?.parts?.[p.index - 1];
+    if (
+      old &&
+      old.index === p.index &&
+      typeof old.hash === 'string' &&
+      typeof p.hash === 'string' &&
+      old.hash === p.hash &&
+      old.audio === p.audio &&
+      old.timing === p.timing &&
+      old.duration === p.duration
+    ) {
+      keep.add(p.index);
+    }
+  }
+  return keep;
 }
 
 /** The same conversion with the same parts (other metadata may differ). */
@@ -94,18 +123,60 @@ export function waitPollMs(status, now = new Date()) {
 /**
  * Download one item's timings, then its audio part by part (first part first, so playback
  * can start before the rest arrives). Already-stored pieces are skipped.
- * @param {(ev:{id:string, part:number, kind:'timing'|'audio'}) => void} [onPart]
+ * `opened: true` (only when the user opens the item) clears the `offloaded` flag that
+ * "Remove downloads" set; other calls leave it, so a background fetch never undoes the removal.
+ * @param {{onPart?: (ev:{id:string, part:number, kind:'timing'|'audio'}) => void,
+ *   signal?: AbortSignal, opened?: boolean}} [opts]
  */
 export function ensureMedia(source, store, id, opts = {}) {
   // One download per item at a time: opening an item while sync fetches it shares the work.
+  if (inFlight.has(id) && opts.opened) {
+    const joined = inFlight.get(id);
+    return clearOffloaded(store, id).then(() => joined);
+  }
   if (!inFlight.has(id)) {
-    const p = downloadMedia(source, store, id, opts).finally(() => inFlight.delete(id));
+    const ctl = new AbortController();
+    const outer = opts.signal;
+    // Stops at the next part boundary when the caller's signal aborts or cancelDownload(id) runs.
+    const signal = {
+      get aborted() {
+        return ctl.signal.aborted || Boolean(outer?.aborted);
+      },
+      throwIfAborted() {
+        if (ctl.signal.aborted) throw canceledError(id);
+        outer?.throwIfAborted?.();
+      },
+    };
+    const p = downloadMedia(source, store, id, { ...opts, signal }).finally(() => {
+      inFlight.delete(id);
+      controllers.delete(id);
+    });
     inFlight.set(id, p);
+    controllers.set(id, ctl);
   }
   return inFlight.get(id);
 }
 
 const inFlight = new Map();
+const controllers = new Map();
+
+function canceledError(id) {
+  const e = new Error(`download of ${id} canceled`);
+  e.name = 'AbortError';
+  e.canceled = true;
+  return e;
+}
+
+/**
+ * Stop this item's download (if one runs) and wait until it has stopped, so nothing is stored
+ * for it afterwards. Call before deleting an item's media or the item itself.
+ */
+export async function cancelDownload(id) {
+  const p = inFlight.get(id);
+  if (!p) return;
+  controllers.get(id)?.abort();
+  await p.catch(() => {});
+}
 
 /** True while this item's media is being downloaded (for "Downloading…" labels). */
 export function isDownloading(id) {
@@ -144,10 +215,17 @@ export function fetchAudio(source, store, id, part) {
   return partFlight.get(key);
 }
 
-async function downloadMedia(source, store, id, { onPart, signal } = {}) {
+/** Downloads were removed from this device by hand; opening the item brings them back. */
+async function clearOffloaded(store, id) {
+  const item = await store.getItem(id);
+  if (item?.offloaded) await store.putItem({ ...item, offloaded: false });
+}
+
+async function downloadMedia(source, store, id, { onPart, signal, opened = false } = {}) {
   const item = await store.getItem(id);
   if (!item) throw new Error(`unknown item ${id}`);
   const { manifest } = item;
+  if (opened) await clearOffloaded(store, id);
   for (const p of manifest.parts) {
     signal?.throwIfAborted?.();
     if (!(await store.getTiming(id, p.index))) {
@@ -178,8 +256,13 @@ async function downloadMedia(source, store, id, { onPart, signal } = {}) {
  * re-downloaded; they come back when opened (ensureMedia).
  * Running out of storage stops all media downloads for this run and sets `quotaExceeded`
  * (the caller should clean up and tell the user) instead of failing item after item.
+ * Items whose progress entry says they were deleted everywhere (§2.4 "Removed items") are
+ * deleted here (`removed`), unless the Library has a newer conversion of them (`revived`: the
+ * caller writes their entry with `removed: null`). Items whose downloads were removed by hand
+ * (`offloaded`) are not downloaded again until opened. A reconversion keeps the parts whose
+ * hash did not change (keptParts).
  * @returns {Promise<{added:string[], updated:string[], failed:{id:string, error:Error}[],
- *   quotaExceeded:boolean}>}
+ *   quotaExceeded:boolean, removed:string[], revived:string[]}>}
  */
 export function syncLibrary(source, store, opts = {}) {
   // One sync at a time; a second caller (launch + quick return to the app) joins the first.
@@ -194,31 +277,58 @@ async function doSync(
   store,
   { progress = { items: {} }, now = new Date(), onChange, onPart, signal } = {},
 ) {
-  const result = { added: [], updated: [], failed: [], quotaExceeded: false };
+  const result = { added: [], updated: [], failed: [], quotaExceeded: false, removed: [], revived: [] };
   const remote = await source.listItems();
+  const entries = progress.items ?? {};
+  const dropItem = async (id) => {
+    await cancelDownload(id);
+    await store.deleteItem(id);
+    result.removed.push(id);
+    onChange?.(id);
+  };
   for (const { id, manifestUpdated } of remote) {
     signal?.throwIfAborted?.();
     try {
       const stored = await store.getItem(id);
       // No timestamp from the source: fetch the manifest every time rather than never.
-      if (stored && manifestUpdated && stored.manifestUpdated === manifestUpdated) {
+      const unchanged = Boolean(stored && manifestUpdated && stored.manifestUpdated === manifestUpdated);
+      let manifest = null;
+      if (entries[id]?.removed) {
+        // Deleted everywhere by some device; only a newer conversion in the Library brings it back.
+        manifest = unchanged ? stored.manifest : await source.getManifest(id);
+        if (removedVerdict(entries[id], manifest) !== 'revive') {
+          if (stored) await dropItem(id);
+          continue;
+        }
+        result.revived.push(id);
+      }
+      if (unchanged) {
         // A cover that failed last time (offline, say) is tried again.
         if (await retryCover(source, store, stored)) onChange?.(id);
         continue;
       }
-      const manifest = await source.getManifest(id);
-      // A reconversion replaces the media; a converting item that grew keeps what it has.
+      manifest ??= await source.getManifest(id);
+      // A reconversion replaces the media, except parts whose hash says they are unchanged; a
+      // converting item that grew keeps what it has.
       if (stored && !extendsConversion(stored.manifest, manifest)) {
-        await store.deleteMedia(id);
+        const keep = keptParts(stored.manifest, manifest);
+        if (keep.size && typeof store.deleteParts === 'function') {
+          await store.deleteParts(id, stored.manifest.parts.map((p) => p.index).filter((k) => !keep.has(k)));
+        } else {
+          await store.deleteMedia(id);
+        }
       }
+      // Read again: "Remove downloads" may have flagged (and emptied) the item meanwhile.
+      const latest = (await store.getItem(id)) ?? stored;
       const complete =
-        Boolean(stored?.complete) && finalParts(manifest) && sameConversion(stored.manifest, manifest);
+        Boolean(latest?.complete) && finalParts(manifest) && sameConversion(latest.manifest, manifest);
       await store.putItem({
         id,
         manifest,
         manifestUpdated,
         addedAt: stored?.addedAt ?? now.toISOString(),
         complete,
+        ...(latest?.offloaded ? { offloaded: true } : {}),
       });
       (stored ? result.updated : result.added).push(id);
       onChange?.(id);
@@ -228,15 +338,25 @@ async function doSync(
       result.failed.push({ id, error });
     }
   }
+  // Removed everywhere and gone from the Library: delete what this device still has.
+  try {
+    const listed = new Set(remote.map((r) => r.id));
+    for (const it of await store.listItems()) {
+      if (!listed.has(it.id) && entries[it.id]?.removed) await dropItem(it.id);
+    }
+  } catch (error) {
+    console.warn('removed items not cleaned up', error); // tried again on the next sync
+  }
   for (const { id } of remote) {
     signal?.throwIfAborted?.();
     if (result.failed.some((f) => f.id === id)) continue;
     const item = await store.getItem(id);
-    if (!item || item.complete || isStale(progress.items?.[id], now)) continue;
+    if (!item || item.complete || item.offloaded || isStale(progress.items?.[id], now)) continue;
     try {
       await ensureMedia(source, store, id, { onPart, signal });
       onChange?.(id);
     } catch (error) {
+      if (error?.canceled) continue; // removed by the listener meanwhile
       if (signal?.aborted) throw error;
       if (isQuotaError(error)) {
         result.quotaExceeded = true;
@@ -354,5 +474,23 @@ export async function syncShelves(source, getLocal) {
   const remote = await source.readShelves();
   const merged = mergeShelves(getLocal(), remote);
   if (hasNewer(merged, remote) && typeof source.writeShelves === 'function') await source.writeShelves(merged);
+  return merged;
+}
+
+/**
+ * Pronunciation fixes (§2.7): like syncShelves, merge every device's file with this device's
+ * copy and write this device's own file when the merge adds something to what was read.
+ * @param {{readPronunciations:() => Promise<import('./pronunciations.js').PronunciationsFile>,
+ *   writePronunciations:(f:import('./pronunciations.js').PronunciationsFile) => Promise<void>}} source
+ * @param {() => import('./pronunciations.js').PronunciationsFile} getLocal
+ * @returns {Promise<import('./pronunciations.js').PronunciationsFile>} the merged state
+ */
+export async function syncPronunciations(source, getLocal) {
+  if (typeof source.readPronunciations !== 'function') return getLocal();
+  const remote = await source.readPronunciations();
+  const merged = mergePronunciations(getLocal(), remote);
+  if (hasNewerPronunciations(merged, remote) && typeof source.writePronunciations === 'function') {
+    await source.writePronunciations(merged);
+  }
   return merged;
 }

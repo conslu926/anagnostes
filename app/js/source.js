@@ -9,6 +9,7 @@
 import { parseManifest, parseTiming, parseProgress, parseWorkerStatus } from './formats.js';
 import { mergeProgress } from './progress.js';
 import { parseShelves, mergeShelves, emptyShelves } from './shelves.js';
+import { parsePronunciations, mergePronunciations, emptyPronunciations } from './pronunciations.js';
 import { quote, FOLDER_MIME } from './drive.js';
 
 export class SourceError extends Error {
@@ -31,6 +32,8 @@ export class LocalFolderSource {
     this._storage = storage;
     this._manifests = new Map();
     this.kind = 'local';
+    // A static folder cannot be changed from the browser (§4.4 deleteItem).
+    this.canDeleteItems = false;
   }
 
   _url(...parts) {
@@ -145,6 +148,30 @@ export class LocalFolderSource {
     }
   }
 
+  // Pronunciation fixes for a local Library also live on this device only.
+  /** @returns {Promise<import('./pronunciations.js').PronunciationsFile>} */
+  async readPronunciations() {
+    try {
+      return parsePronunciations(this._storage?.getItem('anagnostes.localsource.pronunciations') ?? null);
+    } catch {
+      return emptyPronunciations();
+    }
+  }
+
+  async writePronunciations(file) {
+    const current = await this.readPronunciations();
+    try {
+      this._storage?.setItem('anagnostes.localsource.pronunciations', JSON.stringify(mergePronunciations(file, current)));
+    } catch {
+      /* storage blocked */
+    }
+  }
+
+  /** Not possible: the test library is static files. The app does not offer it (canDeleteItems). */
+  async deleteItem() {
+    throw new SourceError('Deleting needs Google Drive; the local test library is read-only.', { code: 'unsupported' });
+  }
+
   /**
    * `worker-status.json` next to index.json when the test library has one (to try the status
    * line), else null. Never throws.
@@ -179,9 +206,12 @@ const DEVICE_KEY = 'anagnostes.device';
 const LAYOUT_KEY = 'anagnostes.drive.layout';
 const PROGRESS_NAME = /^progress-[A-Za-z0-9_-]+\.json$/;
 const SHELVES_NAME = /^shelves-[A-Za-z0-9_-]+\.json$/;
+const PRONUNCIATIONS_NAME = /^pronunciations-[A-Za-z0-9_-]+\.json$/;
 const WORKER_STATUS = 'worker-status.json';
 const RECONVERT_NAME = /^(.+)\.reconvert\.json$/;
 const ENGINES = new Set(['simple', 'expressive']);
+/** Item ids as the worker makes them (§2.1): a slug, a dash, 8 hex digits. */
+const ITEM_ID = /^[a-z0-9-]{0,40}-[0-9a-f]{8}$/;
 
 /**
  * This browser's device id, `<kind>-<8 hex>` (e.g. `iphone-3fa9c1d2`), made once and kept in
@@ -404,6 +434,9 @@ export class DriveSource {
     this._writes = Promise.resolve(); // progress writes, one at a time
     this._shelvesFileId = null;
     this._shelfWrites = Promise.resolve(); // shelves writes, one at a time
+    this._pronunciationsFileId = null;
+    this._pronunciationWrites = Promise.resolve(); // pronunciation writes, one at a time
+    this.canDeleteItems = true;
     this._statusFileId = null;
     this._gen = 0; // bumped by clearCache(); late answers from before it are dropped
   }
@@ -439,6 +472,7 @@ export class DriveSource {
     this._files.clear();
     this._ownFileId = null;
     this._shelvesFileId = null;
+    this._pronunciationsFileId = null;
     this._statusFileId = null;
     try {
       this._storage?.removeItem(LAYOUT_KEY);
@@ -719,25 +753,33 @@ export class DriveSource {
    * cannot be read as shelves counts as empty.
    * @returns {Promise<import('./shelves.js').ShelvesFile>}
    */
-  async readShelves() {
+  readShelves() {
+    return this._readStateFiles(SHELVES_NAME, this._shelvesName, '_shelvesFileId', parseShelves, mergeShelves, emptyShelves());
+  }
+
+  /**
+   * Read every `state/<name>` matching `pattern` (one per device), parse and merge them; `ownName`
+   * is this device's file, whose id is cached in `this[idKey]`.
+   */
+  async _readStateFiles(pattern, ownName, idKey, parse, merge, empty) {
     return this._withLayout(async (L) => {
       const files = (await this.drive.list(`${quote(L.state)} in parents and trashed=false`, 'files(id,name,modifiedTime)')).filter(
-        (f) => SHELVES_NAME.test(f.name ?? ''),
+        (f) => pattern.test(f.name ?? ''),
       );
-      const own = files.find((f) => f.name === this._shelvesName);
-      if (own) this._shelvesFileId = own.id;
+      const own = files.find((f) => f.name === ownName);
+      if (own) this[idKey] = own.id;
       const parsed = await Promise.all(
         files.map(async (f) => {
           try {
-            return parseShelves(await this.drive.getMedia(f.id, 'text'));
+            return parse(await this.drive.getMedia(f.id, 'text'));
           } catch (e) {
             if (e?.status === 404) return null; // deleted since the listing
             throw e; // offline or signed out: better no merge than a partial one
           }
         }),
       );
-      let file = emptyShelves();
-      for (const p of parsed) if (p) file = mergeShelves(file, p);
+      let file = empty;
+      for (const p of parsed) if (p) file = merge(file, p);
       return file;
     });
   }
@@ -749,6 +791,39 @@ export class DriveSource {
   writeShelves(file) {
     const run = this._shelfWrites.then(() => this._writeOwnState(this._shelvesName, JSON.stringify(file), '_shelvesFileId'));
     this._shelfWrites = run.catch(() => {});
+    return run;
+  }
+
+  // ---- pronunciation fixes (§2.7: one file per device) --------------------------------------
+  get _pronunciationsName() {
+    return `pronunciations-${this.deviceId}.json`;
+  }
+
+  /**
+   * Every device's `state/pronunciations-*.json`, merged per key (§2.7). A file that cannot be
+   * read as pronunciations counts as empty.
+   * @returns {Promise<import('./pronunciations.js').PronunciationsFile>}
+   */
+  readPronunciations() {
+    return this._readStateFiles(
+      PRONUNCIATIONS_NAME,
+      this._pronunciationsName,
+      '_pronunciationsFileId',
+      parsePronunciations,
+      mergePronunciations,
+      emptyPronunciations(),
+    );
+  }
+
+  /**
+   * Overwrite this device's own pronunciations file (created on first write); one write at a time.
+   * @param {import('./pronunciations.js').PronunciationsFile} file
+   */
+  writePronunciations(file) {
+    const run = this._pronunciationWrites.then(() =>
+      this._writeOwnState(this._pronunciationsName, JSON.stringify(file), '_pronunciationsFileId'),
+    );
+    this._pronunciationWrites = run.catch(() => {});
     return run;
   }
 
@@ -808,6 +883,54 @@ export class DriveSource {
       }
       return null;
     });
+  }
+
+  // ---- deleting an item everywhere (§2.4 "Removed items") --------------------------------------
+  /**
+   * Permanently delete `Library/<id>/` (manifest, parts, cover and the cached original in
+   * `source/`) with one files.delete per folder. A pending `Inbox/<id>.reconvert.json` goes first,
+   * so the PC cannot bring the item back. Every Library folder with exactly that name is deleted
+   * (Drive allows duplicates). A folder that is already gone (404, or not found by name) counts as
+   * deleted. Other errors pass through (DriveError: `auth`, 403, network).
+   * `serverTime` is Drive's clock from the last DELETE response (null when it sent none), so the
+   * tombstone is not stamped with a skewed phone clock.
+   * @param {string} id
+   * @returns {Promise<{alreadyGone:boolean, serverTime:string|null}>}
+   */
+  async deleteItem(id) {
+    if (typeof id !== 'string' || !ITEM_ID.test(id)) throw new SourceError(`not an item id: ${String(id).slice(0, 60)}`);
+    let serverTime = null;
+    const del = async (fileId) => {
+      try {
+        const r = await this.drive.deleteFile(fileId);
+        if (r?.serverTime) serverTime = r.serverTime;
+        return true;
+      } catch (e) {
+        if (e?.status !== 404) throw e;
+        return false;
+      }
+    };
+    let deleted = 0;
+    await this._withLayout(async (L) => {
+      deleted = 0;
+      const name = `${id}.reconvert.json`;
+      const requests = await this.drive.list(`name=${quote(name)} and ${quote(L.inbox)} in parents and trashed=false`, 'files(id,name,parents)');
+      for (const f of requests) {
+        if (f.name === name && (!f.parents || f.parents.includes(L.inbox))) await del(f.id);
+      }
+      // Looked up by name rather than from the cache: the folder may have been replaced.
+      const folders = await this.drive.list(
+        `name=${quote(id)} and ${quote(L.library)} in parents and mimeType='${FOLDER_MIME}' and trashed=false`,
+        'files(id,name,parents)',
+      );
+      for (const f of folders) {
+        if (f.name !== id || (f.parents && !f.parents.includes(L.library))) continue;
+        if (await del(f.id)) deleted += 1;
+      }
+    });
+    this._items.delete(id);
+    this._dropItem(id);
+    return { alreadyGone: deleted === 0, serverTime };
   }
 
   // ---- Inbox --------------------------------------------------------------------------------

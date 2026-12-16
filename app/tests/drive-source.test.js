@@ -99,6 +99,23 @@ class FakeDrive {
     f.content = body;
     return { id };
   }
+  async deleteFile(id) {
+    this._check('deleteFile', [id]);
+    if (!this.files.has(id)) throw new DriveError('File not found', { status: 404 });
+    // Like Drive: a folder goes with everything in it.
+    const gone = new Set([id]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const f of this.files.values()) {
+        if (!gone.has(f.id) && f.parents.some((p) => gone.has(p))) {
+          gone.add(f.id);
+          grew = true;
+        }
+      }
+    }
+    for (const g of gone) this.files.delete(g);
+    return { serverTime: this.serverTime ?? null };
+  }
   /** Calls of one method. */
   count(method) {
     return this.calls.filter((c) => c.method === method).length;
@@ -492,4 +509,101 @@ test('readWorkerStatus: parsed file, null without one or when invalid, found aga
   } finally {
     console.warn = warn;
   }
+});
+
+// ---------------------------------------------------------------- deleting an item everywhere
+
+test('deleteItem deletes Library/<id>/ with everything in it in one call', async () => {
+  const { d, ids } = world();
+  d.add({ name: 'source', parent: ids.book, folder: true });
+  const s = source(d);
+  await s.listItems();
+  assert.deepEqual(await s.deleteItem('book-12345678'), { alreadyGone: false, serverTime: null });
+  assert.equal(d.count('deleteFile'), 1);
+  assert.deepEqual(d.calls.find((c) => c.method === 'deleteFile').args, [ids.book]);
+  assert.equal(d.files.has(ids.bookManifest), false);
+  assert.deepEqual(await s.listItems(), []);
+  assert.ok(d.files.has(ids.library), 'the Library itself stays');
+});
+
+test('deleteItem: a folder already gone counts as deleted; 403 and network errors pass through', async () => {
+  const { d } = world();
+  const s = source(d);
+  assert.deepEqual(await s.deleteItem('nothing-00000000'), { alreadyGone: true, serverTime: null });
+  assert.equal(d.count('deleteFile'), 0);
+  // Listed, then deleted elsewhere before our call: Drive answers 404.
+  d.fail = (method) => (method === 'deleteFile' ? new DriveError('File not found', { status: 404 }) : undefined);
+  assert.deepEqual(await s.deleteItem('book-12345678'), { alreadyGone: true, serverTime: null });
+  d.fail = (method) => (method === 'deleteFile' ? new DriveError('Insufficient permissions', { status: 403 }) : undefined);
+  await assert.rejects(s.deleteItem('book-12345678'), (e) => e.status === 403);
+  d.fail = (method) => (method === 'deleteFile' ? new DriveError('Google Drive is not reachable.', { code: 'network' }) : undefined);
+  await assert.rejects(s.deleteItem('book-12345678'), (e) => e.code === 'network');
+  d.fail = () => new DriveError('Not signed in', { auth: true, status: 401 });
+  await assert.rejects(s.deleteItem('book-12345678'), (e) => e.auth === true);
+});
+
+test('deleteItem removes a waiting reconvert request first, so the PC cannot bring the item back', async () => {
+  const { d, ids } = world();
+  const req = d.add({ name: 'book-12345678.reconvert.json', parent: ids.inbox, content: '{"action":"reconvert"}' });
+  const other = d.add({ name: 'other-87654321.reconvert.json', parent: ids.inbox, content: '{}' });
+  d.serverTime = '2026-12-08T12:00:00.000Z';
+  const s = source(d);
+  assert.deepEqual(await s.deleteItem('book-12345678'), { alreadyGone: false, serverTime: '2026-12-08T12:00:00.000Z' });
+  const order = d.calls.filter((c) => c.method === 'deleteFile').map((c) => c.args[0]);
+  assert.deepEqual(order, [req, ids.book]);
+  assert.ok(d.files.has(other), 'other requests stay');
+  // Only the request left (folder already gone): still removed, and the item counts as gone.
+  const { d: d2, ids: ids2 } = world();
+  d2.deleteFile(ids2.book);
+  const req2 = d2.add({ name: 'book-12345678.reconvert.json', parent: ids2.inbox });
+  assert.deepEqual(await source(d2).deleteItem('book-12345678'), { alreadyGone: true, serverTime: null });
+  assert.equal(d2.files.has(req2), false);
+});
+
+test('deleteItem deletes every Library folder with exactly that name, and nothing outside Library', async () => {
+  const { d, ids } = world();
+  const twin = d.add({ name: 'book-12345678', parent: ids.library, folder: true });
+  const elsewhere = d.add({ name: 'book-12345678', parent: ids.failed, folder: true });
+  const s = source(d);
+  assert.equal((await s.deleteItem('book-12345678')).alreadyGone, false);
+  assert.equal(d.files.has(ids.book), false);
+  assert.equal(d.files.has(twin), false);
+  assert.ok(d.files.has(elsewhere));
+  assert.equal(d.count('deleteFile'), 2);
+});
+
+test('deleteItem refuses anything that is not an item id before calling Drive', async () => {
+  const { d } = world();
+  const s = source(d);
+  for (const bad of ['', 'Book-12345678', 'book-1234567', 'book-1234567g', "x' or name!='", '../x-12345678', `${'a'.repeat(41)}-12345678`, null]) {
+    await assert.rejects(s.deleteItem(bad), (e) => e instanceof SourceError, String(bad));
+  }
+  assert.equal(d.calls.length, 0);
+  // The shortest valid id (empty slug) passes validation.
+  assert.deepEqual(await s.deleteItem('-0123abcd'), { alreadyGone: true, serverTime: null });
+});
+
+// ---------------------------------------------------------------- pronunciations (§2.7)
+
+const pronFile = (say, updated) => ({ version: 1, entries: { 'en:Mustang': { say, updated, deleted: false } } });
+
+test('readPronunciations merges every device file; writePronunciations owns one file', async () => {
+  const { d, ids } = world();
+  d.add({ name: 'pronunciations-desktop-11112222.json', parent: ids.state, content: JSON.stringify(pronFile('mus tang', '2026-12-08T01:00:00Z')) });
+  d.add({ name: 'pronunciations-ipad-33334444.json', parent: ids.state, content: JSON.stringify(pronFile('mustang', '2026-12-08T02:00:00Z')) });
+  d.add({ name: 'pronunciations-broken-55556666.json', parent: ids.state, content: '{nope' });
+  d.add({ name: 'shelves-desktop-11112222.json', parent: ids.state, content: '{"version":1}' });
+  const s = source(d);
+  const merged = await s.readPronunciations();
+  assert.deepEqual(Object.keys(merged.entries), ['en:Mustang']);
+  assert.equal(merged.entries['en:Mustang'].say, 'mustang', 'newest wins');
+  await s.writePronunciations(merged);
+  await s.writePronunciations(merged);
+  const mine = [...d.files.values()].filter((f) => f.name === 'pronunciations-iphone-0a1b2c3d.json');
+  assert.equal(mine.length, 1);
+  assert.deepEqual(JSON.parse(mine[0].content), merged);
+  assert.equal(d.count('uploadMultipart'), 1, 'created once, then overwritten');
+  assert.deepEqual(await source(d).readPronunciations().then((f) => f.entries['en:Mustang'].say), 'mustang');
+  const { d: empty } = world();
+  assert.deepEqual(await source(empty).readPronunciations(), { version: 1, entries: {} });
 });
